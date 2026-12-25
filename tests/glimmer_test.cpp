@@ -136,6 +136,47 @@ int main()
             CHECK(max_diff < 0.5f);
         }
 
+        // Prefix KV cache: extending a cached prompt must match a cold prefill.
+        {
+            std::vector<int32_t> base(40);
+            for (int i = 0; i < 40; ++i)
+                base[static_cast<size_t>(i)] =
+                    static_cast<int32_t>(1000 + (static_cast<int64_t>(i) * 7919 + 12345) %
+                                                   (model.config().vocab_size - 2000));
+            std::vector<int32_t> ext = base;
+            ext.push_back(373);
+            ext.push_back(11698);
+            ext.push_back(323);
+
+            model.reset_sequence();
+            model.prefill_batch(base.data(), static_cast<int>(base.size()));
+            const int prefix = model.reusable_prefix_length(ext);
+            CHECK(prefix == static_cast<int>(base.size()));
+            model.set_position(prefix);
+            std::vector<float> reused_logits;
+            const int32_t reused_next =
+                model.prefill_batch(ext.data() + prefix,
+                                    static_cast<int>(ext.size()) - prefix, &reused_logits);
+
+            model.reset_sequence();
+            std::vector<float> fresh_logits;
+            const int32_t fresh_next =
+                model.prefill_batch(ext.data(), static_cast<int>(ext.size()), &fresh_logits);
+            CHECK(reused_next == fresh_next);
+            CHECK(reused_logits.size() == fresh_logits.size());
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < reused_logits.size() && i < fresh_logits.size(); ++i)
+                max_diff = std::max(max_diff, std::fabs(reused_logits[i] - fresh_logits[i]));
+            CHECK(max_diff < 0.5f);
+
+            // A prompt with a different first token cannot reuse any prefix.
+            std::vector<int32_t> other = ext;
+            other[0] = base[0] + 1;
+            model.reset_sequence();
+            model.prefill_batch(ext.data(), static_cast<int>(ext.size()));
+            CHECK(model.reusable_prefix_length(other) == 0);
+        }
+
         // DFlash2 greedy speculative decode on the same prompt.
         if (file_exists(draft_path()))
         {
@@ -175,6 +216,29 @@ int main()
             CHECK(limited.size() == 3);
             for (size_t i = 0; i < 3 && i < df.size(); ++i)
                 CHECK(limited[i] == df[i]);
+
+            // Prefix KV cache reuse with DFlash2: warm prefix state must
+            // produce identical tokens to a cold run with reuse disabled.
+            {
+                std::vector<int32_t> ext = prompt;
+                ext.push_back(323);
+                ext.push_back(11698);
+                ext.push_back(373);
+                DFlash2Stats cold_stats;
+                model.reset_sequence();
+                const auto cold = model.generate_greedy_dflash2(ext, 8, &cold_stats, nullptr);
+
+                model.reset_sequence();
+                DFlash2Stats seed_stats;
+                (void)model.generate_greedy_dflash2(prompt, 4, &seed_stats, nullptr);
+                const int hint = model.reusable_prefix_length(ext);
+                CHECK(hint >= static_cast<int>(prompt.size()));
+                DFlash2Stats warm_stats;
+                const auto warm =
+                    model.generate_greedy_dflash2(ext, 8, &warm_stats, nullptr, {}, hint);
+                CHECK(warm_stats.prefix_reused > 0);
+                CHECK(warm == cold);
+            }
 
             model.disable_dflash();
         }

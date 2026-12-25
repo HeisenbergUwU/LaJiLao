@@ -28,6 +28,7 @@ namespace lajilao::server
         int prompt_tokens = 0;
         std::string reasoning = {};
         std::vector<ToolCall> tool_calls = {};
+        int cached_tokens = 0; // prompt tokens served from prefix KV cache
     };
 
     struct GenerationEvent

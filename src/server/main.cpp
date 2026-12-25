@@ -89,12 +89,14 @@ namespace
             .count();
     }
 
-    nlohmann::json make_usage(size_t prompt_tokens, int completion_tokens)
+    nlohmann::json make_usage(size_t prompt_tokens, int completion_tokens,
+                              int cached_tokens = 0)
     {
         nlohmann::json usage;
         usage["prompt_tokens"] = prompt_tokens;
         usage["completion_tokens"] = completion_tokens;
         usage["total_tokens"] = prompt_tokens + static_cast<size_t>(completion_tokens);
+        usage["prompt_tokens_details"] = {{"cached_tokens", cached_tokens}};
         return usage;
     }
 
@@ -774,7 +776,7 @@ namespace
                 auto final_chunk = make_sse_chunk(is_chat, id, created, model_name, "",
                                                   out.finish_reason, false);
                 const auto usage = make_usage(static_cast<size_t>(out.prompt_tokens),
-                                              out.completion_tokens);
+                                              out.completion_tokens, out.cached_tokens);
                 if (include_usage)
                     final_chunk["usage"] = usage;
                 const std::string final_body = final_chunk.dump();
@@ -873,7 +875,8 @@ namespace
         resp["created"] = created;
         resp["model"] = model_name;
         resp["choices"] = nlohmann::json::array({std::move(choice)});
-        resp["usage"] = make_usage(static_cast<size_t>(out.prompt_tokens), out.completion_tokens);
+        resp["usage"] = make_usage(static_cast<size_t>(out.prompt_tokens),
+                                   out.completion_tokens, out.cached_tokens);
         const std::string response_body = resp.dump();
         monitor.finish(monitor_id, 200, resp["usage"], out.finish_reason, out.text, response_body,
                        "");

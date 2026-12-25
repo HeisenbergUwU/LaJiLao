@@ -355,6 +355,7 @@ namespace lajilao::server
             std::string emitted;
             size_t emitted_reasoning = 0;
             int completion_tokens = 0;
+            int cached_tokens = 0;
             std::string finish_reason = "length";
 
             auto emit_safe = [&](const std::string &visible, bool flush_all) -> bool
@@ -471,8 +472,11 @@ namespace lajilao::server
                     };
                     models::glimmer_1_5::DFlash2Stats dflash_stats;
                     handle->set_phase("prefill", prompt_tokens, completion_tokens);
+                    const int prefix_hint = model->reusable_prefix_length(prompt);
                     (void)model->generate_greedy_dflash2(prompt, params.max_tokens,
-                                                         &dflash_stats, nullptr, on_token);
+                                                         &dflash_stats, nullptr, on_token,
+                                                         prefix_hint);
+                    cached_tokens = dflash_stats.prefix_reused;
                     if (const char *log = std::getenv("LAJILAO_LOG_DFLASH_STATS");
                         log && log[0] != '\0' && log[0] != '0')
                     {
@@ -486,6 +490,7 @@ namespace lajilao::server
                                   << " drafted=" << dflash_stats.drafted
                                   << " accepted=" << dflash_stats.accepted
                                   << " accept_rate=" << accept << "%"
+                                  << " prefix_reused=" << dflash_stats.prefix_reused
                                   << " prefill_s=" << dflash_stats.prefill_s
                                   << " decode_s=" << dflash_stats.decode_s << '\n'
                                   << std::flush;
@@ -503,10 +508,13 @@ namespace lajilao::server
                 }
                 else
                 {
-                    model->reset_sequence();
+                    const int prefix = model->reusable_prefix_length(prompt);
+                    model->set_position(prefix);
+                    cached_tokens = prefix;
                     handle->set_phase("prefill", prompt_tokens, completion_tokens);
-                    int32_t token =
-                        model->prefill_batch(prompt.data(), static_cast<int>(prompt.size()));
+                    int32_t token = model->prefill_batch(
+                        prompt.data() + prefix,
+                        static_cast<int>(prompt.size()) - prefix);
                     for (int generated = 0; generated < params.max_tokens; ++generated)
                     {
                         if (handle->cancelled())
@@ -529,11 +537,14 @@ namespace lajilao::server
                 }
                 else
                 {
-                    model->reset_sequence();
+                    const int prefix = model->reusable_prefix_length(prompt);
+                    model->set_position(prefix);
+                    cached_tokens = prefix;
                     handle->set_phase("prefill", prompt_tokens, completion_tokens);
                     std::vector<float> logits;
-                    (void)model->prefill_batch(prompt.data(), static_cast<int>(prompt.size()),
-                                               &logits);
+                    (void)model->prefill_batch(
+                        prompt.data() + prefix,
+                        static_cast<int>(prompt.size()) - prefix, &logits);
                     int32_t token = sample_token(logits, params.temperature, top_p, rng);
                     for (int generated = 0; generated < params.max_tokens; ++generated)
                     {
@@ -580,6 +591,7 @@ namespace lajilao::server
             GenerationOutput output{final_text, finish_reason, completion_tokens, prompt_tokens};
             output.reasoning = reasoning;
             output.tool_calls = std::move(tool_calls);
+            output.cached_tokens = cached_tokens;
             // OpenAI clients expect finish_reason="tool_calls" when the model
             // emitted at least one complete tool call.
             if (!output.tool_calls.empty() && output.finish_reason != "cancelled")

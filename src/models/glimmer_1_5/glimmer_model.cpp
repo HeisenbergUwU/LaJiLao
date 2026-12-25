@@ -243,6 +243,11 @@ namespace lajilao::models::glimmer_1_5
         int max_context = 4096;
         int max_batch = 64;
         int position = 0;
+        // Committed token ids corresponding to KV positions [0, position).
+        // -1 marks an unknown gap (forces prefix reuse to start at 0).
+        std::vector<int32_t> kv_tokens;
+        bool dflash_context_valid = false;
+        int dflash_context_pos = 0;
         bool kv_int8 = false;
         bool use_p2p = false;
         bool use_direct_peer = false;
@@ -1795,6 +1800,7 @@ namespace lajilao::models::glimmer_1_5
                 run_layer_batch_tp_pair(l, pos0, T);
             if (tap_enabled)
                 gather_taps(T);
+            record_kv_tokens(pos0, token_ids, T);
             position = pos0 + T;
             if (!need_output)
                 return 0;
@@ -1851,6 +1857,7 @@ namespace lajilao::models::glimmer_1_5
                 run_layer_batch_tp_pair(l, pos0, T);
             run_output_batch_tp(T);
             const int32_t result = finish_batch(d1, T, argmax_out, logits_out);
+            record_kv_tokens(pos0, token_ids, T);
             position = pos0 + T;
             if (tap_enabled)
                 gather_taps(T);
@@ -2288,12 +2295,15 @@ namespace lajilao::models::glimmer_1_5
             }
             enable_tap_capture_impl(true, dev, dcfg.target_layers);
             dflash = std::move(dr);
+            dflash_context_valid = false;
+            dflash_context_pos = 0;
         }
 
         void disable_dflash_impl()
         {
             if (!dflash)
                 return;
+            dflash_context_valid = false;
             dflash.reset();
             enable_tap_capture_impl(false, -1, {});
         }
@@ -2301,7 +2311,7 @@ namespace lajilao::models::glimmer_1_5
         std::vector<int32_t> generate_greedy_dflash2_impl(
             const std::vector<int32_t> &prompt_ids, int max_new_tokens, DFlash2Stats *stats,
             const std::vector<int32_t> *stop_tokens,
-            const std::function<bool(int32_t)> &on_token)
+            const std::function<bool(int32_t)> &on_token, int reuse_prefix)
         {
             if (!dflash)
                 throw std::runtime_error("generate_greedy_dflash2: call enable_dflash() first");
@@ -2321,21 +2331,56 @@ namespace lajilao::models::glimmer_1_5
             };
 
             const auto t_begin = clock::now();
-            reset_sequence();
-            dflash->reset();
+            const int N = static_cast<int>(prompt_ids.size());
+            const bool prev_dflash_valid = dflash_context_valid;
+            const int prev_dflash_pos = dflash_context_pos;
+            int L = std::min(std::max(0, reuse_prefix), reusable_prefix_len(prompt_ids));
+            if (L >= N)
+                L = N - 1;
+            // The drafter only attends to the last `sliding_window` positions.
+            // If the prefix cannot supply that ring window, restart the suffix
+            // at the window boundary so it is injected during prefill.
+            const int dflash_win = dflash->config().sliding_window;
+            const int window_start = std::max(0, N - dflash_win);
+            bool keep_ring = false;
+            if (L > 0 && L > window_start)
+            {
+                const bool ring_ok = prev_dflash_valid &&
+                                     prev_dflash_pos ==
+                                         static_cast<int>(kv_tokens.size()) &&
+                                     prev_dflash_pos >= L &&
+                                     window_start >=
+                                         std::max(0, prev_dflash_pos - dflash_win);
+                if (!ring_ok)
+                    L = window_start;
+                else
+                    keep_ring = true;
+            }
+            dflash_context_valid = false;
+            if (L > 0)
+            {
+                set_position(L);
+                if (!keep_ring)
+                    dflash->reset();
+            }
+            else
+            {
+                reset_sequence();
+                dflash->reset();
+            }
+            st->prefix_reused = L;
 
             int32_t next = 0;
-            const int N = static_cast<int>(prompt_ids.size());
             const bool can_pipe = num_gpus == 2 && !tp_mode && use_p2p &&
                                   tap_final_ctx_index == 1 &&
                                   dflash->device_id() == ctx[1]->device;
             if (can_pipe)
             {
-                next = prefill_dflash_pipelined_impl(prompt_ids.data(), N);
+                next = prefill_dflash_pipelined_impl(prompt_ids.data() + L, N - L);
             }
             else if (tp_mode)
             {
-                for (int off = 0; off < N; off += max_batch)
+                for (int off = L; off < N; off += max_batch)
                 {
                     const int T = std::min(max_batch, N - off);
                     const bool last = (off + T == N);
@@ -2348,7 +2393,7 @@ namespace lajilao::models::glimmer_1_5
             }
             else
             {
-                for (int off = 0; off < N; off += max_batch)
+                for (int off = L; off < N; off += max_batch)
                 {
                     const int T = std::min(max_batch, N - off);
                     next = forward_batch(prompt_ids.data() + off, T, nullptr, nullptr);
@@ -2357,10 +2402,14 @@ namespace lajilao::models::glimmer_1_5
                     dflash_inject_taps(T, static_cast<int64_t>(off));
                 }
             }
+            dflash_context_valid = true;
+            dflash_context_pos = position;
             const auto t_prefill_end = clock::now();
             st->prefill_s = dur_s(t_begin, t_prefill_end);
 
             std::vector<int32_t> out;
+            try
+            {
             if (max_new_tokens == 0)
             {
                 st->decode_s = 0.0;
@@ -2552,6 +2601,7 @@ namespace lajilao::models::glimmer_1_5
                 const int64_t next_pos = anchor_pos + committed_rows;
                 set_position(static_cast<int>(next_pos));
                 dflash_inject_taps(committed_rows, anchor_pos);
+                dflash_context_pos = static_cast<int>(next_pos);
 
                 if (stop_hit || callback_stopped)
                     break;
@@ -2561,6 +2611,12 @@ namespace lajilao::models::glimmer_1_5
             st->decode_s = dur_s(t_decode_begin, clock::now());
             st->emitted = static_cast<long long>(out.size());
             return out;
+            }
+            catch (...)
+            {
+                dflash_context_valid = false;
+                throw;
+            }
         }
 
         void transfer_boundary_batch(int T)
@@ -2625,6 +2681,8 @@ namespace lajilao::models::glimmer_1_5
                 if (token_ids[t] < 0 || token_ids[t] >= cfg.vocab_size)
                     throw std::runtime_error("prefill_batch: token_id out of range");
 
+            // Non-DFlash prefill does not refresh the drafter ring context.
+            dflash_context_valid = false;
             const int pos_start = position;
             const int n_chunks = (N + max_batch - 1) / max_batch;
             if (tp_mode)
@@ -2729,6 +2787,7 @@ namespace lajilao::models::glimmer_1_5
             }
             d1.stream->synchronize();
             const int32_t result = *static_cast<const int32_t *>(batch_argmax_host->data());
+            record_kv_tokens(pos_start, token_ids, N);
             position = pos_start + N;
             return result;
         }
@@ -2816,6 +2875,7 @@ namespace lajilao::models::glimmer_1_5
             const int last_off = (n_chunks - 1) * max_batch;
             last_taps_rows_ = std::min(max_batch, N - last_off);
             const int32_t result = *static_cast<const int32_t *>(batch_argmax_host->data());
+            record_kv_tokens(pos_start, token_ids, N);
             position = pos_start + N;
             return result;
         }
@@ -2870,6 +2930,7 @@ namespace lajilao::models::glimmer_1_5
             DeviceContext &last = *ctx[static_cast<size_t>(num_gpus - 1)];
             run_output_batch(last, T);
             const int32_t result = finish_batch(last, T, argmax_out, logits_out);
+            record_kv_tokens(pos0, token_ids, T);
             position = pos0 + T;
             if (tap_enabled)
                 gather_taps(T);
@@ -3092,6 +3153,7 @@ namespace lajilao::models::glimmer_1_5
             const int pos = position;
             const int32_t result = forward_token_sampled_impl(token_id, pos, temperature, top_p,
                                                               seed, logits_out);
+            record_kv_tokens(pos, &token_id, 1);
             position = pos + 1;
             if (tap_enabled)
                 gather_taps(1);
@@ -3114,13 +3176,44 @@ namespace lajilao::models::glimmer_1_5
             }
             const int pos = position;
             const int32_t result = forward_token_impl(token_id, pos, logits_out);
+            record_kv_tokens(pos, &token_id, 1);
             position = pos + 1;
             if (tap_enabled)
                 gather_taps(1);
             return result;
         }
 
-        void reset_sequence() { position = 0; }
+        void record_kv_tokens(int pos0, const int32_t *ids, int T)
+        {
+            if (!ids || T <= 0 || pos0 < 0)
+                return;
+            const size_t need = static_cast<size_t>(pos0) + static_cast<size_t>(T);
+            if (kv_tokens.size() < need)
+                kv_tokens.resize(need, -1);
+            for (int t = 0; t < T; ++t)
+                kv_tokens[static_cast<size_t>(pos0 + t)] = ids[t];
+        }
+
+        int reusable_prefix_len(const std::vector<int32_t> &tokens) const
+        {
+            if (tokens.empty())
+                return 0;
+            const size_t n = std::min(kv_tokens.size(), tokens.size());
+            size_t l = 0;
+            while (l < n && kv_tokens[l] == tokens[l])
+                ++l;
+            if (l >= tokens.size())
+                l = tokens.size() - 1;
+            return static_cast<int>(l);
+        }
+
+        void reset_sequence()
+        {
+            position = 0;
+            kv_tokens.clear();
+            dflash_context_valid = false;
+            dflash_context_pos = 0;
+        }
 
         void set_position(int pos)
         {
@@ -3131,6 +3224,10 @@ namespace lajilao::models::glimmer_1_5
                     << max_context << ']';
                 throw std::runtime_error(msg.str());
             }
+            if (pos <= static_cast<int>(kv_tokens.size()))
+                kv_tokens.resize(static_cast<size_t>(pos));
+            else
+                kv_tokens.resize(static_cast<size_t>(pos), -1);
             position = pos;
         }
     };
@@ -3149,6 +3246,11 @@ namespace lajilao::models::glimmer_1_5
     int GlimmerModel::position() const { return impl_->position; }
     bool GlimmerModel::kv_int8() const { return impl_->kv_int8; }
     void GlimmerModel::reset_sequence() { impl_->reset_sequence(); }
+    int GlimmerModel::reusable_prefix_length(const std::vector<int32_t> &tokens) const
+    {
+        return impl_->reusable_prefix_len(tokens);
+    }
+    void GlimmerModel::set_position(int pos) { impl_->set_position(pos); }
     int32_t GlimmerModel::forward_token(int32_t token_id, std::vector<float> *logits_out)
     {
         return impl_->forward_token(token_id, logits_out);
@@ -3187,10 +3289,11 @@ namespace lajilao::models::glimmer_1_5
 
     std::vector<int32_t> GlimmerModel::generate_greedy_dflash2(
         const std::vector<int32_t> &prompt_ids, int max_new_tokens, DFlash2Stats *stats,
-        const std::vector<int32_t> *stop_tokens, const DFlash2TokenCallback &on_token)
+        const std::vector<int32_t> *stop_tokens, const DFlash2TokenCallback &on_token,
+        int reuse_prefix)
     {
         return impl_->generate_greedy_dflash2_impl(prompt_ids, max_new_tokens, stats,
-                                                   stop_tokens, on_token);
+                                                   stop_tokens, on_token, reuse_prefix);
     }
 
     void GlimmerModel::print_memory_usage(std::ostream &os) const

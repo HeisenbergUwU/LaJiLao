@@ -60,6 +60,7 @@ curl -H 'Authorization: Bearer YOUR_API_KEY' -H 'Content-Type: application/json'
 - Web UI: `http://127.0.0.1:7999/` (chat / monitor / API docs, settings and API key top-right)
 - Endpoints: `/health`, `/api/status`, `/api/requests`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`
 - JSON / SSE, `temperature`, `top_p`, `stop`, `tools`, `reasoning_content`, `reasoning_effort`; greedy uses DFlash2
+- Prefix KV cache reuses the shared prompt prefix across requests; `usage.prompt_tokens_details.cached_tokens` reports reused tokens
 - Switches: `LAJILAO_MAX_BATCH`, `LAJILAO_SPLIT_MODE`, `LAJILAO_KV_INT8=1` (or `--kv-int8`), `LAJILAO_DFLASH_ADAPTIVE`, `LAJILAO_DISABLE_P2P`
 
 ## Performance

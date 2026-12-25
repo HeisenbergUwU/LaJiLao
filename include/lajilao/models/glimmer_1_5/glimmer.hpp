@@ -85,6 +85,7 @@ namespace lajilao::models::glimmer_1_5
         double decode_s = 0.0;
         double draft_s = 0.0;
         double verify_s = 0.0;
+        int prefix_reused = 0; // reused prompt tokens from prefix KV cache
     };
 
     // 优化版 Muse-Glimmer 1.5 30B 模型（sm_75）：DP4A decode、Turing INT8 Tensor Core 批量 prefill、
@@ -112,6 +113,18 @@ namespace lajilao::models::glimmer_1_5
         // 清零序列位置，保留已分配显存和权重。
         // Reset logical sequence position while keeping weights and allocations.
         void reset_sequence();
+
+        // 已缓存 KV 前缀与新 prompt 的最长公共前缀长度；至少保留 1 个 token
+        // 重新 prefill，以便得到最新的末行 logits。
+        // Longest leading token prefix already resident in KV that matches
+        // `tokens`; always leaves at least one token to prefill for fresh logits.
+        int reusable_prefix_length(const std::vector<int32_t> &tokens) const;
+
+        // 将逻辑序列位置移动到已缓存的 prefix 长度，后续 prefill/forward
+        // 会从该位置继续并覆盖旧 KV。
+        // Move the logical sequence position to a cached prefix length; later
+        // prefill/forward calls continue from there and overwrite stale KV.
+        void set_position(int pos);
 
         // 在当前序列位置前向计算一个 token，返回贪心 argmax token id。
         // 若 logits_out 非空，写入 softcap 后的词表 logits（vocab_size 个 float）。
@@ -156,7 +169,8 @@ namespace lajilao::models::glimmer_1_5
             const std::vector<int32_t> &prompt_ids, int max_new_tokens,
             DFlash2Stats *stats = nullptr,
             const std::vector<int32_t> *stop_tokens = nullptr,
-            const DFlash2TokenCallback &on_token = {});
+            const DFlash2TokenCallback &on_token = {},
+            int reuse_prefix = 0);
 
         void print_memory_usage(std::ostream &os) const;
 
