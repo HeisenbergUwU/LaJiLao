@@ -1,0 +1,3170 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Lajilao · Monitor</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <script>
+      try {
+        document.documentElement.dataset.theme =
+          localStorage.getItem("lajilao.theme") ||
+          (matchMedia("(prefers-color-scheme: dark)").matches
+            ? "dark"
+            : "light");
+      } catch {}
+    </script>
+    <style>
+      :root {
+        --font:
+          ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+          "Noto Sans SC", sans-serif;
+        --mono:
+          ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono",
+          monospace;
+        --bg: #ffffff;
+        --surface-2: #fafafa;
+        --line: #e5e5e5;
+        --line-soft: #f1f1f1;
+        --ink: #111111;
+        --ink-soft: #222222;
+        --ink-muted: #777777;
+        --accent: #111111;
+        --focus: #2563eb;
+        --danger-text: #b91c1c;
+        --danger-tint: #fef2f2;
+        --warn-text: #92400e;
+        --warn-tint: #fffbeb;
+        --code-bg: #111111;
+        --code-ink: #eeeeee;
+        color-scheme: light;
+      }
+      [data-theme="dark"] {
+        --bg: #0b0b0b;
+        --surface-2: #141414;
+        --line: #272727;
+        --line-soft: #1c1c1c;
+        --ink: #f2f2f2;
+        --ink-soft: #dddddd;
+        --ink-muted: #888888;
+        --accent: #f2f2f2;
+        --focus: #60a5fa;
+        --danger-text: #fca5a5;
+        --danger-tint: #2a1414;
+        --warn-text: #fbbf24;
+        --warn-tint: #231c0c;
+        --code-bg: #000000;
+        --code-ink: #e5e5e5;
+        color-scheme: dark;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        min-height: 100%;
+        background: var(--bg);
+        color: var(--ink);
+        font: 14px/1.65 var(--font);
+      }
+      button,
+      input,
+      select,
+      textarea {
+        font: inherit;
+        color: inherit;
+      }
+      button {
+        cursor: pointer;
+        background: transparent;
+        border: 1px solid var(--line);
+        border-radius: 3px;
+        padding: 6px 11px;
+        transition:
+          border-color 0.12s,
+          background 0.12s;
+      }
+      button:hover:not(:disabled) {
+        border-color: var(--ink-muted);
+      }
+      button:disabled {
+        opacity: 0.4;
+        cursor: default;
+      }
+      button:focus-visible,
+      input:focus-visible,
+      select:focus-visible,
+      textarea:focus-visible {
+        outline: 2px solid var(--focus);
+        outline-offset: 2px;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      a {
+        color: inherit;
+      }
+      .topbar {
+        height: 52px;
+        padding: 0 22px;
+        display: flex;
+        align-items: center;
+        gap: 20px;
+        border-bottom: 1px solid var(--line);
+        background: var(--bg);
+        position: sticky;
+        top: 0;
+        z-index: 20;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 15px;
+        font-weight: 600;
+        letter-spacing: -0.2px;
+        white-space: nowrap;
+        cursor: pointer;
+      }
+      .brand img {
+        width: 18px;
+        height: 18px;
+        display: block;
+        border-radius: 4px;
+      }
+      .tabs {
+        display: flex;
+        align-items: center;
+        gap: 2px;
+      }
+      .st-tab {
+        border: 0;
+        border-bottom: 1px solid transparent;
+        border-radius: 0;
+        background: transparent;
+        color: var(--ink-muted);
+        padding: 14px 9px 12px;
+        font-size: 13px;
+      }
+      .st-tab:hover {
+        color: var(--ink);
+      }
+      .st-tab[aria-selected="true"] {
+        color: var(--ink);
+        border-bottom-color: var(--ink);
+      }
+      .spacer {
+        flex: 1;
+      }
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        border: 0;
+        padding: 0;
+        font-size: 12px;
+        color: var(--ink-muted);
+        max-width: 280px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .pill__dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--ink-muted);
+        flex: none;
+      }
+      .pill[data-state="ok"] .pill__dot {
+        background: #16a34a;
+      }
+      .pill[data-state="degraded"] {
+        color: var(--warn-text);
+      }
+      .pill[data-state="degraded"] .pill__dot {
+        background: #ca8a04;
+      }
+      .pill[data-state="error"] {
+        color: var(--danger-text);
+      }
+      .pill[data-state="error"] .pill__dot {
+        background: #dc2626;
+      }
+      .icon-btn {
+        width: 28px;
+        height: 28px;
+        padding: 0;
+        border: 0;
+        display: grid;
+        place-items: center;
+        font-size: 14px;
+        color: var(--ink-muted);
+      }
+      main {
+        min-height: calc(100vh - 52px);
+      }
+      .view {
+        display: none;
+        min-height: calc(100vh - 52px);
+      }
+      .view.active {
+        display: flex;
+      }
+      .page {
+        width: min(1220px, 100%);
+        margin: 0 auto;
+        padding: 28px 24px 34px;
+      }
+      .top {
+        display: flex;
+        align-items: flex-end;
+        justify-content: space-between;
+        gap: 18px;
+      }
+      .top h1 {
+        margin: 0;
+        font-size: 21px;
+        font-weight: 600;
+        letter-spacing: -0.3px;
+      }
+      .top .sub {
+        margin: 4px 0 0;
+        color: var(--ink-muted);
+        font-size: 12px;
+      }
+      .controls {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      .controls button,
+      .controls select {
+        font-size: 12px;
+        padding: 5px 9px;
+      }
+      .notice {
+        margin-top: 14px;
+        padding: 8px 11px;
+        background: var(--danger-tint);
+        color: var(--danger-text);
+        border-radius: 3px;
+        font-size: 12px;
+      }
+      .cards {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        margin: 18px 0 12px;
+      }
+      .card {
+        padding: 13px 15px;
+        border-left: 1px solid var(--line);
+        min-width: 0;
+      }
+      .card:nth-child(4n + 1) {
+        border-left: 0;
+      }
+      .card:nth-child(n + 5) {
+        border-top: 1px solid var(--line);
+      }
+      .label {
+        font-size: 10px;
+        color: var(--ink-muted);
+        text-transform: uppercase;
+        letter-spacing: 0.09em;
+      }
+      .value {
+        font-size: 19px;
+        font-weight: 500;
+        line-height: 1.5;
+        margin-top: 2px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .value.loaded .dot {
+        background: #16a34a;
+      }
+      .value.busy .dot {
+        background: #ca8a04;
+      }
+      .value.phase-prefill {
+        color: var(--warn-text);
+      }
+      .value.phase-decode {
+        color: var(--ink);
+      }
+      .pill[data-phase="prefill"] .pill__dot,
+      .pill[data-phase="decode"] .pill__dot {
+        background: #ca8a04;
+      }
+      .pill[data-phase="idle"] .pill__dot {
+        background: #16a34a;
+      }
+      .dot {
+        display: inline-block;
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--ink-muted);
+        margin-right: 7px;
+      }
+      .model {
+        font: 11px var(--mono);
+        overflow-wrap: anywhere;
+        margin-top: 2px;
+        color: var(--ink-muted);
+      }
+      .small {
+        font-size: 11px;
+        color: var(--ink-muted);
+      }
+      .panel {
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        background: transparent;
+        overflow: hidden;
+      }
+      .panel + .panel {
+        margin-top: 12px;
+      }
+      .panel-bar {
+        padding: 10px 14px;
+        border-bottom: 1px solid var(--line);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .panel-bar h2 {
+        font-size: 12px;
+        margin: 0;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+      }
+      .filters {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+      }
+      .filters input,
+      .filters select {
+        padding: 5px 8px;
+        border-radius: 3px;
+        background: transparent;
+        border: 1px solid var(--line);
+        font-size: 12px;
+      }
+      #search {
+        width: 180px;
+      }
+      .gpu-grid {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 0;
+      }
+      .gpu {
+        padding: 12px 15px;
+        border-left: 1px solid var(--line);
+        min-width: 0;
+      }
+      .gpu:first-child {
+        border-left: 0;
+      }
+      .gpu-head {
+        display: flex;
+        justify-content: space-between;
+        gap: 10px;
+        font-size: 12px;
+      }
+      .gpu-name {
+        font-weight: 500;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .gpu-meta {
+        font: 11px var(--mono);
+        color: var(--ink-muted);
+        margin-top: 3px;
+      }
+      .bar {
+        height: 4px;
+        background: var(--line-soft);
+        border-radius: 2px;
+        overflow: hidden;
+        margin-top: 9px;
+      }
+      .bar > i {
+        display: block;
+        height: 100%;
+        background: var(--ink);
+        width: 0;
+      }
+      .models-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12px;
+      }
+      .models-table th,
+      .models-table td {
+        text-align: left;
+        padding: 8px 12px;
+        border-bottom: 1px solid var(--line-soft);
+        vertical-align: top;
+      }
+      .models-table th {
+        font-weight: 400;
+        color: var(--ink-muted);
+        font-size: 11px;
+        white-space: nowrap;
+      }
+      .models-table tr:last-child td {
+        border-bottom: 0;
+      }
+      .models-table code {
+        font: 11px var(--mono);
+        color: var(--ink-soft);
+        word-break: break-all;
+      }
+      .workspace {
+        display: grid;
+        grid-template-columns: minmax(340px, 40%) minmax(0, 1fr);
+        min-height: 450px;
+      }
+      .requests {
+        border-right: 1px solid var(--line);
+        max-height: 620px;
+        overflow: auto;
+      }
+      .request {
+        display: block;
+        width: 100%;
+        border: 0;
+        border-bottom: 1px solid var(--line-soft);
+        border-radius: 0;
+        padding: 10px 13px;
+        text-align: left;
+        background: transparent;
+      }
+      .request.selected,
+      .request:hover {
+        background: var(--surface-2);
+      }
+      .row {
+        display: flex;
+        justify-content: space-between;
+        gap: 10px;
+        align-items: center;
+      }
+      .endpoint {
+        font: 11px var(--mono);
+        margin: 4px 0 3px;
+        overflow-wrap: anywhere;
+        color: var(--ink-soft);
+      }
+      .tag {
+        font-size: 10px;
+        border-radius: 2px;
+        padding: 1px 5px;
+        background: var(--surface-2);
+        color: var(--ink-muted);
+        white-space: nowrap;
+        border: 1px solid var(--line-soft);
+      }
+      .tag.completed {
+        color: #166534;
+        background: #f0fdf4;
+        border-color: #dcfce7;
+      }
+      [data-theme="dark"] .tag.completed {
+        color: #86efac;
+        background: #102a18;
+        border-color: #173a24;
+      }
+      .tag.error {
+        color: var(--danger-text);
+        background: var(--danger-tint);
+        border-color: transparent;
+      }
+      .tag.generating,
+      .tag.queued,
+      .tag.loading,
+      .tag.prefill,
+      .tag.decode {
+        color: var(--warn-text);
+        background: var(--warn-tint);
+        border-color: transparent;
+      }
+      .req-stats {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        font: 10px var(--mono);
+        color: var(--ink-muted);
+        margin-top: 3px;
+      }
+      .detail {
+        min-width: 0;
+        padding: 14px;
+      }
+      .empty.small-empty {
+        padding: 64px 20px;
+      }
+      .empty strong {
+        display: block;
+        color: var(--ink);
+        font-size: 15px;
+        font-weight: 600;
+        margin-bottom: 5px;
+      }
+      .detail-title {
+        font: 12px var(--mono);
+        overflow-wrap: anywhere;
+      }
+      .facts {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 7px;
+        margin: 12px 0;
+      }
+      .fact {
+        background: transparent;
+        border: 1px solid var(--line-soft);
+        border-radius: 3px;
+        padding: 6px 8px;
+        min-width: 0;
+      }
+      .fact span {
+        font-size: 10px;
+        color: var(--ink-muted);
+        display: block;
+      }
+      .fact b {
+        font-weight: 500;
+        font-size: 12px;
+        display: block;
+        overflow-wrap: anywhere;
+      }
+      .detail-tabs {
+        display: flex;
+        align-items: center;
+        gap: 3px;
+        border-bottom: 1px solid var(--line);
+        padding-bottom: 7px;
+        flex-wrap: wrap;
+      }
+      .detail-tabs button {
+        padding: 4px 8px;
+        border-color: transparent;
+        background: transparent;
+        font-size: 12px;
+      }
+      .detail-tabs button[aria-selected="true"] {
+        background: var(--surface-2);
+        color: var(--ink);
+      }
+      .detail-tabs #copy-btn {
+        margin-left: auto;
+        border-color: var(--line);
+      }
+      pre.content {
+        margin: 10px 0 0;
+        padding: 11px 12px;
+        background: var(--surface-2);
+        border: 1px solid var(--line-soft);
+        border-radius: 3px;
+        font: 11px/1.6 var(--mono);
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        max-height: 360px;
+        overflow: auto;
+        min-height: 150px;
+      }
+      .detail-error {
+        margin: 10px 0;
+        padding: 8px 10px;
+        border-radius: 3px;
+        background: var(--danger-tint);
+        color: var(--danger-text);
+        font-size: 12px;
+        overflow-wrap: anywhere;
+      }
+      footer.page-foot {
+        margin-top: 12px;
+        font-size: 11px;
+        color: var(--ink-muted);
+        display: flex;
+        justify-content: space-between;
+        gap: 16px;
+        flex-wrap: wrap;
+      }
+      #view-chat {
+        flex-direction: column;
+        align-items: center;
+        height: calc(100vh - 52px);
+        min-height: 520px;
+      }
+      .chat-shell {
+        width: min(820px, 100%);
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        padding: 0 20px;
+      }
+      .chat-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 20px 0 12px;
+      }
+      .chat-head h1 {
+        margin: 0;
+        font-size: 17px;
+        font-weight: 600;
+        letter-spacing: -0.2px;
+      }
+      .chat-head p {
+        margin: 2px 0 0;
+        font-size: 11px;
+        color: var(--ink-muted);
+      }
+      .chat-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+      }
+      .chat-actions select,
+      .chat-actions button {
+        font-size: 12px;
+        padding: 5px 8px;
+      }
+      .chat-actions select {
+        max-width: 230px;
+      }
+      select,
+      input[type="number"] {
+        border: 1px solid var(--line);
+        background: var(--bg);
+        border-radius: 3px;
+        padding: 5px 7px;
+      }
+      .messages {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 4px 0 24px;
+      }
+      .empty {
+        min-height: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        padding: 36px 16px;
+        color: var(--ink-muted);
+      }
+      .empty__title {
+        font-size: 21px;
+        font-weight: 500;
+        letter-spacing: -0.3px;
+        color: var(--ink);
+        margin-bottom: 6px;
+      }
+      .empty__sub {
+        max-width: 460px;
+        font-size: 12px;
+        margin-bottom: 18px;
+      }
+      .suggestions {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        justify-content: center;
+        max-width: 680px;
+      }
+      .suggestion {
+        border-radius: 999px;
+        padding: 5px 11px;
+        font-size: 12px;
+        color: var(--ink-muted);
+        background: transparent;
+      }
+      .msg {
+        display: block;
+        padding: 14px 0;
+        border-bottom: 1px solid var(--line-soft);
+      }
+      .msg:last-child {
+        border-bottom: 0;
+      }
+      .msg__main {
+        min-width: 0;
+        max-width: 100%;
+      }
+      .msg__meta {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 10px;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        color: var(--ink-muted);
+        margin: 0 0 5px;
+      }
+      .msg__body {
+        padding: 0;
+        border: 0;
+        background: transparent !important;
+        line-height: 1.7;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+      }
+      .msg.user .msg__body {
+        white-space: pre-wrap;
+      }
+      .msg__body code {
+        font-family: var(--mono);
+        font-size: 0.9em;
+        background: var(--surface-2);
+        border-radius: 2px;
+        padding: 1px 4px;
+      }
+      .msg__body pre {
+        margin: 10px 0;
+        background: var(--code-bg);
+        color: var(--code-ink);
+        border-radius: 3px;
+        padding: 11px 12px;
+        overflow: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .msg__body pre code {
+        background: transparent;
+        padding: 0;
+        color: inherit;
+        font-size: 12px;
+        line-height: 1.55;
+      }
+      .msg__body.streaming:after {
+        content: "\258d";
+        color: var(--ink-muted);
+        animation: blink 1s steps(2, start) infinite;
+        margin-left: 2px;
+      }
+      @keyframes blink {
+        50% {
+          opacity: 0;
+        }
+      }
+      .msg__error {
+        color: var(--danger-text);
+        background: var(--danger-tint) !important;
+        border-radius: 3px;
+        padding: 8px 10px;
+        font-size: 12px;
+      }
+      .composer-wrap {
+        padding: 8px 0 12px;
+        position: sticky;
+        bottom: 0;
+        background: var(--bg);
+      }
+      .composer {
+        background: var(--bg);
+        border: 1px solid var(--line);
+        border-radius: 5px;
+        overflow: hidden;
+      }
+      .composer textarea {
+        display: block;
+        width: 100%;
+        height: 64px;
+        min-height: 64px;
+        max-height: 64px;
+        resize: none;
+        overflow-y: auto;
+        border: 0;
+        background: transparent;
+        padding: 11px 12px 6px;
+        line-height: 1.6;
+        outline: none;
+      }
+      .composer__bar {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 8px 8px 12px;
+        flex-wrap: wrap;
+      }
+      .composer__opts {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        flex-wrap: wrap;
+        color: var(--ink-muted);
+        font-size: 11px;
+      }
+      .composer__opts label {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        white-space: nowrap;
+      }
+      .composer__opts input[type="number"] {
+        width: 66px;
+        padding: 4px 6px;
+        font-size: 11px;
+        background: transparent;
+      }
+      .composer__send {
+        margin-left: auto;
+        background: var(--ink);
+        border-color: var(--ink);
+        color: var(--bg);
+        font-weight: 500;
+        font-size: 12px;
+        padding: 6px 15px;
+      }
+      .composer__send:hover:not(:disabled) {
+        background: var(--ink);
+        border-color: var(--ink);
+        opacity: 0.85;
+      }
+      .footnote {
+        text-align: center;
+        font-size: 10px;
+        color: var(--ink-muted);
+        margin: 7px 0 0;
+      }
+      #view-api {
+        flex-direction: column;
+      }
+      .about-sections {
+        margin-top: 20px;
+        border-top: 1px solid var(--line);
+      }
+      .about-row {
+        display: grid;
+        grid-template-columns: 180px minmax(0, 1fr);
+        gap: 18px;
+        padding: 16px 0;
+        border-bottom: 1px solid var(--line);
+      }
+      .about-row h2 {
+        margin: 0;
+        font-size: 12px;
+        font-weight: 600;
+      }
+      .about-row p,
+      .about-row li {
+        color: var(--ink-soft);
+        font-size: 12px;
+        margin: 0;
+      }
+      .about-row ul {
+        margin: 0;
+        padding-left: 16px;
+      }
+      .about-row code {
+        font: 11px var(--mono);
+      }
+      .endpoint-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12px;
+        max-width: 620px;
+      }
+      .endpoint-table th,
+      .endpoint-table td {
+        text-align: left;
+        padding: 5px 4px;
+        border-bottom: 1px solid var(--line-soft);
+        vertical-align: top;
+      }
+      .endpoint-table th {
+        color: var(--ink-muted);
+        font-weight: 400;
+        font-size: 11px;
+      }
+      .endpoint-table code {
+        font: 11px var(--mono);
+      }
+      @media (max-width: 900px) {
+        .cards {
+          grid-template-columns: repeat(2, 1fr);
+        }
+        .card:nth-child(4n + 1) {
+          border-left: 1px solid var(--line);
+        }
+        .card:nth-child(odd) {
+          border-left: 0;
+        }
+        .card:nth-child(n + 3) {
+          border-top: 1px solid var(--line);
+        }
+        .workspace {
+          grid-template-columns: 1fr;
+        }
+        .requests {
+          border-right: 0;
+          border-bottom: 1px solid var(--line);
+          max-height: 240px;
+        }
+        .top {
+          align-items: flex-start;
+          flex-direction: column;
+        }
+        .gpu-grid {
+          grid-template-columns: 1fr;
+        }
+        .gpu {
+          border-left: 0;
+          border-top: 1px solid var(--line);
+        }
+        .gpu:first-child {
+          border-top: 0;
+        }
+      }
+      @media (max-width: 640px) {
+        .topbar {
+          padding: 0 12px;
+          gap: 8px;
+        }
+        .tabs {
+          gap: 0;
+        }
+        .st-tab {
+          padding: 14px 7px 12px;
+        }
+        .pill {
+          max-width: 130px;
+        }
+        .page {
+          padding: 20px 12px;
+        }
+        .chat-shell {
+          padding: 0 12px;
+        }
+        .cards {
+          grid-template-columns: 1fr;
+        }
+        .card {
+          border-left: 0 !important;
+          border-top: 1px solid var(--line);
+        }
+        .card:first-child {
+          border-top: 0;
+        }
+        .facts {
+          grid-template-columns: repeat(2, 1fr);
+        }
+        .panel-bar {
+          align-items: flex-start;
+          flex-direction: column;
+        }
+        .filters {
+          justify-content: flex-start;
+        }
+        .composer__opts {
+          width: 100%;
+        }
+        .composer__send {
+          margin-left: auto;
+        }
+        .about-row {
+          grid-template-columns: 1fr;
+          gap: 6px;
+        }
+      }
+      .text-btn {
+        font-size: 12px;
+        padding: 5px 9px;
+      }
+      .settings-pop {
+        position: fixed;
+        top: 58px;
+        right: 18px;
+        width: 290px;
+        z-index: 40;
+        background: var(--bg);
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        padding: 13px 14px;
+        box-shadow: none;
+      }
+      .settings-pop h3 {
+        margin: 0 0 10px;
+        font-size: 12px;
+        font-weight: 600;
+      }
+      .settings-pop label {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        font-size: 12px;
+        color: var(--ink-soft);
+        margin: 8px 0;
+      }
+      .settings-pop select,
+      .settings-pop input {
+        width: 160px;
+        font-size: 12px;
+        padding: 4px 6px;
+        border: 1px solid var(--line);
+        background: var(--bg);
+        border-radius: 3px;
+      }
+      .settings-pop input[type="range"] {
+        padding: 0;
+        border: 0;
+        background: transparent;
+        accent-color: var(--ink);
+      }
+      #reasoning-label {
+        text-align: right;
+        margin: -4px 0 6px;
+      }
+      .settings-pop p {
+        margin: 10px 0 0;
+        line-height: 1.5;
+      }
+      .sys-grid {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+      }
+      .sys-item {
+        padding: 12px 15px;
+        border-left: 1px solid var(--line);
+        min-width: 0;
+      }
+      .sys-item:first-child {
+        border-left: 0;
+      }
+      .sys-head {
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+        align-items: baseline;
+        font-size: 12px;
+      }
+      .sys-head b {
+        font-weight: 500;
+        font-size: 15px;
+      }
+      .sys-item .bar {
+        margin-top: 7px;
+      }
+      .sys-item .small {
+        margin-top: 5px;
+        font-family: var(--mono);
+        font-size: 10px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .gpu-bars {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 9px;
+        margin-top: 8px;
+      }
+      .gpu-bars .small {
+        font-size: 10px;
+        font-family: var(--mono);
+      }
+      .state-machine {
+        padding: 12px 15px;
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+      }
+      .state-flow {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+        font: 11px var(--mono);
+        color: var(--ink-muted);
+      }
+      .state-node {
+        padding: 2px 6px;
+        border: 1px solid var(--line);
+        border-radius: 2px;
+        background: transparent;
+        color: var(--ink-muted);
+      }
+      .state-node.active {
+        border-color: var(--ink);
+        color: var(--ink);
+      }
+      .state-node[data-state="decode"].active,
+      .state-node[data-state="generating"].active {
+        background: var(--accent-tint);
+        border-color: var(--ink);
+        color: var(--ink);
+      }
+      .state-node[data-state="prefill"].active,
+      .state-node[data-state="loading"].active,
+      .state-node[data-state="queued"].active {
+        background: var(--warn-tint);
+        border-color: var(--warn-text);
+        color: var(--warn-text);
+      }
+      .state-node[data-state="error"].active {
+        background: var(--danger-tint);
+        border-color: var(--danger-text);
+        color: var(--danger-text);
+      }
+      .state-arrow {
+        color: var(--ink-muted);
+      }
+      .state-current {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        font-size: 12px;
+        color: var(--ink-soft);
+      }
+      #engine-state {
+        font: 12px var(--mono);
+        padding: 3px 8px;
+        border: 1px solid var(--ink);
+        border-radius: 2px;
+        color: var(--ink);
+      }
+      #state-counts {
+        font: 10px var(--mono);
+        color: var(--ink-muted);
+      }
+      @media (max-width: 900px) {
+        .sys-grid {
+          grid-template-columns: repeat(2, 1fr);
+        }
+        .sys-item:nth-child(odd) {
+          border-left: 0;
+        }
+        .sys-item:nth-child(n + 3) {
+          border-top: 1px solid var(--line);
+        }
+        .gpu-bars {
+          grid-template-columns: 1fr;
+        }
+      }
+      .thinking {
+        margin: 0 0 9px;
+        padding-left: 10px;
+        border-left: 1px solid var(--line);
+        font-size: 12px;
+        color: var(--ink-muted);
+      }
+      .thinking summary {
+        cursor: pointer;
+        user-select: none;
+        font-size: 11px;
+        color: var(--ink-muted);
+      }
+      .thinking-body {
+        margin-top: 7px;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        line-height: 1.6;
+        max-height: 320px;
+        overflow: auto;
+      }
+      .about-row pre {
+        margin: 0;
+        padding: 9px 10px;
+        background: var(--surface-2);
+        border: 1px solid var(--line-soft);
+        border-radius: 3px;
+        font: 11px/1.6 var(--mono);
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        max-width: 760px;
+      }
+    </style>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand" id="brand-btn" title="lajilao">
+        <img src="/logo.svg" alt="" width="18" height="18" />lajilao
+      </div>
+      <nav class="tabs" role="tablist" data-i18n-aria-label="nav_views" aria-label="视图">
+        <button class="st-tab" role="tab" data-tab="chat" aria-selected="true" data-i18n="tab_chat">对话</button>
+        <button class="st-tab" role="tab" data-tab="monitor" aria-selected="false" data-i18n="tab_monitor">监控</button>
+        <button class="st-tab" role="tab" data-tab="api" aria-selected="false" data-i18n="tab_api">服务接口</button>
+      </nav>
+      <span class="spacer"></span>
+      <span class="pill" id="status-pill" data-state="degraded" role="status" aria-live="polite">
+        <span class="pill__dot"></span><span id="pill-text" data-i18n="connecting">连接中…</span>
+      </span>
+      <button class="text-btn" id="lang-btn" type="button" aria-label="切换语言">EN</button>
+      <button class="text-btn" id="api-key-btn" type="button" aria-expanded="false">API Key</button>
+      <button class="text-btn" id="settings-btn" type="button" aria-expanded="false" data-i18n="settings">设置</button>
+      <button class="icon-btn" id="theme-btn" type="button" data-i18n-title="theme_toggle" data-i18n-aria-label="theme_toggle" title="切换亮/暗主题" aria-label="切换亮/暗主题">◐</button>
+    </header>
+
+    <div class="settings-pop" id="settings-pop" hidden>
+      <h3 data-i18n="settings_title">对话设置</h3>
+      <label>
+        <span data-i18n="label_model">模型</span>
+        <select id="model-select" data-i18n-aria-label="label_model" aria-label="模型"></select>
+      </label>
+      <label>
+        <span data-i18n="label_temperature">温度</span>
+        <input id="temperature" type="number" min="0" max="2" step="0.1" value="1" />
+      </label>
+      <label>
+        Top-p
+        <input id="top-p" type="number" min="0.05" max="1" step="0.05" value="1" />
+      </label>
+      <label>
+        <span data-i18n="label_reasoning">思考强度</span>
+        <input id="reasoning-effort" type="range" min="0" max="4" step="1" value="1" />
+      </label>
+      <div class="small" id="reasoning-label">low · 8</div>
+      <p class="small" data-i18n="settings_help">温度默认 1（采样）；温度 0 使用贪心 / DFlash2。思考强度：关闭 / low 8 / medium 32 / high 256 / xhigh 512。</p>
+    </div>
+
+    <div class="settings-pop" id="auth-pop" hidden>
+      <h3>API Key</h3>
+      <input id="api-key-input" type="password" data-i18n-placeholder="api_key_placeholder" placeholder="部署时设置的 API Key" autocomplete="off" />
+      <div style="display: flex; gap: 6px; margin-top: 9px">
+        <button id="api-key-save" class="primary" type="button" data-i18n="save">保存</button>
+        <button id="api-key-clear" type="button" data-i18n="clear">清除</button>
+      </div>
+      <p class="small" id="auth-note" data-i18n="auth_note">保存在 sessionStorage，仅当前标签页使用；请求通过 Authorization: Bearer 发送。</p>
+    </div>
+
+    <main>
+      <section class="view" id="view-monitor" role="tabpanel">
+        <div class="page">
+          <div class="top">
+            <div>
+              <h1 data-i18n="monitor_title">监控</h1>
+              <p class="sub" data-i18n="monitor_sub">模型、显存、引擎状态与每一次 API 请求。</p>
+            </div>
+            <div class="controls">
+              <button id="refresh-btn" type="button" data-i18n="refresh">刷新</button>
+              <button id="clear-monitor-btn" type="button" data-i18n-title="clear_selection_title" title="只清空当前页面选择的请求详情" data-i18n="clear_selection">取消选择</button>
+            </div>
+          </div>
+          <div id="monitor-error" class="notice" role="status" hidden></div>
+          <div class="cards">
+            <div class="card">
+              <div class="label" data-i18n="ai_state">AI 推理状态</div>
+              <div id="inference-phase" class="value">idle</div>
+              <div id="inference-detail" class="small" data-i18n="no_active_requests">没有活跃请求</div>
+            </div>
+            <div class="card">
+              <div class="label" data-i18n="live_speed">实时推理速度</div>
+              <div id="live-speed" class="value">—</div>
+              <div id="live-speed-meta" class="small" data-i18n="live_idle_meta">空闲时显示平均 decode</div>
+            </div>
+            <div class="card">
+              <div class="label" data-i18n="model_state">模型状态</div>
+              <div id="model-state" class="value">
+                <span class="dot"></span><span id="loaded-text" data-i18n="connecting">连接中…</span>
+              </div>
+              <div id="model-name" class="model">/api/status</div>
+            </div>
+            <div class="card">
+              <div class="label" data-i18n="queue_active">队列 / 活跃</div>
+              <div id="queue-text" class="value">—</div>
+              <div id="active-text" class="small" data-i18n="waiting_state">等待状态</div>
+            </div>
+            <div class="card">
+              <div class="label" data-i18n="total_requests">累计请求</div>
+              <div id="total-requests" class="value">—</div>
+              <div id="retained-text" class="small" data-i18n="retained_100">保留最近 100 条</div>
+            </div>
+            <div class="card">
+              <div class="label" data-i18n="total_tokens">累计 tokens</div>
+              <div id="total-tokens" class="value">—</div>
+              <div id="token-split" class="small" data-i18n="prompt_completion">prompt / completion</div>
+            </div>
+            <div class="card">
+              <div class="label" data-i18n="avg_ttft">平均首 token</div>
+              <div id="avg-ttft" class="value">—</div>
+              <div id="avg-wall" class="small" data-i18n="avg_total_placeholder">平均总耗时 —</div>
+            </div>
+            <div class="card">
+              <div class="label" data-i18n="avg_decode">平均 decode</div>
+              <div id="avg-speed" class="value">—</div>
+              <div class="small" data-i18n="avg_decode_hint">首 token 之后估算</div>
+            </div>
+            <div class="card">
+              <div class="label" data-i18n="uptime">运行时间</div>
+              <div id="uptime" class="value">—</div>
+              <div id="server-addr" class="small">—</div>
+            </div>
+            <div class="card">
+              <div class="label" data-i18n="success_error">成功 / 错误</div>
+              <div id="result-counts" class="value">—</div>
+              <div id="finish-info" class="small" data-i18n="retained_stats">保留记录统计</div>
+            </div>
+          </div>
+
+          <section class="panel" id="system-panel" style="margin-top: 12px">
+            <div class="panel-bar">
+              <h2 data-i18n="system">系统</h2>
+              <span class="small" id="host-meta"></span>
+            </div>
+            <div class="sys-grid" id="system-grid">
+              <div class="sys-item">
+                <div class="sys-head">
+                  <span>CPU</span><b id="cpu-percent">—</b>
+                </div>
+                <div class="bar"><i id="cpu-bar"></i></div>
+                <div class="small" id="cpu-meta">—</div>
+              </div>
+              <div class="sys-item">
+                <div class="sys-head">
+                  <span data-i18n="memory">内存</span><b id="mem-percent">—</b>
+                </div>
+                <div class="bar"><i id="mem-bar"></i></div>
+                <div class="small" id="mem-meta">—</div>
+              </div>
+              <div class="sys-item">
+                <div class="sys-head">
+                  <span data-i18n="disk_root">硬盘 /</span><b id="disk-percent">—</b>
+                </div>
+                <div class="bar"><i id="disk-bar"></i></div>
+                <div class="small" id="disk-meta">—</div>
+              </div>
+              <div class="sys-item">
+                <div class="sys-head">
+                  <span data-i18n="load">负载</span><b id="load-avg">—</b>
+                </div>
+                <div class="small" id="load-meta">—</div>
+                <div class="small" id="kernel-meta"></div>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel" style="margin-top: 12px">
+            <div class="panel-bar">
+              <h2 data-i18n="state_machine">状态机</h2>
+              <span class="small" id="state-note"></span>
+            </div>
+            <div class="state-machine">
+              <div class="state-current">
+                <span data-i18n="current_state">当前状态</span><span id="engine-state">—</span>
+              </div>
+              <div class="state-flow" id="state-flow">
+                <span class="state-node" data-state="no_model">no_model</span><span class="state-arrow">→</span><span class="state-node" data-state="idle">idle</span><span class="state-arrow">→</span><span class="state-node" data-state="queued">queued</span><span class="state-arrow">→</span><span class="state-node" data-state="loading">loading</span><span class="state-arrow">→</span><span class="state-node" data-state="prefill">prefill</span><span class="state-arrow">→</span><span class="state-node" data-state="decode">decode</span><span class="state-arrow">→</span><span class="state-node" data-state="completed">completed</span><span class="state-arrow">/</span><span class="state-node" data-state="error">error</span>
+              </div>
+              <div id="state-counts">queued 0 · loading 0 · prefill 0 · decode 0 · completed 0 · error 0</div>
+            </div>
+          </section>
+
+          <section class="panel" id="gpu-panel" style="margin-top: 12px">
+            <div class="panel-bar">
+              <h2>GPU</h2>
+              <span class="small" id="gpu-note"></span>
+            </div>
+            <div class="gpu-grid" id="gpu-grid"></div>
+          </section>
+
+          <section class="panel" style="margin-top: 12px">
+            <div class="panel-bar">
+              <h2 data-i18n="configured_models">已配置模型</h2>
+              <span class="small" id="model-count"></span>
+            </div>
+            <div style="overflow: auto">
+              <table class="models-table">
+                <thead>
+                  <tr>
+                    <th data-i18n="col_name">名称</th>
+                    <th data-i18n="col_status">状态</th>
+                    <th>GPU</th>
+                    <th>Context</th>
+                    <th>Split</th>
+                    <th>DFlash2</th>
+                    <th data-i18n="col_path">路径</th>
+                  </tr>
+                </thead>
+                <tbody id="models-body"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="panel" style="margin-top: 12px">
+            <div class="panel-bar">
+              <h2 data-i18n="requests">请求</h2>
+              <div class="filters">
+                <input id="search" type="search" data-i18n-placeholder="search_placeholder" placeholder="搜索 ID / 端点 / 模型" data-i18n-aria-label="search_aria" aria-label="搜索请求" />
+                <select id="model-filter" data-i18n-aria-label="filter_model_aria" aria-label="模型筛选">
+                  <option value="all" data-i18n="all_models">全部模型</option>
+                </select>
+                <select id="filter" data-i18n-aria-label="filter_status_aria" aria-label="请求状态">
+                  <option value="all" data-i18n="all_status">全部状态</option>
+                  <option value="active" data-i18n="status_active">进行中</option>
+                  <option value="completed" data-i18n="status_completed">已完成</option>
+                  <option value="error" data-i18n="status_error">错误</option>
+                </select>
+              </div>
+            </div>
+            <div class="workspace">
+              <div class="requests" id="requests" data-i18n-aria-label="requests_list_aria" aria-label="请求列表"></div>
+              <div class="detail">
+                <div class="empty small-empty" id="no-selection">
+                  <strong data-i18n="select_request">选择一条请求</strong>
+                  <span data-i18n="select_request_hint">查看首 token、tokens、耗时、输入输出、请求体和响应。</span>
+                </div>
+                <div id="selection" hidden>
+                  <div class="row">
+                    <div class="detail-title" id="detail-title"></div>
+                    <span class="tag" id="detail-status"></span>
+                  </div>
+                  <div class="small" id="detail-time"></div>
+                  <div class="facts">
+                    <div class="fact"><span data-i18n="total_wall">总耗时</span><b id="detail-wall">—</b></div>
+                    <div class="fact"><span data-i18n="queue_time">排队</span><b id="detail-queue">—</b></div>
+                    <div class="fact"><span data-i18n="first_token">首 token</span><b id="detail-first">—</b></div>
+                    <div class="fact"><span>Prompt tokens</span><b id="detail-prompt">—</b></div>
+                    <div class="fact"><span>Completion tokens</span><b id="detail-tokens">—</b></div>
+                    <div class="fact"><span data-i18n="decode_speed">Decode 速度</span><b id="detail-speed">—</b></div>
+                    <div class="fact"><span data-i18n="label_model">模型</span><b id="detail-model">—</b></div>
+                    <div class="fact"><span>HTTP</span><b id="detail-http">—</b></div>
+                    <div class="fact"><span data-i18n="response_format">响应格式</span><b id="detail-format">—</b></div>
+                    <div class="fact"><span>Finish reason</span><b id="detail-finish">—</b></div>
+                    <div class="fact"><span data-i18n="output_chars">输出字符数</span><b id="detail-chars">—</b></div>
+                    <div class="fact"><span data-i18n="endpoint">端点</span><b id="detail-path">—</b></div>
+                  </div>
+                  <div class="detail-error" id="detail-error" hidden></div>
+                  <div class="detail-tabs" role="tablist" data-i18n-aria-label="request_content_aria" aria-label="请求内容">
+                    <button role="tab" data-pane="input" aria-selected="true" data-i18n="pane_input">输入</button>
+                    <button role="tab" data-pane="output" aria-selected="false" data-i18n="pane_output">输出</button>
+                    <button role="tab" data-pane="reasoning" aria-selected="false" data-i18n="pane_reasoning">思考</button>
+                    <button role="tab" data-pane="request" aria-selected="false" data-i18n="pane_request">请求体</button>
+                    <button role="tab" data-pane="response" aria-selected="false" data-i18n="pane_response">响应</button>
+                    <button role="tab" data-pane="error" aria-selected="false" data-i18n="pane_error">错误</button>
+                    <button id="copy-btn" type="button" data-i18n="copy">复制</button>
+                  </div>
+                  <div id="content-note" class="small" style="margin-top: 8px"></div>
+                  <pre class="content" id="detail-content" role="tabpanel" data-i18n-aria-label="request_content_aria" aria-label="请求内容"></pre>
+                </div>
+              </div>
+            </div>
+          </section>
+          <footer class="page-foot">
+            <span id="monitor-foot" data-i18n="monitor_foot">请求记录保存在服务端内存（最近 100 条），刷新页面不丢失，重启 lajilao-server 后清空。</span>
+            <span id="updated-text" data-i18n="connecting">连接中…</span>
+          </footer>
+        </div>
+      </section>
+
+      <section class="view active" id="view-chat" role="tabpanel">
+        <div class="chat-shell">
+          <div class="chat-head">
+            <div>
+              <h1 data-i18n="chat_title">对话</h1>
+              <p id="chat-sub">Muse-Glimmer 1.5 · 双卡 tensor parallel · DFlash2</p>
+            </div>
+            <div class="chat-actions">
+              <button id="new-chat" type="button" data-i18n="new_chat">新对话</button>
+            </div>
+          </div>
+          <div class="messages" id="messages" aria-live="polite"></div>
+          <div class="composer-wrap">
+            <form class="composer" id="composer">
+              <textarea id="input" rows="2" data-i18n-placeholder="message_placeholder" placeholder="输入消息…（Enter 发送，Shift+Enter 换行）" data-i18n-aria-label="message_aria" aria-label="消息"></textarea>
+              <div class="composer__bar">
+                <button id="stop-btn" type="button" hidden data-i18n="stop">停止</button>
+                <button class="composer__send" id="send-btn" type="submit" data-i18n="send">发送</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <section class="view" id="view-api" role="tabpanel">
+        <div class="page">
+          <div class="top">
+            <div>
+              <h1 data-i18n="api_title">服务接口</h1>
+              <p class="sub" data-i18n="api_sub">OpenAI 兼容 API 与监控接口。</p>
+            </div>
+          </div>
+          <div class="about-sections">
+            <div class="about-row">
+              <h2 data-i18n="api_base_title">基础地址</h2>
+              <p data-i18n-html="api_base_html">OpenAI 兼容前缀：<code>/v1</code> · 默认监听 <code>http://127.0.0.1:7999</code> · 支持流式 SSE 与非流式 JSON。</p>
+            </div>
+            <div class="about-row">
+              <h2 data-i18n="api_endpoints_title">接口列表</h2>
+              <table class="endpoint-table">
+                <thead>
+                  <tr>
+                    <th data-i18n="api_col_method">方法</th>
+                    <th data-i18n="api_col_path">路径</th>
+                    <th data-i18n="api_col_desc">说明</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr><td>GET</td><td><code>/</code></td><td data-i18n="api_desc_root">监控 / 对话页面</td></tr>
+                  <tr><td>GET</td><td><code>/health</code></td><td data-i18n="api_desc_health">服务健康状态、已加载模型、排队数</td></tr>
+                  <tr><td>GET</td><td><code>/api/status</code></td><td data-i18n="api_desc_status">完整状态：模型、GPU、CPU/内存/硬盘、推理阶段与速度、状态机</td></tr>
+                  <tr><td>GET</td><td><code>/api/requests</code></td><td data-i18n="api_desc_requests">最近 100 条 API 请求列表与汇总</td></tr>
+                  <tr><td>GET</td><td><code>/api/requests?id=&lt;id&gt;</code></td><td data-i18n="api_desc_request_detail">单条请求详情：输入、思考、输出、请求体、响应、错误</td></tr>
+                  <tr><td>GET</td><td><code>/v1/models</code></td><td data-i18n="api_desc_models">OpenAI 兼容模型列表</td></tr>
+                  <tr><td>POST</td><td><code>/v1/chat/completions</code></td><td data-i18n-html="api_desc_chat">OpenAI 兼容对话，支持 SSE 与 <code>reasoning_content</code></td></tr>
+                  <tr><td>POST</td><td><code>/v1/completions</code></td><td data-i18n="api_desc_completions">OpenAI 兼容文本补全</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="about-row">
+              <h2 data-i18n="api_example_title">对话示例</h2>
+              <pre id="api-example">
+curl -sS http://127.0.0.1:7999/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer YOUR_API_KEY' \
+  -d '{"model":"glimmer","messages":[{"role":"user","content":"Hello"}],"temperature":1,"stream":true}'</pre>
+            </div>
+            <div class="about-row">
+              <h2 data-i18n="api_stream_title">流式字段</h2>
+              <p data-i18n-html="api_stream_html">SSE 每帧为 <code>data: {...}</code>：最终回答在 <code>choices[0].delta.content</code>，思考过程在 <code>choices[0].delta.reasoning_content</code>，用量在最终帧的 <code>usage</code>；以 <code>data: [DONE]</code> 结束。非流式响应在 <code>choices[0].message</code> 中返回 <code>content</code> 与 <code>reasoning_content</code>。</p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+    <script>
+      "use strict";
+      const $ = (e) => document.getElementById(e),
+        state = {
+          apiKey: sessionStorage.getItem("lajilao.apiKey") || "",
+          lang: (() => {
+            try {
+              const saved = localStorage.getItem("lajilao.lang");
+              if (saved === "zh" || saved === "en") return saved;
+            } catch {}
+            return (navigator.language || "zh").toLowerCase().startsWith("zh")
+              ? "zh"
+              : "en";
+          })(),
+          tab: "chat",
+          models: [],
+          model: localStorage.getItem("lajilao.model") || "",
+          health: null,
+          serverStatus: null,
+          summary: {},
+          records: [],
+          selected: null,
+          detail: null,
+          pane: "input",
+          streaming: !1,
+          abort: null,
+          messages: [],
+          listStamp: "",
+          detailStamp: "",
+          modelOptionsStamp: "",
+        };
+      const I18N = {
+        zh: {
+          title: "Lajilao · 监控",
+          nav_views: "视图",
+          tab_chat: "对话",
+          tab_monitor: "监控",
+          tab_api: "服务接口",
+          connecting: "连接中…",
+          switch_language: "切换语言",
+          settings: "设置",
+          theme_toggle: "切换亮/暗主题",
+          settings_title: "对话设置",
+          label_model: "模型",
+          label_temperature: "温度",
+          label_reasoning: "思考强度",
+          settings_help:
+            "温度默认 1（采样）；温度 0 使用贪心 / DFlash2。思考强度：关闭 / low 8 / medium 32 / high 256 / xhigh 512。",
+          api_key_placeholder: "部署时设置的 API Key",
+          save: "保存",
+          clear: "清除",
+          auth_note:
+            "保存在 sessionStorage，仅当前标签页使用；请求通过 Authorization: Bearer 发送。",
+          monitor_title: "监控",
+          monitor_sub: "模型、显存、引擎状态与每一次 API 请求。",
+          refresh: "刷新",
+          clear_selection_title: "只清空当前页面选择的请求详情",
+          clear_selection: "取消选择",
+          ai_state: "AI 推理状态",
+          live_speed: "实时推理速度",
+          live_idle_meta: "空闲时显示平均 decode",
+          model_state: "模型状态",
+          queue_active: "队列 / 活跃",
+          waiting_state: "等待状态",
+          total_requests: "累计请求",
+          retained_100: "保留最近 100 条",
+          total_tokens: "累计 tokens",
+          prompt_completion: "prompt / completion",
+          avg_ttft: "平均首 token",
+          avg_total_placeholder: "平均总耗时 —",
+          avg_decode: "平均 decode",
+          avg_decode_hint: "首 token 之后估算",
+          uptime: "运行时间",
+          success_error: "成功 / 错误",
+          retained_stats: "保留记录统计",
+          system: "系统",
+          memory: "内存",
+          disk_root: "硬盘 /",
+          load: "负载",
+          state_machine: "状态机",
+          current_state: "当前状态",
+          configured_models: "已配置模型",
+          col_name: "名称",
+          col_status: "状态",
+          col_path: "路径",
+          requests: "请求",
+          search_placeholder: "搜索 ID / 端点 / 模型",
+          search_aria: "搜索请求",
+          filter_model_aria: "模型筛选",
+          all_models: "全部模型",
+          filter_status_aria: "请求状态",
+          all_status: "全部状态",
+          status_active: "进行中",
+          status_completed: "已完成",
+          status_error: "错误",
+          requests_list_aria: "请求列表",
+          select_request: "选择一条请求",
+          select_request_hint:
+            "查看首 token、tokens、耗时、输入输出、请求体和响应。",
+          total_wall: "总耗时",
+          queue_time: "排队",
+          first_token: "首 token",
+          decode_speed: "Decode 速度",
+          response_format: "响应格式",
+          output_chars: "输出字符数",
+          endpoint: "端点",
+          request_content_aria: "请求内容",
+          pane_input: "输入",
+          pane_output: "输出",
+          pane_reasoning: "思考",
+          pane_request: "请求体",
+          pane_response: "响应",
+          pane_error: "错误",
+          copy: "复制",
+          monitor_foot:
+            "请求记录保存在服务端内存（最近 100 条），刷新页面不丢失，重启 lajilao-server 后清空。",
+          chat_title: "对话",
+          new_chat: "新对话",
+          message_placeholder: "输入消息…（Enter 发送，Shift+Enter 换行）",
+          message_aria: "消息",
+          stop: "停止",
+          send: "发送",
+          api_title: "服务接口",
+          api_sub: "OpenAI 兼容 API 与监控接口。",
+          api_base_title: "基础地址",
+          api_base_html:
+            "OpenAI 兼容前缀：<code>/v1</code> · 默认监听 <code>http://127.0.0.1:7999</code> · 支持流式 SSE 与非流式 JSON。",
+          api_endpoints_title: "接口列表",
+          api_col_method: "方法",
+          api_col_path: "路径",
+          api_col_desc: "说明",
+          api_desc_root: "监控 / 对话页面",
+          api_desc_health: "服务健康状态、已加载模型、排队数",
+          api_desc_status:
+            "完整状态：模型、GPU、CPU/内存/硬盘、推理阶段与速度、状态机",
+          api_desc_requests: "最近 100 条 API 请求列表与汇总",
+          api_desc_request_detail:
+            "单条请求详情：输入、思考、输出、请求体、响应、错误",
+          api_desc_models: "OpenAI 兼容模型列表",
+          api_desc_chat:
+            "OpenAI 兼容对话，支持 SSE 与 <code>reasoning_content</code>",
+          api_desc_completions: "OpenAI 兼容文本补全",
+          api_example_title: "对话示例",
+          api_stream_title: "流式字段",
+          api_stream_html:
+            "SSE 每帧为 <code>data: {...}</code>：最终回答在 <code>choices[0].delta.content</code>，思考过程在 <code>choices[0].delta.reasoning_content</code>，用量在最终帧的 <code>usage</code>；以 <code>data: [DONE]</code> 结束。非流式响应在 <code>choices[0].message</code> 中返回 <code>content</code> 与 <code>reasoning_content</code>。",
+          copied: "已复制",
+          updated_at: "实时 · 更新于 {time}",
+          connect_failed: "无法连接 lajilao-server：{msg}",
+          disconnected_status: "未连接服务",
+          disconnected_retry: "已断开 · 正在重试",
+          loaded: "已加载",
+          not_loaded: "未加载",
+          default_prefix: "默认 {model}",
+          phase_prefill: "prefill：正在处理 prompt",
+          phase_decode: "decode：正在生成 tokens",
+          phase_loading: "loading：加载模型 / 权重",
+          phase_queued: "queued：排队等待 worker",
+          phase_idle: "idle：空闲",
+          waiting_first_token: "等待首 token",
+          no_active_requests: "没有活跃请求",
+          tokens_generated: "{n} tokens 已生成 · {t}",
+          prefill_ellipsis: "prefill…",
+          waiting_decode: "等待 decode",
+          idle_avg_decode: "空闲 · 显示平均 decode",
+          retained_count: "保留 {n} 条 · 最近 100 条",
+          avg_wall: "平均总耗时 {t}",
+          finish_info: "完成 {completed} · 错误 {errors} · 活跃 {active}",
+          available_mb: "可用 {x}",
+          free_mb: "空闲 {x}",
+          logical_cores_sampling: "{n} 逻辑核 · 实时采样",
+          state_note: "worker: {state} · 活跃 {active} · 最近 100 条统计",
+          no_cuda_gpu: "未检测到 CUDA GPU 信息",
+          gpu_count: "{n} 张卡 · CUDA + NVML",
+          gpu_vram_meta: "显存 {used} / {total} MiB · 空闲 {free} MiB · sm_{cc}",
+          gpu_vram_pct: "显存 {pct}%",
+          model_count: "{n} 个",
+          status_standby: "待命",
+          enabled: "启用",
+          disabled: "禁用",
+          no_matching_requests: "没有匹配的请求。",
+          no_requests_yet:
+            "还没有请求。发一次 API 请求或打开「对话」发消息后会出现。",
+          detail_load_failed: "读取请求详情失败：{msg}",
+          generating: "正在生成…",
+          no_output: "无输出。",
+          no_error: "无错误。",
+          note_input: "渲染后的 prompt 输入。",
+          note_output: "模型输出（流式请求会持续更新）。",
+          note_request: "客户端发送的 JSON 请求体。",
+          note_response: "最终响应元数据或 JSON 响应。",
+          note_error: "错误信息。",
+          user_label: "你",
+          thinking: "思考过程",
+          thinking_in_progress: "思考过程 · 思考中…",
+          no_models_available:
+            "还没有可用模型，请确认 lajilao-server 已启动。",
+          browser_no_stream: "浏览器不支持流式读取",
+          server_returned_error: "服务端返回错误",
+          generation_stopped: "已停止生成",
+          loaded_suffix: " · 已加载",
+          chat_sub: "{model} · 双卡 tensor parallel · DFlash2",
+          clipboard_unavailable: "剪贴板不可用，请手动选择文本复制。",
+          need_api_key: "需要 API Key",
+          api_key_saved: "API Key 已保存，正在重新连接…",
+          reasoning_off: "关闭",
+          reasoning_low: "low · 8",
+          reasoning_medium: "medium · 32",
+          reasoning_high: "high · 256",
+          reasoning_xhigh: "xhigh · 512",
+        },
+        en: {
+          title: "Lajilao · Monitor",
+          nav_views: "Views",
+          tab_chat: "Chat",
+          tab_monitor: "Monitor",
+          tab_api: "API",
+          connecting: "Connecting…",
+          switch_language: "Switch language",
+          settings: "Settings",
+          theme_toggle: "Toggle light/dark theme",
+          settings_title: "Chat settings",
+          label_model: "Model",
+          label_temperature: "Temperature",
+          label_reasoning: "Reasoning effort",
+          settings_help:
+            "Temperature defaults to 1 (sampling); 0 uses greedy / DFlash2. Reasoning effort: off / low 8 / medium 32 / high 256 / xhigh 512.",
+          api_key_placeholder: "API key configured at deployment",
+          save: "Save",
+          clear: "Clear",
+          auth_note:
+            "Stored in sessionStorage for this tab only; requests are sent with Authorization: Bearer.",
+          monitor_title: "Monitor",
+          monitor_sub: "Model, VRAM, engine state, and every API request.",
+          refresh: "Refresh",
+          clear_selection_title:
+            "Clear only the selected request detail on this page",
+          clear_selection: "Clear selection",
+          ai_state: "Inference state",
+          live_speed: "Live decode speed",
+          live_idle_meta: "Shows average decode while idle",
+          model_state: "Model state",
+          queue_active: "Queue / active",
+          waiting_state: "Waiting for state",
+          total_requests: "Total requests",
+          retained_100: "Last 100 retained",
+          total_tokens: "Total tokens",
+          prompt_completion: "prompt / completion",
+          avg_ttft: "Avg first token",
+          avg_total_placeholder: "Avg total —",
+          avg_decode: "Avg decode",
+          avg_decode_hint: "Estimated after first token",
+          uptime: "Uptime",
+          success_error: "Success / errors",
+          retained_stats: "Retained record stats",
+          system: "System",
+          memory: "Memory",
+          disk_root: "Disk /",
+          load: "Load",
+          state_machine: "State machine",
+          current_state: "Current state",
+          configured_models: "Configured models",
+          col_name: "Name",
+          col_status: "Status",
+          col_path: "Path",
+          requests: "Requests",
+          search_placeholder: "Search ID / endpoint / model",
+          search_aria: "Search requests",
+          filter_model_aria: "Filter by model",
+          all_models: "All models",
+          filter_status_aria: "Filter by status",
+          all_status: "All statuses",
+          status_active: "Active",
+          status_completed: "Completed",
+          status_error: "Error",
+          requests_list_aria: "Request list",
+          select_request: "Select a request",
+          select_request_hint:
+            "View first token, tokens, latency, input/output, request body, and response.",
+          total_wall: "Total time",
+          queue_time: "Queue",
+          first_token: "First token",
+          decode_speed: "Decode speed",
+          response_format: "Response format",
+          output_chars: "Output chars",
+          endpoint: "Endpoint",
+          request_content_aria: "Request content",
+          pane_input: "Input",
+          pane_output: "Output",
+          pane_reasoning: "Reasoning",
+          pane_request: "Request body",
+          pane_response: "Response",
+          pane_error: "Error",
+          copy: "Copy",
+          monitor_foot:
+            "Request records are kept in server memory (last 100); refreshing keeps them, restarting lajilao-server clears them.",
+          chat_title: "Chat",
+          new_chat: "New chat",
+          message_placeholder:
+            "Type a message… (Enter to send, Shift+Enter for newline)",
+          message_aria: "Message",
+          stop: "Stop",
+          send: "Send",
+          api_title: "Service API",
+          api_sub: "OpenAI-compatible API and monitoring endpoints.",
+          api_base_title: "Base URL",
+          api_base_html:
+            "OpenAI-compatible prefix: <code>/v1</code> · default listen <code>http://127.0.0.1:7999</code> · supports streaming SSE and non-streaming JSON.",
+          api_endpoints_title: "Endpoints",
+          api_col_method: "Method",
+          api_col_path: "Path",
+          api_col_desc: "Description",
+          api_desc_root: "Monitor / chat page",
+          api_desc_health: "Service health, loaded model, queue count",
+          api_desc_status:
+            "Full status: model, GPU, CPU/memory/disk, inference phase & speed, state machine",
+          api_desc_requests: "Last 100 API requests and summary",
+          api_desc_request_detail:
+            "Single request detail: input, reasoning, output, request body, response, error",
+          api_desc_models: "OpenAI-compatible model list",
+          api_desc_chat:
+            "OpenAI-compatible chat with SSE and <code>reasoning_content</code>",
+          api_desc_completions: "OpenAI-compatible text completion",
+          api_example_title: "Chat example",
+          api_stream_title: "Stream fields",
+          api_stream_html:
+            "Each SSE frame is <code>data: {...}</code>: the final answer is in <code>choices[0].delta.content</code>, reasoning is in <code>choices[0].delta.reasoning_content</code>, usage is in the final frame's <code>usage</code>, and the stream ends with <code>data: [DONE]</code>. Non-streaming responses return <code>content</code> and <code>reasoning_content</code> in <code>choices[0].message</code>.",
+          copied: "Copied",
+          updated_at: "Live · updated at {time}",
+          connect_failed: "Cannot connect to lajilao-server: {msg}",
+          disconnected_status: "Disconnected",
+          disconnected_retry: "Disconnected · retrying",
+          loaded: "Loaded",
+          not_loaded: "Not loaded",
+          default_prefix: "default {model}",
+          phase_prefill: "prefill: processing prompt",
+          phase_decode: "decode: generating tokens",
+          phase_loading: "loading: loading model / weights",
+          phase_queued: "queued: waiting for worker",
+          phase_idle: "idle: idle",
+          waiting_first_token: "waiting for first token",
+          no_active_requests: "No active requests",
+          tokens_generated: "{n} tokens generated · {t}",
+          prefill_ellipsis: "prefill…",
+          waiting_decode: "waiting for decode",
+          idle_avg_decode: "Idle · showing average decode",
+          retained_count: "Retained {n} · last 100",
+          avg_wall: "Avg total {t}",
+          finish_info: "Completed {completed} · errors {errors} · active {active}",
+          available_mb: "available {x}",
+          free_mb: "free {x}",
+          logical_cores_sampling: "{n} logical cores · live sampling",
+          state_note: "worker: {state} · active {active} · last 100 stats",
+          no_cuda_gpu: "No CUDA GPU information detected",
+          gpu_count: "{n} GPUs · CUDA + NVML",
+          gpu_vram_meta: "VRAM {used} / {total} MiB · free {free} MiB · sm_{cc}",
+          gpu_vram_pct: "VRAM {pct}%",
+          model_count: "{n} models",
+          status_standby: "Standby",
+          enabled: "Enabled",
+          disabled: "Disabled",
+          no_matching_requests: "No matching requests.",
+          no_requests_yet:
+            "No requests yet. Send an API request or a chat message and it will appear here.",
+          detail_load_failed: "Failed to load request detail: {msg}",
+          generating: "Generating…",
+          no_output: "No output.",
+          no_error: "No error.",
+          note_input: "Rendered prompt input.",
+          note_output: "Model output (streaming requests update continuously).",
+          note_request: "JSON request body sent by the client.",
+          note_response: "Final response metadata or JSON response.",
+          note_error: "Error message.",
+          user_label: "You",
+          thinking: "Thinking",
+          thinking_in_progress: "Thinking · in progress…",
+          no_models_available:
+            "No models available; check that lajilao-server is running.",
+          browser_no_stream: "Browser does not support streaming reads",
+          server_returned_error: "Server returned an error",
+          generation_stopped: "Generation stopped",
+          loaded_suffix: " · loaded",
+          chat_sub: "{model} · dual-GPU tensor parallel · DFlash2",
+          clipboard_unavailable:
+            "Clipboard unavailable; select and copy the text manually.",
+          need_api_key: "API key required",
+          api_key_saved: "API key saved; reconnecting…",
+          reasoning_off: "Off",
+          reasoning_low: "low · 8",
+          reasoning_medium: "medium · 32",
+          reasoning_high: "high · 256",
+          reasoning_xhigh: "xhigh · 512",
+        },
+      };
+      function tr(key, vars) {
+        const dict = I18N[state.lang] || I18N.zh;
+        let out = dict[key] ?? I18N.zh[key] ?? key;
+        if (vars) {
+          out = out.replace(/\{(\w+)\}/g, (m, k) =>
+            vars[k] !== void 0 && vars[k] !== null ? String(vars[k]) : m,
+          );
+        }
+        return out;
+      }
+      function renderChatSub() {
+        const el = $("chat-sub");
+        if (!el) return;
+        el.textContent = tr("chat_sub", { model: state.model || "Muse-Glimmer 1.5" });
+      }
+      function applyLanguage() {
+        document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
+        document.title = tr("title");
+        document.querySelectorAll("[data-i18n]").forEach((el) => {
+          el.textContent = tr(el.dataset.i18n);
+        });
+        document.querySelectorAll("[data-i18n-html]").forEach((el) => {
+          el.innerHTML = tr(el.dataset.i18nHtml);
+        });
+        document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
+          el.placeholder = tr(el.dataset.i18nPlaceholder);
+        });
+        document.querySelectorAll("[data-i18n-title]").forEach((el) => {
+          el.title = tr(el.dataset.i18nTitle);
+        });
+        document.querySelectorAll("[data-i18n-aria-label]").forEach((el) => {
+          el.setAttribute("aria-label", tr(el.dataset.i18nAriaLabel));
+        });
+        const langBtn = $("lang-btn");
+        langBtn &&
+          ((langBtn.textContent = state.lang === "zh" ? "EN" : "中文"),
+          (langBtn.title = tr("switch_language")),
+          langBtn.setAttribute("aria-label", tr("switch_language")));
+        updateReasoningLabel();
+        renderChatSub();
+        renderApiExample();
+        renderChat();
+        const gpuGrid = $("gpu-grid");
+        if (gpuGrid) delete gpuGrid.dataset.stamp;
+        const modelsBody = $("models-body");
+        if (modelsBody) delete modelsBody.dataset.stamp;
+        state.modelOptionsStamp = "";
+        state.listStamp = "";
+        if (state.serverStatus) {
+          renderServerStatus();
+          renderInference();
+          renderMonitorSummary();
+          renderSystem();
+          renderStateMachine();
+          renderGpu();
+          renderModels();
+        }
+        renderRequestList();
+        renderDetail();
+      }
+      function text(e, n) {
+        const t = $(e);
+        t && t.textContent !== String(n) && (t.textContent = n);
+      }
+      function escapeHtml(e) {
+        return String(e).replace(
+          /[&<>"']/g,
+          (n) =>
+            ({
+              "&": "&amp;",
+              "<": "&lt;",
+              ">": "&gt;",
+              '"': "&quot;",
+              "'": "&#39;",
+            })[n],
+        );
+      }
+      function renderMarkdown(e) {
+        const n = [];
+        let t = String(e ?? "").replace(
+          /```([^\n`]*)\n?([\s\S]*?)```/g,
+          (a, s, u) => (
+            n.push({ lang: String(s || "").trim(), code: String(u || "") }),
+            "\0BLOCK" + (n.length - 1) + "\0"
+          ),
+        );
+        return (
+          (t = escapeHtml(t)),
+          (t = t.replace(/`([^`\n]+)`/g, "<code>$1</code>")),
+          (t = t.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")),
+          (t = t.replace(/\n/g, "<br>")),
+          (t = t.replace(
+            /\u0000BLOCK(\d+)\u0000/g,
+            (a, s) =>
+              `<pre><code>${escapeHtml(n[Number(s)].code)}</code></pre>`,
+          )),
+          t
+        );
+      }
+      function seconds(e) {
+        return typeof e == "number" && isFinite(e)
+          ? e.toFixed(2) + " s"
+          : "\u2014";
+      }
+      function speed(e) {
+        return typeof e == "number" && isFinite(e) && e > 0
+          ? e.toFixed(1) + " t/s"
+          : "\u2014";
+      }
+      function numFmt(e) {
+        return typeof e == "number" && isFinite(e)
+          ? e.toLocaleString()
+          : "\u2014";
+      }
+      function uptimeFmt(e) {
+        if (typeof e != "number" || !isFinite(e)) return "\u2014";
+        const n = Math.max(0, Math.floor(e)),
+          t = Math.floor(n / 86400),
+          a = Math.floor((n % 86400) / 3600),
+          s = Math.floor((n % 3600) / 60);
+        return t
+          ? t + "d " + a + "h"
+          : a
+            ? a + "h " + s + "m"
+            : s
+              ? s + "m " + (n % 60) + "s"
+              : n + "s";
+      }
+      function activeRecord(e) {
+        return !["completed", "error"].includes(e.state);
+      }
+      function setTab(e) {
+        ((state.tab = e),
+          document.querySelectorAll(".st-tab").forEach((t) => {
+            t.setAttribute("aria-selected", String(t.dataset.tab === e));
+          }),
+          document
+            .querySelectorAll(".view")
+            .forEach((t) => t.classList.remove("active")));
+        const n = $("view-" + e);
+        (n && n.classList.add("active"),
+          e === "monitor" && pollMonitor(),
+          e === "chat" && (scrollMessages(), $("input").focus()));
+      }
+      function showMonitorError(e) {
+        const n = $("monitor-error");
+        n && ((n.hidden = !e), (n.textContent = e || ""));
+      }
+      async function pollMonitor() {
+        try {
+          const [e, n] = await Promise.all([
+            apiFetch("/api/status", { cache: "no-store" }),
+            apiFetch("/api/requests", { cache: "no-store" }),
+          ]);
+          if (!e.ok) throw new Error("status HTTP " + e.status);
+          if (!n.ok) throw new Error("requests HTTP " + n.status);
+          state.serverStatus = await e.json();
+          const t = await n.json();
+          ((state.summary = t.summary || {}),
+            (state.records = Array.isArray(t.requests) ? t.requests : []),
+            showMonitorError(""),
+            renderServerStatus(),
+            renderMonitorSummary(),
+            renderInference(),
+            renderSystem(),
+            renderStateMachine(),
+            renderGpu(),
+            renderModels(),
+            renderRequestList(),
+            state.selected && state.records.some((a) => a.id === state.selected)
+              ? await loadDetail()
+              : state.selected &&
+                !state.records.some((a) => a.id === state.selected) &&
+                ((state.selected = null),
+                (state.detail = null),
+                renderDetail()),
+            text(
+              "updated-text",
+              tr("updated_at", { time: new Date().toLocaleTimeString() }),
+            ));
+        } catch (e) {
+          (showMonitorError(tr("connect_failed", { msg: e.message })),
+            ($("status-pill").dataset.state = "error"),
+            text("pill-text", tr("disconnected_status")),
+            text("updated-text", tr("disconnected_retry")));
+        }
+      }
+      function renderServerStatus() {
+        const e = state.serverStatus;
+        if (!e) return;
+        const n = e.loaded_model,
+          t_ok = e.status === "ok",
+          a = e.engine_state || "idle",
+          s = $("status-pill");
+        ((s.dataset.state = t_ok ? "ok" : "degraded"),
+          (s.dataset.phase = a),
+          text("pill-text", n ? `${n} · ${a}` : a),
+          text("loaded-text", tr(t_ok ? "loaded" : "not_loaded")),
+          text(
+            "model-name",
+            n
+              ? `${n} · ${e.default_model ? tr("default_prefix", { model: e.default_model }) : ""}`
+              : e.default_model || "—",
+          ),
+          ($("model-state").className =
+            "value " +
+            (t_ok ? (e.monitor && e.monitor.active > 0 ? "busy" : "loaded") : "")),
+          text(
+            "queue-text",
+            `${e.queued || 0} / ${(e.monitor && e.monitor.active) || 0}`,
+          ),
+          text(
+            "active-text",
+            a === "prefill"
+              ? tr("phase_prefill")
+              : a === "decode"
+                ? tr("phase_decode")
+                : a === "loading"
+                  ? tr("phase_loading")
+                  : a === "queued"
+                    ? tr("phase_queued")
+                    : tr("phase_idle"),
+          ),
+          text("uptime", uptimeFmt(e.uptime_s)),
+          text(
+            "server-addr",
+            `${e.host || "127.0.0.1"}:${e.port || ""} · uptime`,
+          ));
+      }
+      function renderInference() {
+        const e = state.serverStatus || {},
+          n = e.inference || {},
+          phase = n.phase || e.engine_state || "idle";
+        text("inference-phase", phase);
+        const a = $("inference-phase");
+        a && (a.className = "value phase-" + phase);
+        const s = !!n.active;
+        if (s) {
+          const o =
+            n.first_token_s != null
+              ? "ttft " + seconds(n.first_token_s)
+              : tr("waiting_first_token");
+          text(
+            "inference-detail",
+            `${n.request_id || ""} · ${n.model || ""} · ${seconds(n.elapsed_s)} · ${o}`,
+          );
+        } else text("inference-detail", tr("no_active_requests"));
+        const u = typeof n.speed_tps == "number" ? n.speed_tps : null;
+        u != null
+          ? (text("live-speed", speed(u)),
+            text(
+              "live-speed-meta",
+              tr("tokens_generated", {
+                n: n.completion_tokens || 0,
+                t: seconds(n.elapsed_s),
+              }),
+            ))
+          : s
+            ? (text("live-speed", phase === "prefill" ? tr("prefill_ellipsis") : "—"),
+              text(
+                "live-speed-meta",
+                phase === "prefill"
+                  ? `prompt ${n.prompt_tokens || 0} tokens`
+                  : tr("waiting_decode"),
+              ))
+            : (text(
+                "live-speed",
+                speed((state.summary || {}).average_decode_tps),
+              ),
+              text("live-speed-meta", tr("idle_avg_decode")));
+      }
+      function renderMonitorSummary() {
+        const e = state.summary || {};
+        (text("total-requests", numFmt(e.total_requests || 0)),
+          text(
+            "retained-text",
+            tr("retained_count", {
+              n: numFmt(e.retained || state.records.length),
+            }),
+          ),
+          text("total-tokens", numFmt(e.total_tokens || 0)),
+          text(
+            "token-split",
+            `prompt ${numFmt(e.prompt_tokens || 0)} / completion ${numFmt(e.completion_tokens || 0)}`,
+          ),
+          text("avg-ttft", seconds(e.average_ttft_s)),
+          text(
+            "avg-wall",
+            tr("avg_wall", { t: seconds(e.average_wall_s) }),
+          ),
+          text("avg-speed", speed(e.average_decode_tps)),
+          text(
+            "result-counts",
+            `${numFmt(e.completed || 0)} / ${numFmt(e.errors || 0)}`,
+          ),
+          text(
+            "finish-info",
+            tr("finish_info", {
+              completed: numFmt(e.completed || 0),
+              errors: numFmt(e.errors || 0),
+              active: numFmt(e.active || 0),
+            }),
+          ));
+      }
+      function setBar(e, n) {
+        const t = $(e);
+        t &&
+          (t.style.width =
+            Math.min(100, Math.max(0, Number(n) || 0)).toFixed(1) + "%");
+      }
+      function fmtMiB(e) {
+        return typeof e != "number" || !isFinite(e)
+          ? "\u2014"
+          : e >= 1024
+            ? (e / 1024).toFixed(1) + " GiB"
+            : e.toFixed(0) + " MiB";
+      }
+      function renderSystem() {
+        const e = (state.serverStatus && state.serverStatus.system) || {},
+          n = e.cpu || {},
+          t_mem = e.memory || {},
+          a = e.disk || {};
+        text(
+          "host-meta",
+          [e.hostname, e.kernel].filter(Boolean).join(" · ") || "host",
+        );
+        const s = Number(n.percent || 0);
+        (text("cpu-percent", s.toFixed(1) + "%"),
+          setBar("cpu-bar", s),
+          text(
+            "cpu-meta",
+            `${n.cores || "?"} cores · load ${Number(n.load1 || 0).toFixed(2)} / ${Number(n.load5 || 0).toFixed(2)} / ${Number(n.load15 || 0).toFixed(2)}${n.model ? " · " + n.model : ""}`,
+          ));
+        const u = Number(t_mem.percent || 0);
+        (text(
+          "mem-percent",
+          t_mem.total_mb != null ? u.toFixed(1) + "%" : "—",
+        ),
+          setBar("mem-bar", u),
+          text(
+            "mem-meta",
+            t_mem.total_mb != null
+              ? `${fmtMiB(t_mem.used_mb)} / ${fmtMiB(t_mem.total_mb)} · ${tr("available_mb", { x: fmtMiB(t_mem.available_mb) })}`
+              : "—",
+          ));
+        const o = Number(a.percent || 0);
+        (text(
+          "disk-percent",
+          a.total_mb != null ? o.toFixed(1) + "%" : "—",
+        ),
+          setBar("disk-bar", o),
+          text(
+            "disk-meta",
+            a.total_mb != null
+              ? `${fmtMiB(a.used_mb)} / ${fmtMiB(a.total_mb)} · ${tr("free_mb", { x: fmtMiB(a.free_mb) })}`
+              : "—",
+          ),
+          text(
+            "load-avg",
+            n.load1 != null ? Number(n.load1).toFixed(2) : "—",
+          ),
+          text(
+            "load-meta",
+            n.cores
+              ? tr("logical_cores_sampling", { n: n.cores })
+              : "—",
+          ),
+          text("kernel-meta", e.kernel || ""));
+      }
+      function renderStateMachine() {
+        const e = state.serverStatus;
+        if (!e) return;
+        const n = e.engine_state || "idle";
+        (text("engine-state", n),
+          document.querySelectorAll("#state-flow .state-node").forEach((l) => {
+            l.classList.toggle("active", l.dataset.state === n);
+          }));
+        const counts = e.state_counts || (e.monitor && e.monitor.states) || {},
+          a = counts.queued || 0,
+          s = counts.loading || 0,
+          u = counts.prefill || 0,
+          o = counts.decode || 0,
+          i = counts.completed || 0,
+          r = counts.error || 0;
+        (text(
+          "state-counts",
+          `queued ${a} · loading ${s} · prefill ${u} · decode ${o} · completed ${i} · error ${r}`,
+        ),
+          text(
+            "state-note",
+            tr("state_note", {
+              state: n,
+              active: a + s + u + o,
+            }),
+          ));
+      }
+      function renderGpu() {
+        const e = (state.serverStatus && state.serverStatus.gpus) || [],
+          n = $("gpu-grid");
+        if ((($("gpu-panel").hidden = !e.length), !e.length)) {
+          text("gpu-note", tr("no_cuda_gpu"));
+          return;
+        }
+        text("gpu-note", tr("gpu_count", { n: e.length }));
+        const stamp = JSON.stringify(
+          e.map((a) => [
+            a.id,
+            a.used_mb,
+            a.free_mb,
+            a.utilization_percent,
+            a.temperature_c,
+            a.power_w,
+            state.lang,
+          ]),
+        );
+        if (n.dataset.stamp !== stamp) {
+          ((n.dataset.stamp = stamp), n.replaceChildren());
+          for (const a of e) {
+            const s = document.createElement("div");
+            s.className = "gpu";
+            const u =
+                a.total_mb > 0
+                  ? Math.min(100, Math.max(0, (a.used_mb / a.total_mb) * 100))
+                  : 0,
+              o =
+                typeof a.utilization_percent == "number"
+                  ? a.utilization_percent
+                  : null,
+              i =
+                typeof a.temperature_c == "number"
+                  ? a.temperature_c + "°C"
+                  : "—",
+              r =
+                typeof a.power_w == "number"
+                  ? a.power_w.toFixed(0) + "W"
+                  : "—";
+            const meta = tr("gpu_vram_meta", {
+              used: Number(a.used_mb || 0).toFixed(0),
+              total: Number(a.total_mb || 0).toFixed(0),
+              free: Number(a.free_mb || 0).toFixed(0),
+              cc: String(a.cc || "").replace(".", ""),
+            });
+            s.innerHTML = `<div class="gpu-head"><span class="gpu-name">${escapeHtml("GPU " + a.id + " · " + a.name)}</span><span class="small">${o != null ? o + "% util · " : ""}${i} · ${r}</span></div><div class="gpu-meta">${escapeHtml(meta)}</div><div class="gpu-bars"><div><div class="small">${escapeHtml(tr("gpu_vram_pct", { pct: u.toFixed(1) }))}</div><div class="bar"><i style="width:${u.toFixed(1)}%"></i></div></div><div><div class="small">GPU ${o != null ? o + "%" : "—"}</div><div class="bar"><i style="width:${o ?? 0}%"></i></div></div></div>`;
+            n.append(s);
+          }
+        }
+      }
+      function renderModels() {
+        const e = state.serverStatus;
+        if (!e) return;
+        const n = e.models || [];
+        text("model-count", tr("model_count", { n: n.length }));
+        const tbody = $("models-body"),
+          stamp = JSON.stringify(
+            n.map((o) => [
+              o.id,
+              o.loaded,
+              o.gpus,
+              o.context,
+              o.split,
+              o.dflash,
+              state.lang,
+            ]),
+          );
+        if (tbody.dataset.stamp === stamp) return;
+        ((tbody.dataset.stamp = stamp), tbody.replaceChildren());
+        for (const o of n) {
+          const row = document.createElement("tr"),
+            loaded = o.id === e.loaded_model;
+          ([
+            o.id,
+            tr(loaded ? "loaded" : "status_standby"),
+            Array.isArray(o.gpus) ? o.gpus.join(",") : String(o.gpus || ""),
+            String(o.context || ""),
+            String(o.split),
+            tr(o.dflash ? "enabled" : "disabled"),
+            o.path || "",
+          ].forEach((value, p) => {
+            const td = document.createElement("td");
+            if (p === 6) {
+              const code = document.createElement("code");
+              ((code.textContent = value), td.append(code));
+            } else if (p === 5) {
+              const tag = document.createElement("span");
+              ((tag.className = "tag " + (o.dflash ? "completed" : "")),
+                (tag.textContent = value),
+                td.append(tag));
+            } else td.textContent = value;
+            row.append(td);
+          }),
+            tbody.append(row));
+        }
+        const select = $("model-filter"),
+          modelKey = n.map((o) => o.id).join("|");
+        if (state.modelOptionsStamp !== modelKey + "|" + state.lang) {
+          state.modelOptionsStamp = modelKey + "|" + state.lang;
+          const previous = select.value;
+          select.replaceChildren();
+          const all = document.createElement("option");
+          ((all.value = "all"), (all.textContent = tr("all_models")), select.append(all));
+          for (const model of n) {
+            const option = document.createElement("option");
+            ((option.value = model.id), (option.textContent = model.id), select.append(option));
+          }
+          select.value = n.some((m) => m.id === previous) ? previous : "all";
+        }
+      }
+      function renderRequestList() {
+        const e = $("requests");
+        if (!e) return;
+        const n = $("search").value.trim().toLowerCase(),
+          t = $("filter").value,
+          a = $("model-filter").value,
+          s = state.records.filter(
+            (o) =>
+              `${o.id} ${o.path} ${o.model}`.toLowerCase().includes(n) &&
+              (a === "all" || o.model === a) &&
+              (t === "all" ||
+                (t === "active" ? activeRecord(o) : o.state === t)),
+          ),
+          u = JSON.stringify(
+            s.map((o) => [
+              o.id,
+              o.state,
+              Math.round((o.wallclock_s || 0) * 100),
+              o.output_length,
+              o.http_status,
+              o.first_token_s,
+              o.usage,
+            ]),
+          );
+        if (state.listStamp !== u) {
+          if (((state.listStamp = u), e.replaceChildren(), !s.length)) {
+            const o = document.createElement("div");
+            ((o.className = "empty small-empty"),
+              (o.textContent = state.records.length
+                ? tr("no_matching_requests")
+                : tr("no_requests_yet")),
+              e.append(o));
+            return;
+          }
+          for (const o of s) {
+            const i = document.createElement("button");
+            ((i.type = "button"),
+              (i.className =
+                "request" + (state.selected === o.id ? " selected" : "")),
+              (i.dataset.request = o.id));
+            const r = document.createElement("div");
+            r.className = "row";
+            const l = document.createElement("span");
+            ((l.className = "small"),
+              (l.textContent = new Date(
+                o.started_at * 1e3,
+              ).toLocaleTimeString()));
+            const p = document.createElement("span");
+            ((p.className = "tag " + o.state),
+              (p.textContent = o.state),
+              r.append(l, p));
+            const d = document.createElement("div");
+            ((d.className = "endpoint"),
+              (d.textContent = o.method + " " + o.path));
+            const m = document.createElement("div");
+            m.className = "req-stats";
+            const h = seconds(o.wallclock_s),
+              c =
+                o.first_token_s != null
+                  ? "ttft " + seconds(o.first_token_s)
+                  : "",
+              F =
+                o.usage && o.usage.completion_tokens != null
+                  ? `${o.usage.prompt_tokens ?? "?"}\u2192${o.usage.completion_tokens}`
+                  : "\u2014",
+              B =
+                o.usage &&
+                o.usage.completion_tokens >= 2 &&
+                o.wallclock_s > (o.first_token_s || 0)
+                  ? speed(
+                      o.usage.completion_tokens /
+                        Math.max(1e-6, o.wallclock_s - o.first_token_s),
+                    )
+                  : "";
+            for (const g of [o.model, h, c, F + " tok", B]) {
+              if (!g) continue;
+              const _ = document.createElement("span");
+              ((_.textContent = g), m.append(_));
+            }
+            (i.append(r, d, m),
+              (i.onclick = async () => {
+                ((state.selected = o.id),
+                  (state.detail = null),
+                  (state.listStamp = ""),
+                  renderRequestList(),
+                  await loadDetail());
+              }),
+              e.append(i));
+          }
+        }
+      }
+      async function loadDetail() {
+        if (!state.selected) {
+          renderDetail();
+          return;
+        }
+        const e = state.selected;
+        try {
+          const n = await apiFetch(
+            "/api/requests?id=" + encodeURIComponent(e),
+            { cache: "no-store" },
+          );
+          if (n.status === 404) {
+            ((state.selected = null), (state.detail = null), renderDetail());
+            return;
+          }
+          if (!n.ok) throw new Error("HTTP " + n.status);
+          const t = await n.json();
+          if (state.selected !== e) return;
+          ((state.detail = t), renderDetail());
+        } catch (n) {
+          showMonitorError(tr("detail_load_failed", { msg: n.message }));
+        }
+      }
+      function renderDetail() {
+        const e = state.detail,
+          n = $("selection"),
+          t = $("no-selection");
+        if (!e) {
+          ((n.hidden = !0), (t.hidden = !1));
+          return;
+        }
+        ((n.hidden = !1),
+          (t.hidden = !0),
+          text("detail-title", `${e.id} \xB7 ${e.path}`),
+          text("detail-status", e.state),
+          ($("detail-status").className = "tag " + e.state),
+          text(
+            "detail-time",
+            new Date(e.started_at * 1e3).toLocaleString() + " \xB7 " + e.method,
+          ),
+          text("detail-wall", seconds(e.wallclock_s)),
+          text(
+            "detail-queue",
+            e.queue_s != null ? seconds(e.queue_s) : "\u2014",
+          ),
+          text(
+            "detail-first",
+            e.first_token_s != null ? seconds(e.first_token_s) : "\u2014",
+          ),
+          text(
+            "detail-prompt",
+            e.usage && e.usage.prompt_tokens != null
+              ? e.usage.prompt_tokens
+              : "\u2014",
+          ),
+          text(
+            "detail-tokens",
+            e.usage && e.usage.completion_tokens != null
+              ? e.usage.completion_tokens
+              : "\u2014",
+          ));
+        const a =
+          e.usage &&
+          e.usage.completion_tokens >= 2 &&
+          e.wallclock_s > (e.first_token_s || 0)
+            ? e.usage.completion_tokens /
+              Math.max(1e-6, e.wallclock_s - e.first_token_s)
+            : null;
+        (text("detail-speed", speed(a)),
+          text("detail-model", e.model || "\u2014"),
+          text("detail-http", e.http_status || "\u2014"),
+          text(
+            "detail-format",
+            e.response_format || (e.stream ? "SSE stream" : "JSON"),
+          ),
+          text("detail-finish", e.finish_reason || "\u2014"),
+          text(
+            "detail-chars",
+            e.output_length != null ? e.output_length : "\u2014",
+          ),
+          text("detail-path", e.path || "\u2014"));
+        const s = $("detail-error");
+        ((s.hidden = !e.error), (s.textContent = e.error || ""));
+        const u = state.pane;
+        let o = "";
+        u === "input"
+          ? (o = e.input || "")
+          : u === "output"
+            ? (o =
+                e.output ||
+                (activeRecord(e) ? tr("generating") : tr("no_output")))
+            : u === "reasoning"
+              ? (o = e.reasoning || "")
+              : u === "request"
+                ? (o = e.request || "")
+                : u === "response"
+                  ? (o = e.response || "")
+                  : (o = e.error || tr("no_error"));
+        const i = $("detail-content");
+        (i.textContent !== o && (i.textContent = o),
+          text(
+            "content-note",
+            u === "input"
+              ? tr("note_input")
+              : u === "output"
+                ? tr("note_output")
+                : u === "request"
+                  ? tr("note_request")
+                  : u === "response"
+                    ? tr("note_response")
+                    : tr("note_error"),
+          ));
+      }
+      function scrollMessages() {
+        const e = $("messages");
+        e && (e.scrollTop = e.scrollHeight);
+      }
+      function saveChat() {
+        try {
+          localStorage.setItem(
+            "lajilao.chat",
+            JSON.stringify(state.messages.filter((e) => !e.streaming)),
+          );
+        } catch {}
+      }
+      function loadChat() {
+        try {
+          const e = localStorage.getItem("lajilao.chat"),
+            n = e ? JSON.parse(e) : [];
+          Array.isArray(n) &&
+            (state.messages = n.filter(
+              (t) =>
+                t &&
+                (t.role === "user" || t.role === "assistant") &&
+                typeof t.content == "string",
+            ));
+        } catch {
+          state.messages = [];
+        }
+      }
+      function messageElement(e, n) {
+        const t = document.createElement("div");
+        ((t.className = "msg " + e.role), (t.dataset.msgIndex = String(n)));
+        const a = document.createElement("div");
+        a.className = "msg__main";
+        const s = document.createElement("div");
+        s.className = "msg__meta";
+        const u = document.createElement("span");
+        if (
+          ((u.textContent =
+            e.role === "user" ? tr("user_label") : "lajilao"),
+          s.append(u),
+          e.meta && e.meta.model)
+        ) {
+          const r = document.createElement("span");
+          ((r.textContent = e.meta.model), s.append(r));
+        }
+        if (e.meta && e.meta.stats) {
+          const r = document.createElement("span");
+          ((r.textContent = e.meta.stats), s.append(r));
+        }
+        let o = null;
+        if (e.role === "assistant" && (e.streaming || e.reasoning)) {
+          ((o = document.createElement("details")),
+            (o.className = "thinking"),
+            (o.hidden = !(e.reasoning || (e.streaming && e.reasoning))));
+          const r = document.createElement("summary");
+          ((r.textContent = tr("thinking")), o.append(r));
+          const l = document.createElement("div");
+          ((l.className = "thinking-body"),
+            (l.textContent = e.reasoning || ""),
+            o.append(l),
+            (o.open = !1));
+        }
+        const i = document.createElement("div");
+        return (
+          (i.className = "msg__body" + (e.streaming ? " streaming" : "")),
+          e.error
+            ? (i.classList.add("msg__error"), (i.textContent = e.error))
+            : e.role === "assistant"
+              ? (i.innerHTML = renderMarkdown(e.content))
+              : (i.textContent = e.content),
+          a.append(s),
+          o && a.append(o),
+          a.append(i),
+          t.append(a),
+          t
+        );
+      }
+      function renderChat() {
+        const e = $("messages");
+        (e.replaceChildren(),
+          state.messages.length &&
+            (state.messages.forEach((n, t) => e.append(messageElement(n, t))),
+            scrollMessages()));
+      }
+      function updateLastAssistant() {
+        const e = state.messages[state.messages.length - 1];
+        if (!e) return;
+        const n = `[data-msg-index="${state.messages.length - 1}"]`,
+          t = document.querySelector(n + " .msg__body"),
+          a = document.querySelector(n + " .thinking"),
+          s = document.querySelector(n + " .thinking-body");
+        if (a && s) {
+          ((a.hidden = !(e.reasoning || e.streaming)),
+            (s.textContent = e.reasoning || ""));
+          const u = a.querySelector("summary");
+          u &&
+            (u.textContent =
+              e.streaming && !e.content
+                ? tr("thinking_in_progress")
+                : tr("thinking"));
+        }
+        (t &&
+          (e.error
+            ? (t.classList.add("msg__error"), (t.textContent = e.error))
+            : (t.innerHTML = renderMarkdown(e.content)),
+          t.classList.toggle("streaming", !!e.streaming)),
+          scrollMessages());
+      }
+      async function sendCurrentMessage() {
+        if (state.streaming) return;
+        const e = $("input"),
+          n = e.value.trim();
+        if (!n) return;
+        const t = $("model-select").value || state.model || "";
+        if (!t) {
+          showMonitorError(tr("no_models_available"));
+          return;
+        }
+        const a = $("temperature").value,
+          s = Math.max(0, Math.min(2, a === "" ? 1 : Number(a))),
+          u = $("top-p").value,
+          o = Math.max(0.05, Math.min(1, u === "" ? 1 : Number(u))),
+          effort = currentReasoningEffort(),
+          i = state.messages
+            .filter((c) => !c.error && c.content && c.content.trim())
+            .map((c) => ({ role: c.role, content: c.content }));
+        (i.push({ role: "user", content: n }),
+          (e.value = ""),
+          state.messages.push({ role: "user", content: n }));
+        const r = {
+          role: "assistant",
+          content: "",
+          reasoning: "",
+          streaming: !0,
+          meta: { model: t },
+        };
+        (state.messages.push(r),
+          renderChat(),
+          (state.streaming = !0),
+          ($("send-btn").disabled = !0),
+          ($("stop-btn").hidden = !1));
+        const l = new AbortController();
+        state.abort = l;
+        const p = performance.now();
+        let d = null,
+          m = null,
+          h = "";
+        try {
+          const c = await apiFetch("/v1/chat/completions", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              model: t,
+              messages: i,
+              temperature: s,
+              top_p: o,
+              reasoning_effort: effort,
+              max_tokens: 1e6,
+              stream: !0,
+              stream_options: { include_usage: !0 },
+            }),
+            signal: l.signal,
+          });
+          if (!c.ok) {
+            let y = "HTTP " + c.status;
+            try {
+              y = (await c.json()).error?.message || y;
+            } catch {}
+            throw new Error(y);
+          }
+          if (!c.body)
+            throw new Error(tr("browser_no_stream"));
+          const F = c.body.getReader(),
+            B = new TextDecoder();
+          let g = "";
+          for (;;) {
+            const { done: y, value: w } = await F.read();
+            if (y) break;
+            g += B.decode(w, { stream: !0 });
+            let b;
+            for (
+              ;
+              (b = g.indexOf(`
+`)) >= 0;
+            ) {
+              const k = g.slice(0, b).trim();
+              if (((g = g.slice(b + 1)), !k.startsWith("data:"))) continue;
+              const E = k.slice(5).trim();
+              if (!E || E === "[DONE]") continue;
+              let f;
+              try {
+                f = JSON.parse(E);
+              } catch {
+                continue;
+              }
+              if (f.error)
+                throw new Error(
+                  f.error.message || tr("server_returned_error"),
+                );
+              f.usage && (m = f.usage);
+              const C = f.choices && f.choices[0],
+                x = (C && C.delta) || {},
+                A =
+                  typeof x.reasoning_content == "string"
+                    ? x.reasoning_content
+                    : "";
+              A &&
+                (d === null && (d = performance.now() - p),
+                (r.reasoning = (r.reasoning || "") + A),
+                updateLastAssistant());
+              const S = typeof x.content == "string" ? x.content : "";
+              S &&
+                (d === null && (d = performance.now() - p),
+                (h += S),
+                (r.content = h),
+                updateLastAssistant());
+            }
+          }
+          const _ = performance.now() - p;
+          d === null && (d = _);
+          const D = Math.max(1, _ - d),
+            v = m ? Number(m.completion_tokens || 0) : 0;
+          ((r.streaming = !1),
+            (r.content = h),
+            (r.meta = {
+              model: t,
+              stats: `${v ? v + " tok \xB7 " : ""}${speed(v > 0 ? v / (D / 1e3) : null)}`,
+            }),
+            updateLastAssistant(),
+            saveChat());
+        } catch (c) {
+          const F = c && c.name === "AbortError";
+          ((r.streaming = !1),
+            (r.error = F ? tr("generation_stopped") : c.message || String(c)),
+            updateLastAssistant(),
+            saveChat());
+        } finally {
+          ((state.streaming = !1),
+            (state.abort = null),
+            ($("send-btn").disabled = !1),
+            ($("stop-btn").hidden = !0),
+            pollMonitor());
+        }
+      }
+      function loadModels() {
+        return apiFetch("/v1/models", { cache: "no-store" })
+          .then((e) => e.json())
+          .then((e) => {
+            state.models = Array.isArray(e.data) ? e.data : [];
+            const n = $("model-select"),
+              t = n.value || state.model;
+            n.replaceChildren();
+            for (const s of state.models) {
+              const u = document.createElement("option");
+              ((u.value = s.id),
+                (u.textContent =
+                  s.id + (s.loaded ? tr("loaded_suffix") : "")),
+                n.append(u));
+            }
+            const a =
+              state.models.find((s) => s.id === t) ||
+              state.models.find((s) => s.loaded) ||
+              state.models[0];
+            if (a) {
+              ((n.value = a.id), (state.model = a.id));
+              try {
+                localStorage.setItem("lajilao.model", state.model);
+              } catch {}
+              renderChatSub();
+            }
+          })
+          .catch(() => {});
+      }
+      function init() {
+        (document
+          .querySelectorAll(".st-tab")
+          .forEach((t) => (t.onclick = () => setTab(t.dataset.tab))),
+          ($("brand-btn").onclick = () => setTab("chat")),
+          document.querySelectorAll("[data-pane]").forEach((t) => {
+            t.onclick = () => {
+              ((state.pane = t.dataset.pane),
+                document
+                  .querySelectorAll("[data-pane]")
+                  .forEach((a) =>
+                    a.setAttribute("aria-selected", String(a === t)),
+                  ),
+                renderDetail());
+            };
+          }),
+          ($("lang-btn").onclick = () => {
+            state.lang = state.lang === "zh" ? "en" : "zh";
+            try {
+              localStorage.setItem("lajilao.lang", state.lang);
+            } catch {}
+            applyLanguage();
+          }),
+          ($("theme-btn").onclick = () => {
+            const theme =
+              document.documentElement.dataset.theme === "dark"
+                ? "light"
+                : "dark";
+            document.documentElement.dataset.theme = theme;
+            try {
+              localStorage.setItem("lajilao.theme", theme);
+            } catch {}
+          }),
+          ($("composer").onsubmit = (t) => {
+            (t.preventDefault(), sendCurrentMessage());
+          }),
+          $("input").addEventListener("keydown", (t) => {
+            t.key === "Enter" &&
+              !t.shiftKey &&
+              !t.isComposing &&
+              (t.preventDefault(), sendCurrentMessage());
+          }),
+          ($("stop-btn").onclick = () => {
+            state.abort && state.abort.abort();
+          }),
+          ($("new-chat").onclick = () => {
+            state.streaming ||
+              ((state.messages = []),
+              saveChat(),
+              renderChat(),
+              $("input").focus());
+          }),
+          ($("model-select").onchange = (t) => {
+            state.model = t.target.value;
+            try {
+              localStorage.setItem("lajilao.model", state.model);
+            } catch {}
+            renderChatSub();
+          }));
+        function e(t) {
+          (($("settings-pop").hidden = !t),
+            $("settings-btn").setAttribute("aria-expanded", String(t)));
+        }
+        function n() {
+          try {
+            localStorage.setItem(
+              "lajilao.settings",
+              JSON.stringify({
+                temperature: $("temperature").value,
+                top_p: $("top-p").value,
+                reasoning_effort: $("reasoning-effort").value,
+              }),
+            );
+          } catch {}
+        }
+        (($("settings-btn").onclick = (t) => {
+          (t.stopPropagation(), e($("settings-pop").hidden));
+        }),
+          ($("settings-pop").onclick = (t) => t.stopPropagation()),
+          ($("temperature").oninput = n),
+          ($("top-p").oninput = n),
+          ($("reasoning-effort").oninput = () => {
+            (updateReasoningLabel(), n(), renderApiExample());
+          }),
+          document.addEventListener("click", () => e(!1)),
+          document.addEventListener("keydown", (t) => {
+            t.key === "Escape" && e(!1);
+          }));
+        try {
+          const t = JSON.parse(
+            localStorage.getItem("lajilao.settings") || "{}",
+          );
+          (t.temperature !== void 0 &&
+            t.temperature !== "" &&
+            ($("temperature").value = t.temperature),
+            t.top_p !== void 0 &&
+              t.top_p !== "" &&
+              ($("top-p").value = t.top_p),
+            t.reasoning_effort !== void 0 &&
+              t.reasoning_effort !== "" &&
+              ($("reasoning-effort").value = t.reasoning_effort));
+        } catch {}
+        updateReasoningLabel();
+        (($("refresh-btn").onclick = () => {
+          (showMonitorError(""), pollMonitor(), loadModels());
+        }),
+          ($("clear-monitor-btn").onclick = () => {
+            ((state.selected = null),
+              (state.detail = null),
+              (state.listStamp = ""),
+              renderRequestList(),
+              renderDetail());
+          }),
+          ($("search").oninput = () => {
+            ((state.listStamp = ""), renderRequestList());
+          }),
+          ($("filter").onchange = () => {
+            ((state.listStamp = ""), renderRequestList());
+          }),
+          ($("model-filter").onchange = () => {
+            ((state.listStamp = ""), renderRequestList());
+          }),
+          ($("copy-btn").onclick = async () => {
+            try {
+              (await navigator.clipboard.writeText(
+                $("detail-content").textContent,
+              ),
+                text("copy-btn", tr("copied")),
+                setTimeout(() => text("copy-btn", tr("copy")), 1400));
+            } catch {
+              showMonitorError(tr("clipboard_unavailable"));
+            }
+          }),
+          loadChat(),
+          applyLanguage(),
+          loadModels(),
+          setTab("chat"),
+          setInterval(() => {
+            state.tab === "monitor" && pollMonitor();
+          }, 1500),
+          setInterval(() => {
+            state.tab === "chat" && pollMonitor();
+          }, 4e3));
+      }
+      async function apiFetch(e, n = {}) {
+        const t = Object.assign({}, n.headers || {});
+        state.apiKey && (t.Authorization = "Bearer " + state.apiKey);
+        const a = await window.fetch(e, Object.assign({}, n, { headers: t }));
+        if (a.status === 401)
+          throw (showAuth(!0), new Error(tr("need_api_key")));
+        return a;
+      }
+      function showAuth(e) {
+        const n = $("auth-pop");
+        if (
+          n &&
+          ((n.hidden = !e),
+          $("api-key-btn").setAttribute("aria-expanded", String(e)),
+          e)
+        ) {
+          $("settings-pop").hidden = !0;
+          const t = $("api-key-input");
+          (t.value || (t.value = state.apiKey || ""), t.focus());
+        }
+      }
+      function currentReasoningEffort() {
+        const v = Math.max(
+          0,
+          Math.min(
+            4,
+            Math.round(Number($("reasoning-effort")?.value ?? 1)),
+          ),
+        );
+        return ["off", "low", "medium", "high", "xhigh"][v];
+      }
+      function updateReasoningLabel() {
+        const v = Math.max(
+          0,
+          Math.min(
+            4,
+            Math.round(Number($("reasoning-effort")?.value ?? 1)),
+          ),
+        );
+        text(
+          "reasoning-label",
+          tr(
+            [
+              "reasoning_off",
+              "reasoning_low",
+              "reasoning_medium",
+              "reasoning_high",
+              "reasoning_xhigh",
+            ][v],
+          ),
+        );
+      }
+      function renderApiExample() {
+        const el = $("api-example");
+        if (!el) return;
+        const key = state.apiKey || "YOUR_API_KEY";
+        const effort = currentReasoningEffort();
+        el.textContent = `curl -sS ${location.origin}/v1/chat/completions \\
+  -H 'Content-Type: application/json' \\
+  -H 'Authorization: Bearer ${key}' \\
+  -d '{"model":"glimmer","messages":[{"role":"user","content":"Hello"}],"temperature":1,"reasoning_effort":"${effort}","stream":true}'`;
+      }
+      function saveApiKey() {
+        const e = $("api-key-input"),
+          n = e.value.trim();
+        state.apiKey = n;
+        try {
+          n
+            ? sessionStorage.setItem("lajilao.apiKey", n)
+            : sessionStorage.removeItem("lajilao.apiKey");
+        } catch {}
+        (showAuth(!1),
+          renderApiExample(),
+          showMonitorError(tr("api_key_saved")),
+          pollMonitor(),
+          loadModels());
+      }
+      (($("api-key-btn").onclick = (e) => {
+        e.stopPropagation();
+        const n = $("auth-pop").hidden;
+        (n && ($("settings-pop").hidden = !0), showAuth(n));
+      }),
+        ($("auth-pop").onclick = (e) => e.stopPropagation()),
+        ($("api-key-save").onclick = saveApiKey),
+        ($("api-key-clear").onclick = () => {
+          (($("api-key-input").value = ""), (state.apiKey = ""));
+          try {
+            sessionStorage.removeItem("lajilao.apiKey");
+          } catch {}
+          (showAuth(!1), renderApiExample(), pollMonitor());
+        }),
+        $("api-key-input").addEventListener("keydown", (e) => {
+          e.key === "Enter" && (e.preventDefault(), saveApiKey());
+        }),
+        document.addEventListener("click", () => {
+          const e = $("auth-pop");
+          e && !e.hidden && showAuth(!1);
+        }),
+        document.addEventListener("keydown", (e) => {
+          e.key === "Escape" && showAuth(!1);
+        }),
+        init());
+    </script>
+  </body>
+</html>

@@ -1,0 +1,12 @@
+# Local experiment notes, benchmarks, build output and playground code (not committed)
+# Keep only the logo assets under docs/ so README renders correctly.
+/docs/*
+!/docs/logo.svg
+!/docs/logo-mark.svg
+/playground/
+/benchmarks/
+/build/
+
+# Dotfiles and editor/tool state directories (keep this file tracked)
+/.*
+!/.gitignore

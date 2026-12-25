@@ -1,0 +1,476 @@
+#include "model_cache.hpp"
+
+#include "lajilao/server/job_queue.hpp"
+#include "lajilao/server/model_config.hpp"
+#include "lajilao/server/openai.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <iostream>
+#include <mutex>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace
+{
+    int g_failures = 0;
+    int g_checks = 0;
+
+#define CHECK(cond)                                                                 \
+    do                                                                              \
+    {                                                                               \
+        ++g_checks;                                                                 \
+        if (!(cond))                                                                \
+        {                                                                           \
+            ++g_failures;                                                           \
+            std::cerr << "FAIL " << __FILE__ << ":" << __LINE__ << ": " #cond "\n"; \
+        }                                                                           \
+    } while (0)
+
+    void test_render_chat()
+    {
+        const std::vector<lajilao::server::ChatMessage> msgs = {
+            {"system", "You are helpful."},
+            {"user", "Hello <|eot|> world"},
+        };
+        const std::string prompt = lajilao::server::render_chat_prompt(msgs);
+        CHECK(prompt.find("<|start|>system<|message|>You are helpful.<|eot|>") != std::string::npos);
+        CHECK(prompt.find("<|start|>user<|message|>Hello < |eot|> world<|eot|>") != std::string::npos);
+        CHECK(prompt.size() >= std::string("<|start|>assistant").size());
+        CHECK(prompt.substr(prompt.size() - std::string("<|start|>assistant").size()) ==
+              "<|start|>assistant");
+    }
+
+    void test_stop_sequence()
+    {
+        bool stopped = false;
+        CHECK(lajilao::server::apply_stop_sequence("hello world!", {"world"}, &stopped) == "hello ");
+        CHECK(stopped);
+        stopped = false;
+        CHECK(lajilao::server::apply_stop_sequence("hello world!", {"xyz", "!", ""}, &stopped) ==
+              "hello world");
+        CHECK(stopped);
+        stopped = false;
+        CHECK(lajilao::server::apply_stop_sequence("hello", {}, &stopped) == "hello");
+        CHECK(!stopped);
+        stopped = true;
+        CHECK(lajilao::server::apply_stop_sequence("hello", {"zzz"}, &stopped) == "hello");
+        CHECK(!stopped);
+    }
+
+    void test_stream_emit_limit()
+    {
+        bool stopped = false;
+        // Partial stop sequence suffix is held back.
+        CHECK(lajilao::server::stream_emit_limit("hello EN", {"END"}, &stopped) == 6);
+        CHECK(!stopped);
+        CHECK(lajilao::server::stream_emit_limit("hello END", {"END"}, &stopped) == 6);
+        CHECK(stopped);
+        // Incomplete UTF-8 sequence is held back until the next token completes it.
+        const std::string chi = "中"; // 3 bytes
+        const std::string partial = std::string("a") + chi.substr(0, 2);
+        CHECK(lajilao::server::stream_emit_limit(partial, {}, &stopped) == 1);
+        CHECK(!stopped);
+        CHECK(lajilao::server::stream_emit_limit(std::string("a") + chi, {}, &stopped) ==
+              4);
+        // Complete text with no stop passes through.
+        CHECK(lajilao::server::stream_emit_limit("hello world", {}, &stopped) == 11);
+        CHECK(!stopped);
+    }
+
+    void test_sampling()
+    {
+        std::mt19937_64 rng(42);
+        std::vector<float> logits = {1.0f, 5.0f, 3.0f};
+        CHECK(lajilao::server::sample_token(logits, 0.0f, 1.0f, rng) == 1);
+        // Top-p tiny keeps only the argmax.
+        CHECK(lajilao::server::sample_token(logits, 1.0f, 0.01f, rng) == 1);
+        // Temperature sampling stays in range and respects top_p mask.
+        for (int i = 0; i < 50; ++i)
+        {
+            const int32_t id = lajilao::server::sample_token(logits, 1.0f, 0.86f, rng);
+            CHECK(id == 1);
+        }
+    }
+
+    void test_job_queue()
+    {
+        lajilao::server::SerialJobQueue queue;
+        queue.start();
+        std::vector<int> order;
+        std::mutex order_mu;
+        std::atomic<int> done{0};
+        for (int i = 0; i < 4; ++i)
+        {
+            const bool ok = queue.submit([&, i]()
+            {
+                std::lock_guard<std::mutex> lock(order_mu);
+                order.push_back(i);
+                ++done;
+            });
+            CHECK(ok);
+        }
+        // A throwing job must not stop the worker.
+        std::atomic<bool> error_seen{false};
+        CHECK(queue.submit([]() { throw std::runtime_error("boom"); },
+                           [&](std::exception_ptr)
+                           {
+                               try
+                               {
+                                   std::rethrow_exception(std::current_exception());
+                               }
+                               catch (const std::runtime_error &)
+                               {
+                                   error_seen.store(true);
+                               }
+                           }));
+        CHECK(queue.submit([&]() { ++done; }));
+        for (int i = 0; i < 200 && (done.load() < 5 || !error_seen.load()); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        CHECK(done.load() == 5);
+        CHECK(error_seen.load());
+        {
+            std::lock_guard<std::mutex> lock(order_mu);
+            CHECK((order == std::vector<int>{0, 1, 2, 3}));
+        }
+        queue.stop();
+        CHECK(!queue.submit([&]() { ++done; }));
+        CHECK(done.load() == 5);
+    }
+
+    template <typename Fn>
+    bool throws_invalid_argument(Fn &&fn)
+    {
+        try
+        {
+            fn();
+        }
+        catch (const std::invalid_argument &)
+        {
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+        return false;
+    }
+
+    void test_parse_models_config()
+    {
+        using nlohmann::ordered_json;
+        using lajilao::server::parse_models_config;
+
+        const ordered_json root = ordered_json::parse(R"({
+            "default_model": "main",
+            "models": {
+                "main": {
+                    "path": "/models/main.gguf",
+                    "gpus": [1, 0],
+                    "split": 12,
+                    "context": 8192,
+                    "dflash": "/models/main-dflash.gguf"
+                },
+                "small": {
+                    "path": "/models/small.gguf",
+                    "context": 2048
+                }
+            }
+        })");
+        const auto cfg = parse_models_config(root, {0, 1}, -1, 4096);
+        CHECK(cfg.models.size() == 2);
+        CHECK(cfg.default_model == "main");
+        const auto *main = cfg.find("main");
+        CHECK(main != nullptr);
+        if (main)
+        {
+            CHECK(main->path == "/models/main.gguf");
+            CHECK((main->gpus == std::vector<int>{1, 0}));
+            CHECK(main->split == 12);
+            CHECK(main->context == 8192);
+            CHECK(main->dflash == "/models/main-dflash.gguf");
+        }
+        const auto *small = cfg.find("small");
+        CHECK(small != nullptr);
+        if (small)
+        {
+            CHECK((small->gpus == std::vector<int>{0, 1}));
+            CHECK(small->split == -1);
+            CHECK(small->context == 2048);
+            CHECK(small->dflash.empty());
+        }
+        CHECK(cfg.find("missing") == nullptr);
+
+        // Omitted dflash inherits the fallback; explicit null/empty disables it.
+        const auto cfg_fallback = parse_models_config(
+            ordered_json::parse(R"({"models":{"m":{"path":"/m.gguf"}}})"),
+            {0, 1}, -1, 4096, {}, "/models/default-dflash.gguf");
+        CHECK(cfg_fallback.find("m")->dflash == "/models/default-dflash.gguf");
+        const auto cfg_disabled = parse_models_config(
+            ordered_json::parse(
+                R"({"models":{"m":{"path":"/m.gguf","dflash":null},"n":{"path":"/n.gguf","dflash":""}}})"),
+            {0, 1}, -1, 4096, {}, "/models/default-dflash.gguf");
+        CHECK(cfg_disabled.find("m")->dflash.empty());
+        CHECK(cfg_disabled.find("n")->dflash.empty());
+
+        // Omitting default_model uses the first key in insertion order.
+        const ordered_json no_default = ordered_json::parse(R"({
+            "models": {
+                "zeta": {"path": "/z.gguf"},
+                "alpha": {"path": "/a.gguf"}
+            }
+        })");
+        const auto cfg2 = parse_models_config(no_default, {0, 1}, -1, 4096);
+        CHECK(cfg2.default_model == "zeta");
+
+        // CLI override wins over file default.
+        const auto cfg3 = parse_models_config(root, {0, 1}, -1, 4096, "small");
+        CHECK(cfg3.default_model == "small");
+
+        auto bad = [&](const ordered_json &bad_root, const std::string &override_name = {})
+        {
+            CHECK(throws_invalid_argument(
+                [&]() { (void)parse_models_config(bad_root, {0, 1}, -1, 4096, override_name); }));
+        };
+        bad(root, "nope");
+        bad(ordered_json::object());
+        bad(ordered_json{{"models", ordered_json::object()}});
+        bad(ordered_json{{"models", ordered_json::array()}});
+        bad(ordered_json{{"models", {{"m", "bad"}}}});
+        bad(ordered_json{{"models", {{"m", ordered_json::object()}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", ""}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"gpus", ordered_json::array()}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"gpus", {0, 1, 2}}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"gpus", {"0"}}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"context", 0}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}}}}, {"default_model", 3}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}}}}, {"default_model", "x"}}});
+        bad(ordered_json{{"models", ordered_json(nullptr)}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"gpus", {-1}}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"gpus", {true}}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"gpus", {0.5}}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"split", true}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"split", 1.5}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"context", true}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"context", -8}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"dflash", 1}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}}}}, {"default_model", ""}}});
+    }
+
+    void test_single_model_config()
+    {
+        const auto cfg = lajilao::server::single_model_config("/tmp/m.gguf", {0, 1}, -1, 4096);
+        CHECK(cfg.models.size() == 1);
+        CHECK(cfg.default_model == "/tmp/m.gguf");
+        CHECK(cfg.models[0].name == "/tmp/m.gguf");
+        CHECK(cfg.models[0].path == "/tmp/m.gguf");
+        CHECK((cfg.models[0].gpus == std::vector<int>{0, 1}));
+        CHECK(cfg.models[0].split == -1);
+        CHECK(cfg.models[0].context == 4096);
+        CHECK(cfg.models[0].dflash.empty());
+
+        const auto cfg_dflash = lajilao::server::single_model_config(
+            "/tmp/m.gguf", {0, 1}, -1, 4096, "/tmp/dflash.gguf");
+        CHECK(cfg_dflash.models[0].dflash == "/tmp/dflash.gguf");
+    }
+
+    struct FakeModel
+    {
+        FakeModel(std::string model_name, std::vector<std::string> *log)
+            : name(std::move(model_name)), events(log)
+        {
+            events->push_back("load:" + name);
+        }
+        ~FakeModel() { events->push_back("destroy:" + name); }
+        std::string name;
+        std::vector<std::string> *events;
+    };
+
+    void test_model_cache()
+    {
+        using lajilao::server::ModelCache;
+        using lajilao::server::ModelSpec;
+        const std::vector<ModelSpec> specs = {
+            {"A", "/a.gguf", {0, 1}, -1, 4096, {}},
+            {"B", "/b.gguf", {0, 1}, -1, 2048, {}},
+            {"bad", "/bad.gguf", {0, 1}, -1, 4096, {}},
+        };
+        std::vector<std::string> events;
+        ModelCache<FakeModel> cache(
+            specs, [&](const ModelSpec &spec) -> std::unique_ptr<FakeModel>
+            {
+                if (spec.name == "bad")
+                    throw std::runtime_error("simulated load failure");
+                return std::make_unique<FakeModel>(spec.name, &events);
+            });
+
+        CHECK(cache.get() == nullptr);
+        CHECK(cache.loaded_name().empty());
+        CHECK(cache.contains("A"));
+        CHECK(!cache.contains("missing"));
+        CHECK(cache.specs().size() == 3);
+
+        cache.ensure_loaded("A");
+        CHECK(cache.loaded_name() == "A");
+        CHECK(cache.get() != nullptr);
+        const FakeModel *first = cache.get();
+        CHECK((events == std::vector<std::string>{"load:A"}));
+
+        // Same model is reused, even if requested through the same name again.
+        cache.ensure_loaded("A");
+        CHECK(cache.get() == first);
+        CHECK((events == std::vector<std::string>{"load:A"}));
+
+        // Unknown model errors before touching the resident model.
+        CHECK(throws_invalid_argument([&]() { cache.ensure_loaded("missing"); }));
+        CHECK(cache.loaded_name() == "A");
+        CHECK(cache.get() == first);
+        CHECK((events == std::vector<std::string>{"load:A"}));
+
+        // Switching destroys the old model before constructing the new one.
+        cache.ensure_loaded("B");
+        CHECK(cache.loaded_name() == "B");
+        CHECK(cache.get() != nullptr && cache.get()->name == "B");
+        CHECK((events == std::vector<std::string>{"load:A", "destroy:A", "load:B"}));
+
+        // A failed load leaves no resident model; a later request retries cleanly.
+        bool threw = false;
+        try
+        {
+            cache.ensure_loaded("bad");
+        }
+        catch (const std::runtime_error &)
+        {
+            threw = true;
+        }
+        CHECK(threw);
+        CHECK(cache.get() == nullptr);
+        CHECK(cache.loaded_name().empty());
+        CHECK((events == std::vector<std::string>{"load:A", "destroy:A", "load:B",
+                                                  "destroy:B"}));
+
+        cache.ensure_loaded("A");
+        CHECK(cache.loaded_name() == "A");
+        CHECK(cache.get() != nullptr && cache.get()->name == "A");
+        CHECK((events == std::vector<std::string>{"load:A", "destroy:A", "load:B",
+                                                  "destroy:B", "load:A"}));
+    }
+
+    void test_reasoning_effort()
+    {
+        using nlohmann::json;
+        CHECK(lajilao::server::parse_reasoning_effort(json::object()) == 8);
+        CHECK(lajilao::server::parse_reasoning_effort(json{{"reasoning_effort", "off"}}) == 0);
+        CHECK(lajilao::server::parse_reasoning_effort(json{{"reasoning_effort", "low"}}) == 8);
+        CHECK(lajilao::server::parse_reasoning_effort(json{{"reasoning_effort", "medium"}}) == 32);
+        CHECK(lajilao::server::parse_reasoning_effort(json{{"reasoning_effort", "high"}}) == 256);
+        CHECK(lajilao::server::parse_reasoning_effort(json{{"reasoning_effort", "xhigh"}}) == 512);
+        const std::string prompt = lajilao::server::muse_system_prompt(256);
+        CHECK(prompt.find("Reasoning strength: 256.") != std::string::npos);
+        CHECK(prompt.find("Valid recipients") != std::string::npos);
+        bool threw = false;
+        try
+        {
+            (void)lajilao::server::parse_reasoning_effort(json{{"reasoning_effort", "bad"}});
+        }
+        catch (const std::invalid_argument &)
+        {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+
+    void test_muse_channels()
+    {
+        std::string reasoning, content;
+        lajilao::server::split_muse_channels(
+            " to=self<|message|>plan it<|eom|> to=user<|message|>Final answer<|eot|>",
+            reasoning, content);
+        CHECK(reasoning == "plan it");
+        CHECK(content == "Final answer");
+
+        lajilao::server::split_muse_channels(
+            "<|start|>assistant to=user<|message|>Hello<|eot|>", reasoning, content);
+        CHECK(reasoning.empty());
+        CHECK(content == "Hello");
+
+        lajilao::server::split_muse_channels("plain response", reasoning, content);
+        CHECK(reasoning.empty());
+        CHECK(content == "plain response");
+
+        lajilao::server::split_muse_channels(" to=se", reasoning, content);
+        CHECK(reasoning.empty());
+        CHECK(content.empty());
+        lajilao::server::split_muse_channels(" to=self<|message|>thinking", reasoning, content);
+        CHECK(reasoning == "thinking");
+        CHECK(content.empty());
+    }
+
+    void test_parse_params()
+    {
+        nlohmann::json body = {
+            {"prompt", "hi"},
+            {"max_tokens", 8},
+            {"temperature", 0.5},
+            {"top_p", 0.9},
+            {"stream", true},
+            {"stop", {"END", "##"}},
+        };
+        const auto p = lajilao::server::parse_generation_params(body);
+        CHECK(p.max_tokens == 8);
+        CHECK(std::fabs(p.temperature - 0.5f) < 1e-6f);
+        CHECK(std::fabs(p.top_p - 0.9f) < 1e-6f);
+        CHECK(p.stream);
+        CHECK(p.stop.size() == 2 && p.stop[0] == "END");
+
+        nlohmann::json stop_str = {{"stop", "###"}};
+        const auto p2 = lajilao::server::parse_generation_params(stop_str);
+        CHECK(p2.stop.size() == 1 && p2.stop[0] == "###");
+
+        bool threw = false;
+        try
+        {
+            nlohmann::json bad = {{"max_tokens", -1}};
+            (void)lajilao::server::parse_generation_params(bad);
+        }
+        catch (const std::invalid_argument &)
+        {
+            threw = true;
+        }
+        CHECK(threw);
+
+        threw = false;
+        try
+        {
+            nlohmann::json bad = {{"temperature", -1}};
+            (void)lajilao::server::parse_generation_params(bad);
+        }
+        catch (const std::invalid_argument &)
+        {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+}
+
+int main()
+{
+    test_render_chat();
+    test_reasoning_effort();
+    test_muse_channels();
+    test_stop_sequence();
+    test_stream_emit_limit();
+    test_sampling();
+    test_job_queue();
+    test_parse_models_config();
+    test_single_model_config();
+    test_model_cache();
+    test_parse_params();
+    std::cout << (g_failures == 0 ? "OK" : "FAILED") << " (" << g_checks << " checks, "
+              << g_failures << " failures)\n";
+    return g_failures == 0 ? 0 : 1;
+}

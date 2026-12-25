@@ -1,0 +1,982 @@
+#include "inference_service.hpp"
+#include "logo_assets.hpp"
+#include "monitor.hpp"
+#include "system_monitor.hpp"
+#include "web_assets.hpp"
+
+#include "lajilao/server/http.hpp"
+#include "lajilao/server/model_config.hpp"
+#include "lajilao/server/openai.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <cuda_runtime.h>
+#include <dlfcn.h>
+#include <fstream>
+#include <nvml.h>
+#include <iostream>
+#include <nlohmann/json.hpp>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <sys/stat.h>
+#include <thread>
+#include <vector>
+
+namespace
+{
+    const char *kDefaultModelPath = "/root/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf";
+    const char *kDefaultDflashPath = "/root/models/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf";
+    volatile std::sig_atomic_t g_stop = 0;
+    std::atomic<uint64_t> g_request_counter{0};
+
+    void handle_signal(int) { g_stop = 1; }
+
+    std::string default_model_path()
+    {
+        if (const char *env = std::getenv("LAJILAO_GLIMMER_MODEL"))
+            if (env[0] != '\0')
+                return env;
+        struct stat st{};
+        if (::stat(kDefaultModelPath, &st) == 0 && S_ISREG(st.st_mode))
+            return kDefaultModelPath;
+        return {};
+    }
+
+    std::string default_dflash_path()
+    {
+        if (const char *env = std::getenv("LAJILAO_DFLASH_MODEL"))
+            if (env[0] != '\0')
+                return env;
+        struct stat st{};
+        if (::stat(kDefaultDflashPath, &st) == 0 && S_ISREG(st.st_mode))
+            return kDefaultDflashPath;
+        return {};
+    }
+
+    void usage(const char *argv0)
+    {
+        std::cerr << "Usage: " << argv0
+                  << " [--host 127.0.0.1] [--port 8080]\n"
+                     "       [--models <models.json>] [--default-model <name>]\n"
+                     "       [--model <model.gguf>] [--gpus 0,1] [--split N] [--context 4096]\n"
+                     "       [--api-key <key> | --api-key-file <path>]\n"
+                     "       [--dflash [draft.gguf] | --dflash-path <draft.gguf> | --no-dflash]\n"
+                     "  Pure C++17 HTTP inference server with OpenAI-compatible\n"
+                     "  /health, /v1/models, /v1/completions and /v1/chat/completions.\n"
+                     "  --models loads named models on demand, keeping one resident at a time.\n"
+                     "  --model is legacy single-model mode; it cannot be combined with --models.\n"
+                     "  DFlash2 is auto-detected from LAJILAO_DFLASH_MODEL or the default draft path.\n";
+    }
+
+    std::string make_id(const char *prefix)
+    {
+        const auto now = std::chrono::system_clock::now().time_since_epoch();
+        const long long ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+        return std::string(prefix) + "-" + std::to_string(ms) + "-" +
+               std::to_string(g_request_counter.fetch_add(1) + 1);
+    }
+
+    long long now_epoch_seconds()
+    {
+        return std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    }
+
+    nlohmann::json make_usage(size_t prompt_tokens, int completion_tokens)
+    {
+        nlohmann::json usage;
+        usage["prompt_tokens"] = prompt_tokens;
+        usage["completion_tokens"] = completion_tokens;
+        usage["total_tokens"] = prompt_tokens + static_cast<size_t>(completion_tokens);
+        return usage;
+    }
+
+    lajilao::server::ModelsConfig load_models_config(
+        const std::string &models_path, const std::string &legacy_model_path,
+        const std::string &default_model_override, const std::vector<int> &fallback_gpus,
+        int fallback_split, int fallback_context, const std::string &fallback_dflash)
+    {
+        using namespace lajilao::server;
+        if (!models_path.empty())
+        {
+            if (!legacy_model_path.empty())
+                throw std::runtime_error("--model cannot be combined with --models");
+            std::ifstream file(models_path);
+            if (!file)
+                throw std::runtime_error("cannot open models config: " + models_path);
+            nlohmann::ordered_json root;
+            try
+            {
+                file >> root;
+            }
+            catch (const std::exception &e)
+            {
+                throw std::runtime_error("failed to parse models config '" + models_path +
+                                         "': " + e.what());
+            }
+            return parse_models_config(root, fallback_gpus, fallback_split, fallback_context,
+                                       default_model_override, fallback_dflash);
+        }
+        if (!default_model_override.empty())
+            throw std::runtime_error("--default-model requires --models");
+        const std::string path = legacy_model_path.empty() ? default_model_path() : legacy_model_path;
+        if (path.empty())
+            throw std::runtime_error(
+                "no model found: pass --model or --models, or set LAJILAO_GLIMMER_MODEL");
+        return single_model_config(path, fallback_gpus, fallback_split, fallback_context,
+                                   fallback_dflash);
+    }
+
+    nlohmann::json make_sse_chunk(bool chat, const std::string &id, long long created,
+                                  const std::string &model_name, const std::string &delta,
+                                  const std::string &finish_reason, bool first_role,
+                                  bool reasoning = false)
+    {
+        nlohmann::json choice;
+        choice["index"] = 0;
+        if (chat)
+        {
+            nlohmann::json delta_obj;
+            if (first_role)
+                delta_obj["role"] = "assistant";
+            if (!delta.empty() || !first_role)
+            {
+                if (reasoning)
+                    delta_obj["reasoning_content"] = delta;
+                else
+                    delta_obj["content"] = delta;
+            }
+            choice["delta"] = std::move(delta_obj);
+        }
+        else
+        {
+            choice["text"] = delta;
+        }
+        if (finish_reason.empty())
+            choice["finish_reason"] = nullptr;
+        else
+            choice["finish_reason"] = finish_reason;
+
+        nlohmann::json chunk;
+        chunk["id"] = id;
+        chunk["object"] = chat ? "chat.completion.chunk" : "text_completion";
+        chunk["created"] = created;
+        chunk["model"] = model_name;
+        chunk["choices"] = nlohmann::json::array({std::move(choice)});
+        return chunk;
+    }
+
+    struct NvmlApi
+    {
+        bool ok = false;
+        nvmlReturn_t (*init)() = nullptr;
+        nvmlReturn_t (*device_count)(unsigned int *) = nullptr;
+        nvmlReturn_t (*handle_by_index)(unsigned int, nvmlDevice_t *) = nullptr;
+        nvmlReturn_t (*utilization)(nvmlDevice_t, nvmlUtilization_t *) = nullptr;
+        nvmlReturn_t (*temperature)(nvmlDevice_t, nvmlTemperatureSensors_t, unsigned int *) = nullptr;
+        nvmlReturn_t (*power)(nvmlDevice_t, unsigned int *) = nullptr;
+    };
+
+    NvmlApi &nvml_api()
+    {
+        static NvmlApi api = []()
+        {
+            NvmlApi out;
+            void *lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY);
+            if (!lib)
+                return out;
+            auto sym = [&](const char *name) { return dlsym(lib, name); };
+            out.init = reinterpret_cast<decltype(out.init)>(sym("nvmlInit_v2"));
+            out.device_count =
+                reinterpret_cast<decltype(out.device_count)>(sym("nvmlDeviceGetCount_v2"));
+            out.handle_by_index =
+                reinterpret_cast<decltype(out.handle_by_index)>(sym("nvmlDeviceGetHandleByIndex_v2"));
+            out.utilization =
+                reinterpret_cast<decltype(out.utilization)>(sym("nvmlDeviceGetUtilizationRates"));
+            out.temperature =
+                reinterpret_cast<decltype(out.temperature)>(sym("nvmlDeviceGetTemperature"));
+            out.power = reinterpret_cast<decltype(out.power)>(sym("nvmlDeviceGetPowerUsage"));
+            if (!out.init || !out.device_count || !out.handle_by_index || !out.utilization ||
+                !out.temperature || !out.power || out.init() != NVML_SUCCESS)
+                return NvmlApi{};
+            out.ok = true;
+            return out;
+        }();
+        return api;
+    }
+
+    nlohmann::json collect_gpu_info()
+    {
+        nlohmann::json out = nlohmann::json::array();
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess)
+        {
+            (void)cudaGetLastError();
+            return out;
+        }
+        NvmlApi &nvml = nvml_api();
+        for (int i = 0; i < count; ++i)
+        {
+            size_t free_bytes = 0, total_bytes = 0;
+            cudaDeviceProp prop{};
+            if (cudaSetDevice(i) != cudaSuccess ||
+                cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess ||
+                cudaGetDeviceProperties(&prop, i) != cudaSuccess)
+            {
+                (void)cudaGetLastError();
+                continue;
+            }
+            nlohmann::json gpu;
+            gpu["id"] = i;
+            gpu["name"] = prop.name;
+            gpu["cc"] = std::to_string(prop.major) + "." + std::to_string(prop.minor);
+            gpu["total_mb"] = static_cast<double>(total_bytes) / (1024.0 * 1024.0);
+            gpu["free_mb"] = static_cast<double>(free_bytes) / (1024.0 * 1024.0);
+            gpu["used_mb"] = static_cast<double>(total_bytes - free_bytes) / (1024.0 * 1024.0);
+            if (nvml.ok)
+            {
+                nvmlDevice_t handle = nullptr;
+                if (nvml.handle_by_index(static_cast<unsigned>(i), &handle) == NVML_SUCCESS &&
+                    handle)
+                {
+                    nvmlUtilization_t util{};
+                    if (nvml.utilization(handle, &util) == NVML_SUCCESS)
+                    {
+                        gpu["utilization_percent"] = util.gpu;
+                        gpu["memory_utilization_percent"] = util.memory;
+                    }
+                    unsigned int temp = 0;
+                    if (nvml.temperature(handle, NVML_TEMPERATURE_GPU, &temp) == NVML_SUCCESS)
+                        gpu["temperature_c"] = temp;
+                    unsigned int power_mw = 0;
+                    if (nvml.power(handle, &power_mw) == NVML_SUCCESS)
+                        gpu["power_w"] = static_cast<double>(power_mw) / 1000.0;
+                }
+            }
+            out.push_back(std::move(gpu));
+        }
+        return out;
+    }
+
+    std::string query_param(const std::string &query, const std::string &key)
+    {
+        size_t pos = 0;
+        while (pos <= query.size())
+        {
+            const size_t amp = query.find('&', pos);
+            const std::string part = query.substr(pos, amp == std::string::npos ? std::string::npos
+                                                                               : amp - pos);
+            const size_t eq = part.find('=');
+            if (eq != std::string::npos && part.substr(0, eq) == key)
+                return part.substr(eq + 1);
+            if (amp == std::string::npos)
+                break;
+            pos = amp + 1;
+        }
+        return {};
+    }
+
+    std::string trim_copy(const std::string &value)
+    {
+        size_t b = 0, e = value.size();
+        while (b < e && std::isspace(static_cast<unsigned char>(value[b])))
+            ++b;
+        while (e > b && std::isspace(static_cast<unsigned char>(value[e - 1])))
+            --e;
+        return value.substr(b, e - b);
+    }
+
+    void add_api_keys(std::vector<std::string> &keys, const std::string &raw)
+    {
+        std::string token;
+        for (size_t i = 0; i <= raw.size(); ++i)
+        {
+            const char c = i < raw.size() ? raw[i] : ',';
+            if (c == ',' || c == '\n' || c == '\r')
+            {
+                const std::string key = trim_copy(token);
+                if (!key.empty() && std::find(keys.begin(), keys.end(), key) == keys.end())
+                    keys.push_back(key);
+                token.clear();
+            }
+            else
+            {
+                token.push_back(c);
+            }
+        }
+    }
+
+    bool constant_time_equal(const std::string &a, const std::string &b)
+    {
+        if (a.size() != b.size())
+            return false;
+        unsigned char diff = 0;
+        for (size_t i = 0; i < a.size(); ++i)
+            diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+        return diff == 0;
+    }
+
+    bool request_authorized(const lajilao::http::HttpRequest &req,
+                            const std::vector<std::string> &keys)
+    {
+        if (keys.empty())
+            return true;
+        std::string token;
+        const auto auth = req.headers.find("authorization");
+        if (auth != req.headers.end())
+        {
+            const std::string value = trim_copy(auth->second);
+            if (value.size() > 7 && value.compare(0, 7, "Bearer ") == 0)
+                token = trim_copy(value.substr(7));
+            else if (value.size() > 7 && value.compare(0, 7, "bearer ") == 0)
+                token = trim_copy(value.substr(7));
+        }
+        if (token.empty())
+        {
+            const auto xkey = req.headers.find("x-api-key");
+            if (xkey != req.headers.end())
+                token = trim_copy(xkey->second);
+        }
+        if (token.empty())
+            return false;
+        for (const auto &key : keys)
+            if (constant_time_equal(token, key))
+                return true;
+        return false;
+    }
+
+    bool is_loopback_host(const std::string &host)
+    {
+        return host == "127.0.0.1" || host == "localhost" || host == "::1";
+    }
+
+    void handle_request(const lajilao::http::HttpRequest &req,
+                        lajilao::http::ResponseWriter &w,
+                        lajilao::server::InferenceService &service,
+                        long long started_at,
+                        lajilao::server::MonitorStore &monitor,
+                        lajilao::server::SystemMonitor &sysmon,
+                        const std::string &host, int port,
+                        const std::vector<std::string> &api_keys)
+    {
+        using namespace lajilao::server;
+
+        if (req.path == "/" || req.path == "/index.html")
+        {
+            if (req.method != "GET")
+            {
+                w.send_error(405, "method not allowed");
+                return;
+            }
+            (void)w.send_content(200, "text/html; charset=utf-8",
+                                 lajilao::server::web::index_html());
+            return;
+        }
+
+        if (req.path == "/favicon.svg" || req.path == "/logo.svg")
+        {
+            if (req.method != "GET")
+            {
+                w.send_error(405, "method not allowed");
+                return;
+            }
+            (void)w.send_content(200, "image/svg+xml; charset=utf-8",
+                                 lajilao::server::logo::svg());
+            return;
+        }
+
+        const bool protected_path = req.path.rfind("/api/", 0) == 0 ||
+                                    req.path.rfind("/v1/", 0) == 0 || req.path == "/v1";
+        if (protected_path && !request_authorized(req, api_keys))
+        {
+            w.send_error(401, "invalid or missing API key");
+            return;
+        }
+
+        if (req.path == "/api/status")
+        {
+            if (req.method != "GET")
+            {
+                w.send_error(405, "method not allowed");
+                return;
+            }
+            const ServiceStatus st = service.status();
+            nlohmann::json models = nlohmann::json::array();
+            for (const auto &spec : service.model_specs())
+            {
+                nlohmann::json m;
+                m["id"] = spec.name;
+                m["path"] = spec.path;
+                m["gpus"] = spec.gpus;
+                m["split"] = spec.split;
+                m["context"] = spec.context;
+                m["dflash"] = spec.dflash.empty() ? nlohmann::json(nullptr) : nlohmann::json(spec.dflash);
+                m["loaded"] = spec.name == st.loaded_model;
+                models.push_back(std::move(m));
+            }
+            nlohmann::json out;
+            out["status"] = st.loaded_model.empty() ? "degraded" : "ok";
+            out["loaded_model"] = st.loaded_model.empty() ? nlohmann::json(nullptr)
+                                                          : nlohmann::json(st.loaded_model);
+            out["default_model"] = st.default_model;
+            out["queued"] = st.queued;
+            out["host"] = host;
+            out["port"] = port;
+            out["uptime_s"] = std::max(0LL, now_epoch_seconds() - started_at);
+            out["models"] = std::move(models);
+            const nlohmann::json mon = monitor.summary();
+            out["monitor"] = mon;
+            const auto &states = mon.contains("states") ? mon.at("states") : nlohmann::json::object();
+            const uint64_t loading_count = states.value("loading", 0ULL);
+            const uint64_t prefill_count = states.value("prefill", 0ULL);
+            const uint64_t decode_count = states.value("decode", 0ULL);
+            const uint64_t queued_count = states.value("queued", 0ULL);
+            std::string engine_state = "idle";
+            if (st.loaded_model.empty())
+                engine_state = (st.queued > 0 || loading_count > 0) ? "loading" : "no_model";
+            else if (st.queued > 0 || queued_count > 0)
+                engine_state = "queued";
+            else if (loading_count > 0)
+                engine_state = "loading";
+            else if (prefill_count > 0)
+                engine_state = "prefill";
+            else if (decode_count > 0)
+                engine_state = "decode";
+            out["engine_state"] = engine_state;
+            out["state_counts"] = states;
+            nlohmann::json inference = monitor.current_inference();
+            if (!inference.value("active", false))
+                inference["phase"] = engine_state;
+            else if (engine_state == "loading" || engine_state == "queued")
+                inference["phase"] = engine_state;
+            out["inference"] = std::move(inference);
+            out["system"] = sysmon.snapshot();
+            out["gpus"] = collect_gpu_info();
+            w.send_json(200, out.dump());
+            return;
+        }
+
+        if (req.path == "/api/requests")
+        {
+            if (req.method != "GET")
+            {
+                w.send_error(405, "method not allowed");
+                return;
+            }
+            const std::string id = query_param(req.query, "id");
+            if (!id.empty())
+            {
+                const nlohmann::json record = monitor.get(id);
+                if (record.is_null())
+                {
+                    w.send_error(404, "request not found");
+                    return;
+                }
+                w.send_json(200, record.dump());
+                return;
+            }
+            nlohmann::json out;
+            out["requests"] = monitor.list_summary();
+            out["summary"] = monitor.summary();
+            w.send_json(200, out.dump());
+            return;
+        }
+
+        if (req.path == "/health")
+        {
+            if (req.method != "GET")
+            {
+                w.send_error(405, "method not allowed");
+                return;
+            }
+            const ServiceStatus st = service.status();
+            nlohmann::json health;
+            health["status"] = st.loaded_model.empty() ? "degraded" : "ok";
+            if (st.loaded_model.empty())
+                health["loaded_model"] = nullptr;
+            else
+                health["loaded_model"] = st.loaded_model;
+            health["default_model"] = st.default_model;
+            health["queued"] = st.queued;
+            w.send_json(200, health.dump());
+            return;
+        }
+
+        if (req.path == "/v1/models")
+        {
+            if (req.method != "GET")
+            {
+                w.send_error(405, "method not allowed");
+                return;
+            }
+            const ServiceStatus st = service.status();
+            nlohmann::json data = nlohmann::json::array();
+            for (const auto &spec : service.model_specs())
+            {
+                nlohmann::json item;
+                item["id"] = spec.name;
+                item["object"] = "model";
+                item["created"] = started_at;
+                item["owned_by"] = "lajilao";
+                item["loaded"] = (spec.name == st.loaded_model);
+                data.push_back(std::move(item));
+            }
+            nlohmann::json resp;
+            resp["object"] = "list";
+            resp["data"] = std::move(data);
+            w.send_json(200, resp.dump());
+            return;
+        }
+
+        const bool is_completion = req.path == "/v1/completions";
+        const bool is_chat = req.path == "/v1/chat/completions";
+        if (!is_completion && !is_chat)
+        {
+            w.send_error(404, "not found");
+            return;
+        }
+        if (req.method != "POST")
+        {
+            w.send_error(405, "method not allowed");
+            return;
+        }
+
+        nlohmann::json body;
+        try
+        {
+            body = nlohmann::json::parse(req.body);
+        }
+        catch (...)
+        {
+            w.send_error(400, "invalid JSON body");
+            return;
+        }
+        if (!body.is_object())
+        {
+            w.send_error(400, "request body must be a JSON object");
+            return;
+        }
+
+        GenerationParams params;
+        std::string model_name = service.default_model();
+        std::string prompt_text;
+        try
+        {
+            params = parse_generation_params(body);
+            if (body.contains("model"))
+            {
+                if (!body.at("model").is_string())
+                    throw std::invalid_argument("model must be a string");
+                model_name = body.at("model").get<std::string>();
+            }
+            if (is_chat)
+            {
+                const auto messages = parse_chat_messages(body);
+                const int strength = parse_reasoning_effort(body);
+                params.include_reasoning = strength > 0;
+                std::vector<ChatMessage> prompt_messages;
+                prompt_messages.reserve(messages.size() + 1);
+                prompt_messages.push_back(ChatMessage{"system", muse_system_prompt(strength)});
+                prompt_messages.insert(prompt_messages.end(), messages.begin(), messages.end());
+                prompt_text = render_chat_prompt(prompt_messages);
+            }
+            else
+            {
+                if (!body.contains("prompt") || !body.at("prompt").is_string())
+                    throw std::invalid_argument("prompt must be a string");
+                prompt_text = body.at("prompt").get<std::string>();
+                if (prompt_text.empty())
+                    throw std::invalid_argument("prompt must not be empty");
+            }
+        }
+        catch (const std::exception &e)
+        {
+            w.send_error(400, e.what());
+            return;
+        }
+
+        const std::string monitor_id =
+            monitor.begin("POST", req.path, model_name, params.stream, prompt_text, body.dump());
+
+        std::shared_ptr<GenerationHandle> handle;
+        try
+        {
+            handle = service.submit(model_name, std::move(prompt_text), is_chat, params);
+        }
+        catch (const std::exception &e)
+        {
+            monitor.finish(monitor_id, 400, nullptr, "", "", "", e.what());
+            w.send_error(400, e.what());
+            return;
+        }
+
+        const std::string id = make_id(is_chat ? "chatcmpl" : "cmpl");
+        const long long created = now_epoch_seconds();
+        bool include_usage = false;
+        if (body.contains("stream_options") && body.at("stream_options").is_object())
+        {
+            const auto &stream_options = body.at("stream_options");
+            if (stream_options.contains("include_usage") &&
+                stream_options.at("include_usage").is_boolean())
+            {
+                include_usage = stream_options.at("include_usage").get<bool>();
+            }
+        }
+
+        if (params.stream)
+        {
+            if (!w.start_sse())
+            {
+                monitor.finish(monitor_id, 499, nullptr, "", "", "", "client disconnected");
+                handle->cancel();
+                return;
+            }
+            if (is_chat)
+            {
+                const auto chunk = make_sse_chunk(true, id, created, model_name, "", "", true);
+                if (!w.write_sse(chunk.dump()))
+                {
+                    monitor.finish(monitor_id, 499, nullptr, "", "", "", "client disconnected");
+                    handle->cancel();
+                    return;
+                }
+            }
+            GenerationEvent ev;
+            GenerationOutput out;
+            bool finished = false;
+            while (handle->pop_event(ev))
+            {
+                if (ev.type == GenerationEvent::Type::Started)
+                {
+                    monitor.mark_started(monitor_id);
+                    continue;
+                }
+                if (ev.type == GenerationEvent::Type::Phase)
+                {
+                    monitor.set_phase(monitor_id, ev.phase, ev.prompt_tokens, ev.completion_tokens);
+                    continue;
+                }
+                if (ev.type == GenerationEvent::Type::Reasoning)
+                {
+                    monitor.append_reasoning(monitor_id, ev.data);
+                    const auto chunk = make_sse_chunk(is_chat, id, created, model_name,
+                                                      ev.data, "", false, true);
+                    if (!w.write_sse(chunk.dump()))
+                    {
+                        monitor.finish(monitor_id, 499, nullptr, "", "", "",
+                                       "client disconnected");
+                        handle->cancel();
+                        return;
+                    }
+                    continue;
+                }
+                if (ev.type == GenerationEvent::Type::Delta)
+                {
+                    if (ev.data.empty())
+                        continue;
+                    monitor.mark_first_token(monitor_id);
+                    monitor.append_output(monitor_id, ev.data);
+                    const auto chunk = make_sse_chunk(is_chat, id, created, model_name,
+                                                      ev.data, "", false);
+                    if (!w.write_sse(chunk.dump()))
+                    {
+                        monitor.finish(monitor_id, 499, nullptr, "", "", "",
+                                       "client disconnected");
+                        handle->cancel();
+                        return;
+                    }
+                }
+                else if (ev.type == GenerationEvent::Type::Done)
+                {
+                    out = std::move(ev.output);
+                    finished = true;
+                    break;
+                }
+                else
+                {
+                    monitor.finish(monitor_id, ev.http_status, nullptr, "", "", "", ev.data);
+                    nlohmann::json err;
+                    err["error"]["message"] = ev.data;
+                    err["error"]["type"] = "server_error";
+                    err["error"]["status"] = ev.http_status;
+                    (void)w.write_sse(err.dump());
+                    w.end_sse();
+                    return;
+                }
+            }
+            if (finished)
+            {
+                auto final_chunk = make_sse_chunk(is_chat, id, created, model_name, "",
+                                                  out.finish_reason, false);
+                const auto usage = make_usage(static_cast<size_t>(out.prompt_tokens),
+                                              out.completion_tokens);
+                if (include_usage)
+                    final_chunk["usage"] = usage;
+                const std::string final_body = final_chunk.dump();
+                monitor.finish(monitor_id, 200, usage, out.finish_reason, out.text, final_body,
+                               "");
+                (void)w.write_sse(final_body);
+            }
+            else
+            {
+                monitor.finish(monitor_id, 500, nullptr, "", "", "",
+                               "stream ended before completion");
+            }
+            w.end_sse();
+            return;
+        }
+
+        GenerationEvent ev;
+        GenerationOutput out;
+        std::string error_message;
+        int error_status = 500;
+        bool error = false;
+        while (handle->pop_event(ev))
+        {
+            if (ev.type == GenerationEvent::Type::Started)
+            {
+                monitor.mark_started(monitor_id);
+                continue;
+            }
+            if (ev.type == GenerationEvent::Type::Phase)
+            {
+                monitor.set_phase(monitor_id, ev.phase, ev.prompt_tokens, ev.completion_tokens);
+                continue;
+            }
+            if (ev.type == GenerationEvent::Type::Done)
+            {
+                out = std::move(ev.output);
+                break;
+            }
+            if (ev.type == GenerationEvent::Type::Error)
+            {
+                error_message = ev.data;
+                error_status = ev.http_status;
+                error = true;
+                break;
+            }
+        }
+        if (!error && out.finish_reason.empty() && out.text.empty() && out.completion_tokens == 0 &&
+            out.prompt_tokens == 0)
+        {
+            error_message = "request cancelled";
+            error_status = 499;
+            error = true;
+        }
+        if (error)
+        {
+            monitor.finish(monitor_id, error_status, nullptr, "", "", "", error_message);
+            w.send_error(error_status, error_message);
+            return;
+        }
+
+        nlohmann::json choice;
+        choice["index"] = 0;
+        if (is_chat)
+        {
+            nlohmann::json message = {{"role", "assistant"}, {"content", out.text}};
+            if (!out.reasoning.empty())
+            {
+                message["reasoning_content"] = out.reasoning;
+                monitor.append_reasoning(monitor_id, out.reasoning);
+            }
+            choice["message"] = std::move(message);
+        }
+        else
+            choice["text"] = out.text;
+        choice["finish_reason"] = out.finish_reason;
+
+        nlohmann::json resp;
+        resp["id"] = id;
+        resp["object"] = is_chat ? "chat.completion" : "text_completion";
+        resp["created"] = created;
+        resp["model"] = model_name;
+        resp["choices"] = nlohmann::json::array({std::move(choice)});
+        resp["usage"] = make_usage(static_cast<size_t>(out.prompt_tokens), out.completion_tokens);
+        const std::string response_body = resp.dump();
+        monitor.finish(monitor_id, 200, resp["usage"], out.finish_reason, out.text, response_body,
+                       "");
+        w.send_json(200, response_body);
+    }
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+    try
+    {
+        std::string host = "127.0.0.1";
+        int port = 8080;
+        std::string legacy_model_path;
+        std::string models_path;
+        std::string default_model_override;
+        std::string gpus = "0,1";
+        int split = -1;
+        int context = 4096;
+        std::string dflash_path = default_dflash_path();
+        std::string api_key_arg;
+        std::string api_key_file_arg;
+        for (int i = 1; i < argc; ++i)
+        {
+            const std::string arg = argv[i];
+            auto need = [&](const std::string &name) -> std::string
+            {
+                if (i + 1 >= argc)
+                    throw std::runtime_error("missing value for " + name);
+                return argv[++i];
+            };
+            if (arg == "--host")
+                host = need(arg);
+            else if (arg == "--port")
+                port = std::stoi(need(arg));
+            else if (arg == "--model")
+                legacy_model_path = need(arg);
+            else if (arg == "--models")
+                models_path = need(arg);
+            else if (arg == "--default-model")
+                default_model_override = need(arg);
+            else if (arg == "--gpus")
+                gpus = need(arg);
+            else if (arg == "--split")
+                split = std::stoi(need(arg));
+            else if (arg == "--context")
+                context = std::stoi(need(arg));
+            else if (arg == "--dflash")
+            {
+                if (i + 1 < argc && argv[i + 1][0] != '-')
+                    dflash_path = argv[++i];
+                else
+                    dflash_path = default_dflash_path();
+            }
+            else if (arg == "--dflash-path")
+                dflash_path = need(arg);
+            else if (arg == "--no-dflash")
+                dflash_path.clear();
+            else if (arg == "--api-key")
+                api_key_arg = need(arg);
+            else if (arg == "--api-key-file")
+                api_key_file_arg = need(arg);
+            else if (arg == "--help" || arg == "-h")
+            {
+                usage(argv[0]);
+                return 0;
+            }
+            else
+            {
+                usage(argv[0]);
+                throw std::runtime_error("unknown argument: " + arg);
+            }
+        }
+        if (port < 0 || port > 65535)
+            throw std::runtime_error("--port must be in [0, 65535]");
+        if (context <= 0)
+            throw std::runtime_error("--context must be positive");
+
+        std::vector<std::string> api_keys;
+        if (const char *env = std::getenv("LAJILAO_API_KEY"))
+            add_api_keys(api_keys, env);
+        if (const char *env = std::getenv("LAJILAO_API_KEYS"))
+            add_api_keys(api_keys, env);
+        std::string key_file = api_key_file_arg;
+        if (key_file.empty())
+            if (const char *env = std::getenv("LAJILAO_API_KEY_FILE"))
+                key_file = env;
+        if (!key_file.empty())
+        {
+            std::ifstream f(key_file);
+            if (!f)
+                throw std::runtime_error("cannot open API key file: " + key_file);
+            std::string line;
+            while (std::getline(f, line))
+                add_api_keys(api_keys, line);
+        }
+        if (!api_key_arg.empty())
+            add_api_keys(api_keys, api_key_arg);
+        if (!is_loopback_host(host) && api_keys.empty())
+            throw std::runtime_error(
+                "binding non-loopback host requires --api-key, --api-key-file or LAJILAO_API_KEY");
+
+        std::stringstream gs(gpus);
+        std::string g;
+        std::vector<int> devs;
+        while (std::getline(gs, g, ','))
+        {
+            if (!g.empty())
+                devs.push_back(std::stoi(g));
+        }
+        if (devs.empty() || devs.size() > 2)
+            throw std::runtime_error("--gpus must be one or two device ids, e.g. 0 or 0,1");
+
+        lajilao::server::ModelsConfig models_config;
+        try
+        {
+            models_config = load_models_config(models_path, legacy_model_path,
+                                               default_model_override, devs, split, context,
+                                               dflash_path);
+        }
+        catch (const std::exception &)
+        {
+            usage(argv[0]);
+            throw;
+        }
+
+        lajilao::server::InferenceService service(models_config);
+        const long long started_at = now_epoch_seconds();
+        lajilao::server::MonitorStore monitor;
+        lajilao::server::SystemMonitor sysmon;
+        lajilao::http::HttpServer server(
+            host, static_cast<uint16_t>(port),
+            [&](const lajilao::http::HttpRequest &req,
+                lajilao::http::ResponseWriter &w)
+            { handle_request(req, w, service, started_at, monitor, sysmon, host, port,
+                             api_keys); });
+        server.start();
+
+        std::signal(SIGINT, handle_signal);
+        std::signal(SIGTERM, handle_signal);
+        std::signal(SIGPIPE, SIG_IGN);
+
+        const auto *default_spec = models_config.find(models_config.default_model);
+        std::ostringstream default_gpus;
+        if (default_spec)
+        {
+            for (size_t i = 0; i < default_spec->gpus.size(); ++i)
+            {
+                if (i)
+                    default_gpus << ',';
+                default_gpus << default_spec->gpus[i];
+            }
+        }
+        std::cout << "lajilao-server listening on http://" << host << ':' << server.port()
+                  << " (default_model=" << models_config.default_model
+                  << ", models=" << models_config.models.size()
+                  << ", default_gpus=" << default_gpus.str()
+                  << ", default_split=" << (default_spec ? default_spec->split : -1)
+                  << ", default_context=" << (default_spec ? default_spec->context : context)
+                  << ", default_dflash="
+                  << (default_spec && !default_spec->dflash.empty() ? default_spec->dflash
+                                                                    : "disabled")
+                  << ", auth=" << (api_keys.empty() ? "off" : "on") << ")\n"
+                  << std::flush;
+        while (!g_stop)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+        std::cout << "shutting down...\n" << std::flush;
+        service.cancel_all();
+        server.stop();
+        service.stop();
+        return 0;
+    }
+    catch (const std::exception &e)
+    {
+        std::cerr << "error: " << e.what() << '\n';
+        return 1;
+    }
+}
