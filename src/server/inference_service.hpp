@@ -22,11 +22,12 @@ namespace lajilao::server
 
     struct GenerationOutput
     {
-        std::string text;
+        std::string text = {};
         std::string finish_reason = "stop";
         int completion_tokens = 0;
         int prompt_tokens = 0;
-        std::string reasoning;
+        std::string reasoning = {};
+        std::vector<ToolCall> tool_calls = {};
     };
 
     struct GenerationEvent

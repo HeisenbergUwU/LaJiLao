@@ -251,7 +251,9 @@ Endpoints:
 - `POST /v1/completions`
 - `POST /v1/chat/completions`
 
-Supported request fields: `model`, `prompt`/`messages`, `max_tokens`, `temperature` (0 = greedy), `top_p`, `stream`, `stop`.
+Supported request fields: `model`, `prompt`/`messages`, `max_tokens`/`max_completion_tokens`, `temperature` (0 = greedy), `top_p`, `stream`, `stop`, `tools`.
+
+Chat Completions supports OpenAI-style `tools` calls: tool definitions are injected into the prompt using the Muse-Glimmer chat template, model `<atem:function_calls>` output is parsed into `tool_calls` (JSON and SSE streaming), and `assistant.tool_calls`, `reasoning_content`, and `role: "tool"` history are rendered back into multi-turn prompts.
 
 ## Layout
 

@@ -410,6 +410,199 @@ namespace
         CHECK(content.empty());
     }
 
+    void test_parse_chat_messages()
+    {
+        // Standard OpenAI string content.
+        nlohmann::json plain = {
+            {"messages", {
+                {{"role", "system"}, {"content", "Be helpful."}},
+                {{"role", "user"}, {"content", "hi"}},
+            }},
+        };
+        auto msgs = lajilao::server::parse_chat_messages(plain);
+        CHECK(msgs.size() == 2);
+        CHECK(msgs[0].role == "system" && msgs[0].content == "Be helpful.");
+        CHECK(msgs[1].role == "user" && msgs[1].content == "hi");
+
+        // pi sends user content as an array of text parts.
+        nlohmann::json blocks = {
+            {"messages", {
+                {{"role", "user"},
+                 {"content", {{{"type", "text"}, {"text", "你好"}}}}},
+            }},
+        };
+        msgs = lajilao::server::parse_chat_messages(blocks);
+        CHECK(msgs.size() == 1);
+        CHECK(msgs[0].role == "user" && msgs[0].content == "你好");
+
+        // Multiple text parts are concatenated in order.
+        nlohmann::json multi = {
+            {"messages", {
+                {{"role", "user"},
+                 {"content", {
+                     {{"type", "text"}, {"text", "hello "}},
+                     {{"type", "text"}, {"text", "world"}},
+                 }}},
+            }},
+        };
+        msgs = lajilao::server::parse_chat_messages(multi);
+        CHECK(msgs.size() == 1 && msgs[0].content == "hello world");
+
+        // Malformed messages still fail.
+        nlohmann::json bad = {
+            {"messages", {{{"role", "user"}, {"content", 123}}}},
+        };
+        bool threw = false;
+        try
+        {
+            (void)lajilao::server::parse_chat_messages(bad);
+        }
+        catch (const std::invalid_argument &)
+        {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+
+    void test_tools_prompt_and_render()
+    {
+        using namespace lajilao::server;
+        nlohmann::json body = {
+            {"tools", {{
+                {"type", "function"},
+                {"function", {
+                    {"name", "bash"},
+                    {"description", "Run shell commands"},
+                    {"parameters", {
+                        {"type", "object"},
+                        {"properties", {
+                            {"command", {{"type", "string"}}},
+                        }},
+                    }},
+                }},
+            }}},
+        };
+        const auto tools = parse_tools(body);
+        CHECK(tools.size() == 1);
+        CHECK(tools[0].name == "bash");
+        CHECK(tools[0].description == "Run shell commands");
+
+        const std::string sys = muse_system_prompt(32, tools, "Use tools wisely.");
+        CHECK(sys.find("Use tools wisely.") != std::string::npos);
+        CHECK(sys.find("<atem:function_calls>") != std::string::npos);
+        CHECK(sys.find("\"name\": \"bash\"") != std::string::npos);
+        CHECK(sys.find("\"additionalProperties\":false") != std::string::npos);
+        CHECK(sys.find("\"tool\" or \"[tool name]\"") != std::string::npos);
+
+        ChatMessage assistant;
+        assistant.role = "assistant";
+        assistant.reasoning_content = "need shell";
+        assistant.tool_calls.push_back(ToolCall{"call_1", "bash", "{\"command\":\"ls -la\"}"});
+        ChatMessage tool_msg;
+        tool_msg.role = "tool";
+        tool_msg.content = "a.txt";
+        tool_msg.tool_call_id = "call_1";
+        const std::string prompt = render_chat_prompt({
+            ChatMessage{"user", "list files", "", {}, "", ""},
+            assistant,
+            tool_msg,
+            ChatMessage{"user", "now explain", "", {}, "", ""},
+        });
+        CHECK(prompt.find("<|start|>assistant to=self<|message|>need shell<|eom|>") !=
+              std::string::npos);
+        CHECK(prompt.find(
+                  "<|start|>assistant to=bash<|message|><atem:function_calls>\n"
+                  "<atem:invoke name=\"bash\">\n"
+                  "<atem:parameter name=\"command\">ls -la</atem:parameter>\n"
+                  "</atem:invoke>\n</atem:function_calls><|eot|>") != std::string::npos);
+        CHECK(prompt.find("<|start|>tool bash<|message|><tool_output name=\"bash\">\n"
+                          "a.txt\n</tool_output><|eot|>") != std::string::npos);
+    }
+
+    void test_parse_chat_messages_tool_history()
+    {
+        nlohmann::json body = {
+            {"messages", {
+                {{"role", "user"}, {"content", "list files"}},
+                {{"role", "assistant"},
+                 {"content", nullptr},
+                 {"reasoning_content", "need bash"},
+                 {"tool_calls", {{
+                     {"id", "call_1"},
+                     {"type", "function"},
+                     {"function", {
+                         {"name", "bash"},
+                         {"arguments", "{\"command\":\"ls\"}"},
+                     }},
+                 }}}},
+                {{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", "a.txt"}},
+            }},
+        };
+        const auto msgs = lajilao::server::parse_chat_messages(body);
+        CHECK(msgs.size() == 3);
+        CHECK(msgs[1].role == "assistant");
+        CHECK(msgs[1].content.empty());
+        CHECK(msgs[1].reasoning_content == "need bash");
+        CHECK(msgs[1].tool_calls.size() == 1);
+        CHECK(msgs[1].tool_calls[0].id == "call_1");
+        CHECK(msgs[1].tool_calls[0].name == "bash");
+        CHECK(msgs[1].tool_calls[0].arguments == "{\"command\":\"ls\"}");
+        CHECK(msgs[2].role == "tool");
+        CHECK(msgs[2].tool_call_id == "call_1");
+        CHECK(msgs[2].content == "a.txt");
+    }
+
+    void test_parse_chat_output_tools()
+    {
+        using namespace lajilao::server;
+        std::vector<ToolDefinition> tools;
+        ToolDefinition bash;
+        bash.name = "bash";
+        bash.description = "Run shell";
+        bash.parameters = {
+            {"type", "object"},
+            {"properties", {
+                {"command", {{"type", "string"}}},
+                {"limit", {{"type", "integer"}}},
+            }},
+        };
+        tools.push_back(bash);
+
+        ChatOutput out = parse_chat_output(
+            " to=self<|message|>plan<|eom|>"
+            " to=commentary<|message|>working<|eom|>"
+            " to=bash<|message|><atem:function_calls>\n"
+            "<atem:invoke name=\"bash\">\n"
+            "<atem:parameter name=\"command\">ls -la</atem:parameter>\n"
+            "<atem:parameter name=\"limit\">5</atem:parameter>\n"
+            "</atem:invoke>\n</atem:function_calls><|eot|>",
+            tools);
+        CHECK(out.reasoning == "plan");
+        CHECK(out.content == "working");
+        CHECK(out.tool_calls.size() == 1);
+        CHECK(out.tool_calls[0].name == "bash");
+        CHECK(!out.tool_calls[0].id.empty());
+        const auto args = nlohmann::json::parse(out.tool_calls[0].arguments);
+        CHECK(args.at("command") == "ls -la");
+        CHECK(args.at("limit") == 5);
+
+        // atem emitted inside the visible channel is still extracted.
+        ChatOutput embedded = parse_chat_output(
+            " to=user<|message|>先看看<atem:function_calls>\n"
+            "<atem:invoke name=\"bash\">\n"
+            "<atem:parameter name=\"command\">pwd</atem:parameter>\n"
+            "</atem:invoke>\n</atem:function_calls><|eot|>",
+            tools);
+        CHECK(embedded.content == "先看看");
+        CHECK(embedded.tool_calls.size() == 1);
+
+        // Without tool definitions, atem stays plain text content.
+        ChatOutput plain = parse_chat_output(
+            " to=user<|message|>hello<|eot|>", {});
+        CHECK(plain.content == "hello");
+        CHECK(plain.tool_calls.empty());
+    }
+
     void test_parse_params()
     {
         nlohmann::json body = {
@@ -431,10 +624,28 @@ namespace
         const auto p2 = lajilao::server::parse_generation_params(stop_str);
         CHECK(p2.stop.size() == 1 && p2.stop[0] == "###");
 
+        // OpenAI-compatible clients (e.g. pi) send max_completion_tokens.
+        nlohmann::json mct = {{"max_completion_tokens", 16}};
+        CHECK(lajilao::server::parse_generation_params(mct).max_tokens == 16);
+        nlohmann::json both = {{"max_tokens", 8}, {"max_completion_tokens", 16}};
+        CHECK(lajilao::server::parse_generation_params(both).max_tokens == 16);
+
         bool threw = false;
         try
         {
             nlohmann::json bad = {{"max_tokens", -1}};
+            (void)lajilao::server::parse_generation_params(bad);
+        }
+        catch (const std::invalid_argument &)
+        {
+            threw = true;
+        }
+        CHECK(threw);
+
+        threw = false;
+        try
+        {
+            nlohmann::json bad = {{"max_completion_tokens", 0}};
             (void)lajilao::server::parse_generation_params(bad);
         }
         catch (const std::invalid_argument &)
@@ -469,6 +680,10 @@ int main()
     test_parse_models_config();
     test_single_model_config();
     test_model_cache();
+    test_parse_chat_messages();
+    test_tools_prompt_and_render();
+    test_parse_chat_messages_tool_history();
+    test_parse_chat_output_tools();
     test_parse_params();
     std::cout << (g_failures == 0 ? "OK" : "FAILED") << " (" << g_checks << " checks, "
               << g_failures << " failures)\n";

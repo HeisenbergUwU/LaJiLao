@@ -151,7 +151,9 @@ curl -N -H 'Content-Type: application/json' \
   http://127.0.0.1:8080/v1/completions
 ```
 
-接口：`/health`、`/api/status`、`/api/requests`、`/v1/models`、`/v1/completions`、`/v1/chat/completions`（支持 JSON / SSE，`temperature`、`top_p`、`max_tokens`、`stop`）。贪婪请求自动使用 DFlash2；非贪婪采样在 GPU 上完成 top-p/temperature 采样。
+接口：`/health`、`/api/status`、`/api/requests`、`/v1/models`、`/v1/completions`、`/v1/chat/completions`（支持 JSON / SSE，`temperature`、`top_p`、`max_tokens`/`max_completion_tokens`、`stop`、`tools`）。贪婪请求自动使用 DFlash2；非贪婪采样在 GPU 上完成 top-p/temperature 采样。
+
+Chat Completions 支持 OpenAI 风格 `tools` 工具调用：请求里的工具定义按 Muse-Glimmer chat template 注入 prompt，模型输出的 `<atem:function_calls>` 会被解析为 `tool_calls`（JSON 与 SSE 流式均支持），也会把历史 `assistant.tool_calls`、`reasoning_content` 与 `role: "tool"` 结果还原进多轮 prompt。
 
 常用调优开关：`LAJILAO_MAX_BATCH`（默认 256）、`LAJILAO_SPLIT_MODE=tensor|layer`（默认 tensor）、`LAJILAO_DFLASH_ADAPTIVE=0`、`LAJILAO_DFLASH_MAX_DRAFT`、`LAJILAO_DISABLE_SPLIT_KV=1`、`LAJILAO_DISABLE_P2P=1`、`LAJILAO_DISABLE_DIRECT_PEER=1`、`LAJILAO_KV_INT8=1`。
 

@@ -9,10 +9,41 @@
 namespace lajilao::server
 {
 
+    // OpenAI function tool definition (request `tools[]` entry).
+    struct ToolDefinition
+    {
+        std::string name;
+        std::string description;
+        nlohmann::json parameters = nlohmann::json::object();
+    };
+
+    // OpenAI tool call: `arguments` is a JSON object serialized as a string.
+    struct ToolCall
+    {
+        std::string id;
+        std::string name;
+        std::string arguments;
+    };
+
+    // One chat message, including optional reasoning / tool-call history fields
+    // used by OpenAI-compatible clients such as pi.
     struct ChatMessage
     {
-        std::string role;
+        std::string role = {};
+        std::string content = {};
+        std::string reasoning_content = {};
+        std::vector<ToolCall> tool_calls = {};
+        std::string tool_call_id = {};
+        std::string name = {};
+    };
+
+    // Parsed chat generation output split into the Muse channels that map to
+    // OpenAI reasoning_content, content and tool_calls.
+    struct ChatOutput
+    {
+        std::string reasoning;
         std::string content;
+        std::vector<ToolCall> tool_calls;
     };
 
     struct GenerationParams
@@ -23,15 +54,27 @@ namespace lajilao::server
         std::vector<std::string> stop;
         bool stream = false;
         bool include_reasoning = true;
+        std::vector<ToolDefinition> tools = {};
     };
 
     // Escapes "<|" so message content cannot inject special/control tokens.
     std::string escape_special_text(const std::string &text);
 
-    // Renders OpenAI-style chat messages with the Muse-Glimmer control tokens.
+    // Renders OpenAI-style chat messages with the Muse-Glimmer control tokens,
+    // including reasoning_content, assistant tool_calls (<atem:function_calls>)
+    // and role="tool" results (<tool_output>).
     std::string render_chat_prompt(const std::vector<ChatMessage> &messages);
-    std::string muse_system_prompt(int strength);
+
+    // Builds the single Muse-Glimmer system message from the server defaults,
+    // caller instructions, OpenAI tool definitions and reasoning strength.
+    std::string muse_system_prompt(
+        int strength, const std::vector<ToolDefinition> &tools = {},
+        const std::string &instructions = "");
     int parse_reasoning_effort(const nlohmann::json &body);
+
+    // Parses OpenAI `tools[]`; returns empty when tools are absent or disabled
+    // with tool_choice="none". Only function tools are supported.
+    std::vector<ToolDefinition> parse_tools(const nlohmann::json &body);
 
     // Returns the prefix of `text` before the earliest stop string; sets `stopped`.
     std::string apply_stop_sequence(const std::string &text,
@@ -56,6 +99,14 @@ namespace lajilao::server
                          std::mt19937_64 &rng);
 
     GenerationParams parse_generation_params(const nlohmann::json &body);
+
+    // Parses OpenAI `messages[]`, accepting string/array/null content, assistant
+    // reasoning_content/tool_calls and tool-role history.
     std::vector<ChatMessage> parse_chat_messages(const nlohmann::json &body);
+
+    // Parses Muse-Glimmer channel output into reasoning, visible content and
+    // OpenAI-style tool calls (from <atem:function_calls> blocks).
+    ChatOutput parse_chat_output(const std::string &raw,
+                                 const std::vector<ToolDefinition> &tools = {});
 
 } // namespace lajilao::server

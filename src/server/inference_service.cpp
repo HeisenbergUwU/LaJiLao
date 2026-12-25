@@ -351,6 +351,7 @@ namespace lajilao::server
             std::string plain;
             std::string reasoning;
             std::string content_text;
+            std::vector<ToolCall> tool_calls;
             std::string emitted;
             size_t emitted_reasoning = 0;
             int completion_tokens = 0;
@@ -404,10 +405,13 @@ namespace lajilao::server
 
                 if (chat)
                 {
-                    std::string r, c;
-                    split_muse_channels(raw, r, c);
-                    reasoning = params.include_reasoning ? std::move(r) : std::string();
-                    content_text = std::move(c);
+                    // Route Muse channels: self -> reasoning, user/commentary
+                    // -> content, function recipient -> tool_calls.
+                    ChatOutput parsed = parse_chat_output(raw, params.tools);
+                    reasoning = params.include_reasoning ? std::move(parsed.reasoning)
+                                                         : std::string();
+                    content_text = std::move(parsed.content);
+                    tool_calls = std::move(parsed.tool_calls);
                     if (params.include_reasoning)
                         emit_reasoning(reasoning, false);
                     bool stopped = false;
@@ -550,7 +554,11 @@ namespace lajilao::server
             // Flush any remaining visible text (held-back stop prefixes / UTF-8 tail).
             if (chat)
             {
-                split_muse_channels(raw, reasoning, content_text);
+                ChatOutput parsed = parse_chat_output(raw, params.tools);
+                reasoning = params.include_reasoning ? std::move(parsed.reasoning)
+                                                     : std::string();
+                content_text = std::move(parsed.content);
+                tool_calls = std::move(parsed.tool_calls);
                 if (!params.include_reasoning)
                     reasoning.clear();
                 emit_reasoning(reasoning, true);
@@ -571,6 +579,11 @@ namespace lajilao::server
 
             GenerationOutput output{final_text, finish_reason, completion_tokens, prompt_tokens};
             output.reasoning = reasoning;
+            output.tool_calls = std::move(tool_calls);
+            // OpenAI clients expect finish_reason="tool_calls" when the model
+            // emitted at least one complete tool call.
+            if (!output.tool_calls.empty() && output.finish_reason != "cancelled")
+                output.finish_reason = "tool_calls";
             handle->finish(std::move(output));
         }
         catch (const std::exception &e)

@@ -173,6 +173,35 @@ namespace
         return chunk;
     }
 
+    // Emits all tool calls of a streamed response as one OpenAI delta chunk
+    // before the final finish_reason="tool_calls" chunk.
+    nlohmann::json make_sse_tool_calls_chunk(const std::string &id, long long created,
+                                              const std::string &model_name,
+                                              const std::vector<lajilao::server::ToolCall> &calls)
+    {
+        nlohmann::json deltas = nlohmann::json::array();
+        for (size_t i = 0; i < calls.size(); ++i)
+        {
+            nlohmann::json delta;
+            delta["index"] = i;
+            delta["id"] = calls[i].id;
+            delta["type"] = "function";
+            delta["function"] = {{"name", calls[i].name}, {"arguments", calls[i].arguments}};
+            deltas.push_back(std::move(delta));
+        }
+        nlohmann::json choice;
+        choice["index"] = 0;
+        choice["delta"] = {{"tool_calls", std::move(deltas)}};
+        choice["finish_reason"] = nullptr;
+        nlohmann::json chunk;
+        chunk["id"] = id;
+        chunk["object"] = "chat.completion.chunk";
+        chunk["created"] = created;
+        chunk["model"] = model_name;
+        chunk["choices"] = nlohmann::json::array({std::move(choice)});
+        return chunk;
+    }
+
     struct NvmlApi
     {
         bool ok = false;
@@ -579,12 +608,30 @@ namespace
             if (is_chat)
             {
                 const auto messages = parse_chat_messages(body);
+                const auto tools = parse_tools(body);
                 const int strength = parse_reasoning_effort(body);
                 params.include_reasoning = strength > 0;
+                params.tools = tools;
+                // Merge the caller's leading system/developer message with the
+                // Muse system prompt and tool definitions, matching the GGUF
+                // chat template (one system block).
+                std::string instructions;
+                size_t first_message = 0;
+                if (!messages.empty() &&
+                    (messages[0].role == "system" || messages[0].role == "developer"))
+                {
+                    instructions = messages[0].content;
+                    first_message = 1;
+                }
                 std::vector<ChatMessage> prompt_messages;
                 prompt_messages.reserve(messages.size() + 1);
-                prompt_messages.push_back(ChatMessage{"system", muse_system_prompt(strength)});
-                prompt_messages.insert(prompt_messages.end(), messages.begin(), messages.end());
+                ChatMessage system_msg;
+                system_msg.role = "system";
+                system_msg.content = muse_system_prompt(strength, tools, instructions);
+                prompt_messages.push_back(std::move(system_msg));
+                prompt_messages.insert(prompt_messages.end(),
+                                       messages.begin() + static_cast<long>(first_message),
+                                       messages.end());
                 prompt_text = render_chat_prompt(prompt_messages);
             }
             else
@@ -713,6 +760,17 @@ namespace
             }
             if (finished)
             {
+                if (is_chat && !out.tool_calls.empty())
+                {
+                    const auto tool_chunk = make_sse_tool_calls_chunk(
+                        id, created, model_name, out.tool_calls);
+                    if (!w.write_sse(tool_chunk.dump()))
+                    {
+                        monitor.finish(monitor_id, 499, nullptr, "", "", "",
+                                       "client disconnected");
+                        return;
+                    }
+                }
                 auto final_chunk = make_sse_chunk(is_chat, id, created, model_name, "",
                                                   out.finish_reason, false);
                 const auto usage = make_usage(static_cast<size_t>(out.prompt_tokens),
@@ -781,11 +839,27 @@ namespace
         choice["index"] = 0;
         if (is_chat)
         {
-            nlohmann::json message = {{"role", "assistant"}, {"content", out.text}};
+            nlohmann::json message = {{"role", "assistant"}};
+            if (out.text.empty() && !out.tool_calls.empty())
+                message["content"] = nullptr;
+            else
+                message["content"] = out.text;
             if (!out.reasoning.empty())
             {
                 message["reasoning_content"] = out.reasoning;
                 monitor.append_reasoning(monitor_id, out.reasoning);
+            }
+            if (!out.tool_calls.empty())
+            {
+                nlohmann::json calls = nlohmann::json::array();
+                for (const auto &tc : out.tool_calls)
+                {
+                    calls.push_back({{"id", tc.id},
+                                     {"type", "function"},
+                                     {"function",
+                                      {{"name", tc.name}, {"arguments", tc.arguments}}}});
+                }
+                message["tool_calls"] = std::move(calls);
             }
             choice["message"] = std::move(message);
         }
