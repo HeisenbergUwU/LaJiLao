@@ -32,14 +32,18 @@ namespace glimmer_kernels
     void residual_postnorm_add(float *res, const float *branch_a, const float *branch_b,
                                const float *post_w, int n, float eps,
                                cudaStream_t stream);
+    // cache_cap == 0: cache indexed by absolute position.
+    // cache_cap > 0: ring cache indexed by pos % cache_cap (SWA layers).
     void qk_norm_rope_kv_dyn(float *q, float *k, const float *v,
                              const float *q_norm, const float *k_norm,
                              void *cache_k_half, void *cache_v_half,
                              const int32_t *pos_dev, int n_head, int n_kv, int head_dim,
-                             float eps, float rope_base, bool use_rope, cudaStream_t stream);
+                             float eps, float rope_base, bool use_rope, cudaStream_t stream,
+                             int cache_cap = 0);
     void gqa_attention_dyn(const float *q, const void *cache_k_half, const void *cache_v_half,
                            float *out, const int32_t *pos_dev, int n_head, int n_kv, int head_dim,
-                           int sliding_window, float scale, cudaStream_t stream);
+                           int sliding_window, float scale, cudaStream_t stream,
+                           int cache_cap = 0);
     // INT8 KV cache variants (_dyn, require head_dim=128): cache_k/cache_v are
     // int8_t [pos][n_kv][head_dim], scales are float [pos][n_kv] indexed by
     // pos * n_kv + kv_head.
@@ -49,12 +53,13 @@ namespace glimmer_kernels
                                   float *cache_k_scale, float *cache_v_scale,
                                   const int32_t *pos_dev, int n_head, int n_kv, int head_dim,
                                   float eps, float rope_base, bool use_rope,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream, int cache_cap = 0);
     void gqa_attention_int8_dyn(const float *q, const int8_t *cache_k,
                                 const int8_t *cache_v, const float *cache_k_scale,
                                 const float *cache_v_scale, float *out,
                                 const int32_t *pos_dev, int n_head, int n_kv, int head_dim,
-                                int sliding_window, float scale, cudaStream_t stream);
+                                int sliding_window, float scale, cudaStream_t stream,
+                                int cache_cap = 0);
     void add_inplace(float *dst, const float *src, int n, cudaStream_t stream);
 } // namespace glimmer_kernels
 
@@ -595,6 +600,7 @@ namespace tc_gemm
 //   cache_k : FP16 [pos][n_kv][head_dim]   (or int8, same layout, plus float
 //   cache_v : FP16 [pos][n_kv][head_dim]    scales [pos][n_kv], index pos*n_kv+kv_head)
 //   out     : FP32 [T][n_head * head_dim]
+//   For SWA layers with cache_cap > 0, "pos" is the ring slot pos % cache_cap.
 //   INT8 quantization is symmetric per (pos, kv_head): scale = amax/127,
 //   q = clamp(round(x*127/amax), -127, 127), dequant = q * scale; requires head_dim > 4.
 //
@@ -630,16 +636,18 @@ namespace batch_ops
 
     // Per-head RMSNorm + optional interleaved RoPE on Q/K, and K/V FP16 cache
     // write at positions pos0 .. pos0+T-1. Explicit device id (sets/restores current device).
+    // cache_cap == 0: absolute position indexing; cache_cap > 0: ring pos % cache_cap.
     void qk_norm_rope_kv_batch_on_device(float *q, float *k, const float *v,
                                          const float *q_norm, const float *k_norm,
                                          void *cache_k, void *cache_v,
                                          int pos0, int T, int n_head, int n_kv, int head_dim,
                                          float eps, float rope_base, bool use_rope,
-                                         int device_id, cudaStream_t stream = nullptr);
+                                         int device_id, cudaStream_t stream = nullptr,
+                                         int cache_cap = 0);
 
     // INT8 symmetric per-(pos, kv_head) KV cache write (head_dim > 4).
     // cache_k/cache_v are int8_t [pos][n_kv][head_dim]; scales are
-    // float [pos][n_kv] indexed by pos * n_kv + kv_head.
+    // float [pos][n_kv] indexed by slot * n_kv + kv_head.
     void qk_norm_rope_kv_batch_int8_on_device(float *q, float *k, const float *v,
                                               const float *q_norm, const float *k_norm,
                                               int8_t *cache_k, int8_t *cache_v,
@@ -647,7 +655,8 @@ namespace batch_ops
                                               int pos0, int T, int n_head, int n_kv,
                                               int head_dim, float eps, float rope_base,
                                               bool use_rope, int device_id,
-                                              cudaStream_t stream = nullptr);
+                                              cudaStream_t stream = nullptr,
+                                              int cache_cap = 0);
 
     // Causal GQA attention for T new query rows at positions pos0 .. pos0+T-1.
     // q/out are FP32 [T][n_head*head_dim]; cache_k/cache_v are FP16
@@ -659,7 +668,8 @@ namespace batch_ops
                                        int pos0, int T, int n_head, int n_kv, int head_dim,
                                        int sliding_window, float scale,
                                        int device_id, cudaStream_t stream = nullptr,
-                                       float *split_workspace = nullptr);
+                                       float *split_workspace = nullptr,
+                                       int cache_cap = 0);
 
     // INT8 KV cache attention variant (same semantics as above).
     void gqa_attention_batch_int8_on_device(const float *q, const int8_t *cache_k,
@@ -669,7 +679,8 @@ namespace batch_ops
                                             int pos0, int T, int n_head, int n_kv,
                                             int head_dim, int sliding_window, float scale,
                                             int device_id, cudaStream_t stream = nullptr,
-                                            float *split_workspace = nullptr);
+                                            float *split_workspace = nullptr,
+                                            int cache_cap = 0);
 
 } // namespace batch_ops
 namespace dflash2::gguf

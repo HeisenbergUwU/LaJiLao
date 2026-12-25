@@ -318,19 +318,10 @@ int main(int argc, char **argv)
                   << " eot=" << tokenizer.eot_id()
                   << " pad=" << tokenizer.pad_id() << '\n';
         const bool model_kv_int8 = model.kv_int8();
-        const size_t kv_elems =
-            static_cast<size_t>(opts.max_context) * static_cast<size_t>(cfg.n_kv) *
-            static_cast<size_t>(cfg.head_dim) * 2u;
-        const size_t kv_per_layer =
-            model_kv_int8 ? kv_elems +
-                                static_cast<size_t>(opts.max_context) *
-                                    static_cast<size_t>(cfg.n_kv) * 2u * sizeof(float)
-                          : kv_elems * sizeof(uint16_t);
+        const size_t kv_bytes = model.kv_cache_bytes();
         std::cout << "kv_cache: " << (model_kv_int8 ? "int8" : "fp16")
                   << " layers=" << cfg.n_layers
-                  << " per_layer_kv=" << (kv_per_layer >> 10) << " KiB"
-                  << " total_kv=" << ((kv_per_layer * static_cast<size_t>(cfg.n_layers)) >> 20)
-                  << " MiB\n";
+                  << " total_kv=" << ((kv_bytes + (1u << 19)) >> 20) << " MiB\n";
         if (model.dflash_enabled())
             std::cout << "dflash: loaded " << dflash_path
                       << " device=" << model.dflash_device()

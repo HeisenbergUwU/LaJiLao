@@ -60,7 +60,8 @@ curl -H 'Authorization: Bearer YOUR_API_KEY' -H 'Content-Type: application/json'
 - 页面：`http://127.0.0.1:7999/`（对话 / 监控 / 服务接口，右上角设置与 API Key）
 - 接口：`/health`、`/api/status`、`/api/requests`、`/v1/models`、`/v1/chat/completions`、`/v1/completions`
 - 支持 JSON / SSE、`temperature`、`top_p`、`stop`、`tools`、`reasoning_content`、`reasoning_effort`；贪婪请求自动 DFlash2
-- prefix KV cache：跨请求复用公共前缀 KV，只 prefill 新后缀；`usage.prompt_tokens_details.cached_tokens` 返回复用 token 数
+- prefix KV cache：跨请求复用公共前缀 KV，只 prefill 新后缀；`usage.prompt_tokens_details.cached_tokens` 返回复用 token 数；若 SWA 环形窗口已被覆盖会自动回退为完整 prefill
+- KV cache：全注意力层按 `--context` 分配；SWA 层使用 `min(context, sliding_window + max_batch)` 环形缓存并覆盖淘汰窗口外旧 KV（默认 4096 上下文约 208 → 169 MiB，`LAJILAO_KV_INT8=1` 约 87 MiB）
 - 常用开关：`LAJILAO_MAX_BATCH`、`LAJILAO_SPLIT_MODE`、`LAJILAO_KV_INT8=1`（或 `--kv-int8`）、`LAJILAO_DFLASH_ADAPTIVE`、`LAJILAO_DISABLE_P2P`
 
 ## 性能对比

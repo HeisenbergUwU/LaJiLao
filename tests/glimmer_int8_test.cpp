@@ -55,6 +55,8 @@ namespace
     {
         std::vector<int32_t> tokens;
         std::vector<float> prefill_logits;
+        std::vector<int32_t> ring_tokens;
+        std::vector<float> ring_logits;
     };
 
     RunResult run_model(const char *path, bool kv_int8)
@@ -66,6 +68,7 @@ namespace
         opts.device0 = 0;
         opts.device1 = 1;
         opts.max_context = 4096;
+        opts.max_batch = 64;
         opts.kv_int8 = kv_int8;
         GlimmerModel model(opts);
         const std::vector<int32_t> prompt = {200000, 954, 7963, 323, 11698, 373};
@@ -80,6 +83,30 @@ namespace
             if (i + 1 < 16)
                 next = model.forward_token(next);
         }
+
+        // SWA ring wrap check: cap = min(4096, 2048 + max_batch=64) = 2112;
+        // this prompt crosses the ring capacity during chunked prefill.
+        std::vector<int32_t> long_prompt(2180);
+        for (size_t i = 0; i < long_prompt.size(); ++i)
+            long_prompt[i] = static_cast<int32_t>(
+                1000 + (static_cast<int64_t>(i) * 7919 + 12345) % 198000);
+        model.reset_sequence();
+        int32_t rnext =
+            model.prefill_batch(long_prompt.data(), static_cast<int>(long_prompt.size()),
+                                &out.ring_logits);
+        out.ring_tokens.reserve(4);
+        for (int i = 0; i < 4; ++i)
+        {
+            out.ring_tokens.push_back(rnext);
+            if (i + 1 < 4)
+                rnext = model.forward_token(rnext);
+        }
+        // After wrapping the SWA ring, an old/early prefix is no longer resident
+        // and must not be reused; a near-tail prefix still fits in the window.
+        const std::vector<int32_t> early_prefix(long_prompt.begin(), long_prompt.begin() + 1000);
+        CHECK(model.reusable_prefix_length(early_prefix) == 0);
+        const std::vector<int32_t> tail_prefix(long_prompt.begin(), long_prompt.begin() + 2130);
+        CHECK(model.reusable_prefix_length(tail_prefix) == 2129);
         return out;
     }
 } // namespace
@@ -114,6 +141,16 @@ int main()
                          std::fabs(fp16.prefill_logits[i] - int8.prefill_logits[i]));
         std::cout << "int8 vs fp16 prefill logits max_abs_diff=" << max_logit_diff << "\n";
         CHECK(max_logit_diff < 1.0f);
+
+        CHECK(fp16.ring_tokens.size() == int8.ring_tokens.size());
+        for (size_t i = 0; i < std::min(fp16.ring_tokens.size(), int8.ring_tokens.size()); ++i)
+            CHECK(fp16.ring_tokens[i] == int8.ring_tokens[i]);
+        float ring_logit_diff = 0.0f;
+        for (size_t i = 0; i < std::min(fp16.ring_logits.size(), int8.ring_logits.size()); ++i)
+            ring_logit_diff =
+                std::max(ring_logit_diff, std::fabs(fp16.ring_logits[i] - int8.ring_logits[i]));
+        std::cout << "ring-wrap int8 vs fp16 logits max_abs_diff=" << ring_logit_diff << "\n";
+        CHECK(ring_logit_diff < 1.0f);
 
         // CUDA Graph + layer-pipeline path uses the _dyn INT8 write/attention kernels.
         {

@@ -137,6 +137,7 @@ namespace lajilao::models::glimmer_1_5
             GpuVec q_norm, k_norm;
             DeviceBuffer cache_k, cache_v;
             DeviceBuffer cache_k_scale, cache_v_scale;
+            int cache_cap = 0; // positions allocated for this layer (ring cap for SWA)
         };
 
         // Per-context buffers for the batch (T > 1) path. Kept separate from the
@@ -336,6 +337,48 @@ namespace lajilao::models::glimmer_1_5
         DeviceBuffer alloc(int ctx_index, size_t bytes, const char *what)
         {
             return alloc_device(ctx_index, ctx[static_cast<size_t>(ctx_index)]->device, bytes, what);
+        }
+
+        // Full-attention layers keep the whole context; SWA layers use a ring
+        // with capacity sliding_window + max_batch so a batch write cannot
+        // overwrite keys still needed by an earlier query row in that batch.
+        int layer_kv_cap(int layer_idx) const
+        {
+            if (cfg.sw_pattern[static_cast<size_t>(layer_idx)] == 0)
+                return max_context;
+            const int64_t want =
+                static_cast<int64_t>(cfg.sliding_window) + static_cast<int64_t>(max_batch);
+            return static_cast<int>(std::min<int64_t>(max_context, want));
+        }
+
+        static int ring_cap_for(const LayerWeights &lw, int max_context)
+        {
+            return lw.cache_cap > 0 && lw.cache_cap < max_context ? lw.cache_cap : 0;
+        }
+
+        size_t kv_cache_bytes() const
+        {
+            size_t total = 0;
+            if (!tp_layers.empty())
+            {
+                for (const auto &pair : tp_layers)
+                {
+                    for (const auto &lw : pair)
+                    {
+                        total += lw.cache_k.bytes() + lw.cache_v.bytes() +
+                                 lw.cache_k_scale.bytes() + lw.cache_v_scale.bytes();
+                    }
+                }
+            }
+            else
+            {
+                for (const auto &lw : layers)
+                {
+                    total += lw.cache_k.bytes() + lw.cache_v.bytes() +
+                             lw.cache_k_scale.bytes() + lw.cache_v_scale.bytes();
+                }
+            }
+            return total;
         }
 
         GpuMatrix load_matrix(const gguf::ModelIndex &index, const MappedFile &file,
@@ -695,24 +738,26 @@ namespace lajilao::models::glimmer_1_5
                 const int q_local = q_dim / 2;
                 const int kv_local = kv_dim / 2;
                 const int ff_local = cfg.n_ff / 2;
-                const size_t kv_elems = static_cast<size_t>(max_context) *
-                                        static_cast<size_t>(cfg.n_kv / 2) *
-                                        static_cast<size_t>(cfg.head_dim);
-                const size_t kv_layer_bytes =
-                    kv_int8 ? kv_elems : kv_elems * sizeof(__half);
-                const size_t kv_scale_bytes =
-                    kv_int8 ? static_cast<size_t>(max_context) *
-                                  static_cast<size_t>(cfg.n_kv / 2) * sizeof(float)
-                            : 0;
                 tp_layers.resize(static_cast<size_t>(cfg.n_layers));
                 for (int l = 0; l < cfg.n_layers; ++l)
                 {
                     const std::string p = "blk." + std::to_string(l) + ".";
+                    const int kv_cap = layer_kv_cap(l);
+                    const size_t kv_elems = static_cast<size_t>(kv_cap) *
+                                            static_cast<size_t>(cfg.n_kv / 2) *
+                                            static_cast<size_t>(cfg.head_dim);
+                    const size_t kv_layer_bytes =
+                        kv_int8 ? kv_elems : kv_elems * sizeof(__half);
+                    const size_t kv_scale_bytes =
+                        kv_int8 ? static_cast<size_t>(kv_cap) *
+                                      static_cast<size_t>(cfg.n_kv / 2) * sizeof(float)
+                                : 0;
                     for (int ci = 0; ci < 2; ++ci)
                     {
                         const int dev = ctx[static_cast<size_t>(ci)]->device;
                         LayerWeights lw{};
                         lw.device = dev;
+                        lw.cache_cap = kv_cap;
                         lw.wq = load_matrix_col_slice(index, file, p + "attn_q.weight", dev,
                                                       cfg.n_embd, q_dim, ci * q_local, q_local);
                         lw.wk = load_matrix_col_slice(index, file, p + "attn_k.weight", dev,
@@ -773,13 +818,14 @@ namespace lajilao::models::glimmer_1_5
                     const int ci = (num_gpus == 2 && l >= split_layer) ? 1 : 0;
                     const int dev = ctx[static_cast<size_t>(ci)]->device;
                     const std::string p = "blk." + std::to_string(l) + ".";
-                    const size_t kv_elems = static_cast<size_t>(max_context) *
+                    const int kv_cap = layer_kv_cap(l);
+                    const size_t kv_elems = static_cast<size_t>(kv_cap) *
                                             static_cast<size_t>(cfg.n_kv) *
                                             static_cast<size_t>(cfg.head_dim);
                     const size_t kv_layer_bytes =
                         kv_int8 ? kv_elems : kv_elems * sizeof(__half);
                     const size_t kv_scale_bytes =
-                        kv_int8 ? static_cast<size_t>(max_context) *
+                        kv_int8 ? static_cast<size_t>(kv_cap) *
                                       static_cast<size_t>(cfg.n_kv) * sizeof(float)
                                 : 0;
                     LayerWeights lw{
@@ -804,6 +850,7 @@ namespace lajilao::models::glimmer_1_5
                         DeviceBuffer{},
                         DeviceBuffer{},
                     };
+                    lw.cache_cap = kv_cap;
                     if (kv_int8)
                     {
                         lw.cache_k_scale = alloc(ci, kv_scale_bytes, "cache_k_scale");
@@ -917,6 +964,7 @@ namespace lajilao::models::glimmer_1_5
             const int H = cfg.n_embd;
             const int q_dim = cfg.n_head * cfg.head_dim;
             const bool sliding = cfg.sw_pattern[static_cast<size_t>(layer_idx)] != 0;
+            const int ring_cap = ring_cap_for(lw, max_context);
 
             capture_tap(c, layer_idx, c.res.as<float>(), 1);
             auto *q8 = static_cast<fused_ops::block_q8_1 *>(c.q8_buf.data());
@@ -937,14 +985,14 @@ namespace lajilao::models::glimmer_1_5
                         lw.cache_k.as<int8_t>(), lw.cache_v.as<int8_t>(),
                         lw.cache_k_scale.as<float>(), lw.cache_v_scale.as<float>(),
                         c.pos_dev.as<int32_t>(), cfg.n_head, cfg.n_kv, cfg.head_dim,
-                        cfg.rms_eps, cfg.rope_base, sliding, stream);
+                        cfg.rms_eps, cfg.rope_base, sliding, stream, ring_cap);
                 else
                     glimmer_kernels::qk_norm_rope_kv_dyn(
                         c.q.as<float>(), c.k.as<float>(), c.v.as<float>(),
                         lw.q_norm.buf.as<float>(), lw.k_norm.buf.as<float>(),
                         lw.cache_k.data(), lw.cache_v.data(), c.pos_dev.as<int32_t>(),
                         cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base,
-                        sliding, stream);
+                        sliding, stream, ring_cap);
             }
             else
             {
@@ -955,14 +1003,14 @@ namespace lajilao::models::glimmer_1_5
                         lw.cache_k.as<int8_t>(), lw.cache_v.as<int8_t>(),
                         lw.cache_k_scale.as<float>(), lw.cache_v_scale.as<float>(), pos, 1,
                         cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base,
-                        sliding, c.device, stream);
+                        sliding, c.device, stream, ring_cap);
                 else
                     batch_ops::qk_norm_rope_kv_batch_on_device(
                         c.q.as<float>(), c.k.as<float>(), c.v.as<float>(),
                         lw.q_norm.buf.as<float>(), lw.k_norm.buf.as<float>(),
                         lw.cache_k.data(), lw.cache_v.data(), pos, 1,
                         cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base,
-                        sliding, c.device, stream);
+                        sliding, c.device, stream, ring_cap);
             }
             const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
             if (dyn)
@@ -973,13 +1021,13 @@ namespace lajilao::models::glimmer_1_5
                         lw.cache_k_scale.as<float>(), lw.cache_v_scale.as<float>(),
                         c.attn_out.as<float>(), c.pos_dev.as<int32_t>(), cfg.n_head,
                         cfg.n_kv, cfg.head_dim, sliding ? cfg.sliding_window : 0,
-                        attn_scale, stream);
+                        attn_scale, stream, ring_cap);
                 else
                     glimmer_kernels::gqa_attention_dyn(
                         c.q.as<float>(), lw.cache_k.data(), lw.cache_v.data(),
                         c.attn_out.as<float>(), c.pos_dev.as<int32_t>(), cfg.n_head,
                         cfg.n_kv, cfg.head_dim, sliding ? cfg.sliding_window : 0,
-                        attn_scale, stream);
+                        attn_scale, stream, ring_cap);
             }
             else
             {
@@ -989,13 +1037,13 @@ namespace lajilao::models::glimmer_1_5
                         lw.cache_k_scale.as<float>(), lw.cache_v_scale.as<float>(),
                         c.attn_out.as<float>(), pos, 1, cfg.n_head, cfg.n_kv,
                         cfg.head_dim, sliding ? cfg.sliding_window : 0, attn_scale,
-                        c.device, stream, c.batch.attn_split.as<float>());
+                        c.device, stream, c.batch.attn_split.as<float>(), ring_cap);
                 else
                     batch_ops::gqa_attention_batch_on_device(
                         c.q.as<float>(), lw.cache_k.data(), lw.cache_v.data(),
                         c.attn_out.as<float>(), pos, 1, cfg.n_head, cfg.n_kv,
                         cfg.head_dim, sliding ? cfg.sliding_window : 0, attn_scale,
-                        c.device, stream, c.batch.attn_split.as<float>());
+                        c.device, stream, c.batch.attn_split.as<float>(), ring_cap);
             }
             fused_ops::attn_gate_q8_1(c.attn_out.as<float>(), c.gate.as<float>(), q8, q_dim, stream);
             project_q8(c, lw.wo, q8, c.branch.as<float>());
@@ -1305,6 +1353,7 @@ namespace lajilao::models::glimmer_1_5
             const int q_dim = cfg.n_head * cfg.head_dim;
             const int FF = cfg.n_ff;
             const bool sliding = cfg.sw_pattern[static_cast<size_t>(layer_idx)] != 0;
+            const int ring_cap = ring_cap_for(lw, max_context);
 
             capture_tap(c, layer_idx, c.batch.res.as<float>(), T, tap_slot);
             auto *q8 = static_cast<fused_ops::block_q8_1 *>(c.batch.q8_buf.data());
@@ -1360,13 +1409,13 @@ namespace lajilao::models::glimmer_1_5
                     lw.cache_k.as<int8_t>(), lw.cache_v.as<int8_t>(),
                     lw.cache_k_scale.as<float>(), lw.cache_v_scale.as<float>(), pos0, T,
                     cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base,
-                    sliding, c.device, stream);
+                    sliding, c.device, stream, ring_cap);
                 batch_ops::gqa_attention_batch_int8_on_device(
                     q, lw.cache_k.as<int8_t>(), lw.cache_v.as<int8_t>(),
                     lw.cache_k_scale.as<float>(), lw.cache_v_scale.as<float>(), attn_out,
                     pos0, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
                     sliding ? cfg.sliding_window : 0, attn_scale, c.device, stream,
-                    c.batch.attn_split.as<float>());
+                    c.batch.attn_split.as<float>(), ring_cap);
             }
             else
             {
@@ -1374,12 +1423,12 @@ namespace lajilao::models::glimmer_1_5
                     q, k, v, lw.q_norm.buf.as<float>(), lw.k_norm.buf.as<float>(),
                     lw.cache_k.data(), lw.cache_v.data(), pos0, T,
                     cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base,
-                    sliding, c.device, stream);
+                    sliding, c.device, stream, ring_cap);
                 batch_ops::gqa_attention_batch_on_device(
                     q, lw.cache_k.data(), lw.cache_v.data(), attn_out, pos0, T,
                     cfg.n_head, cfg.n_kv, cfg.head_dim,
                     sliding ? cfg.sliding_window : 0, attn_scale, c.device, stream,
-                    c.batch.attn_split.as<float>());
+                    c.batch.attn_split.as<float>(), ring_cap);
             }
 
             batch_fused_ops::attn_gate_q8_1_batch(attn_out, gate, q8, T, q_dim, stream);
@@ -1536,6 +1585,7 @@ namespace lajilao::models::glimmer_1_5
             {
                 LayerWeights &lw = tp_layers[static_cast<size_t>(layer_idx)]
                                              [static_cast<size_t>(ci)];
+                const int ring_cap = ring_cap_for(lw, max_context);
                 set_device(c);
                 cudaStream_t stream = c.stream->get();
                 capture_tap(c, layer_idx, c.res.as<float>(), 1);
@@ -1556,13 +1606,13 @@ namespace lajilao::models::glimmer_1_5
                         lw.cache_k.as<int8_t>(), lw.cache_v.as<int8_t>(),
                         lw.cache_k_scale.as<float>(), lw.cache_v_scale.as<float>(), pos, 1,
                         local_head, local_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base,
-                        sliding, c.device, stream);
+                        sliding, c.device, stream, ring_cap);
                     batch_ops::gqa_attention_batch_int8_on_device(
                         c.q.as<float>(), lw.cache_k.as<int8_t>(), lw.cache_v.as<int8_t>(),
                         lw.cache_k_scale.as<float>(), lw.cache_v_scale.as<float>(),
                         c.attn_out.as<float>(), pos, 1, local_head, local_kv, cfg.head_dim,
                         sliding ? cfg.sliding_window : 0, attn_scale, c.device, stream,
-                        c.batch.attn_split.as<float>());
+                        c.batch.attn_split.as<float>(), ring_cap);
                 }
                 else
                 {
@@ -1570,12 +1620,13 @@ namespace lajilao::models::glimmer_1_5
                         c.q.as<float>(), c.k.as<float>(), c.v.as<float>(),
                         lw.q_norm.buf.as<float>(), lw.k_norm.buf.as<float>(),
                         lw.cache_k.data(), lw.cache_v.data(), pos, 1, local_head, local_kv,
-                        cfg.head_dim, cfg.rms_eps, cfg.rope_base, sliding, c.device, stream);
+                        cfg.head_dim, cfg.rms_eps, cfg.rope_base, sliding, c.device, stream,
+                        ring_cap);
                     batch_ops::gqa_attention_batch_on_device(
                         c.q.as<float>(), lw.cache_k.data(), lw.cache_v.data(),
                         c.attn_out.as<float>(), pos, 1, local_head, local_kv, cfg.head_dim,
                         sliding ? cfg.sliding_window : 0, attn_scale, c.device, stream,
-                        c.batch.attn_split.as<float>());
+                        c.batch.attn_split.as<float>(), ring_cap);
                 }
                 fused_ops::attn_gate_q8_1(c.attn_out.as<float>(), c.gate.as<float>(), q8, q_local,
                                           stream);
@@ -1643,6 +1694,7 @@ namespace lajilao::models::glimmer_1_5
             {
                 LayerWeights &lw = tp_layers[static_cast<size_t>(layer_idx)]
                                              [static_cast<size_t>(ci)];
+                const int ring_cap = ring_cap_for(lw, max_context);
                 set_device(c);
                 cudaStream_t stream = c.stream->get();
                 capture_tap(c, layer_idx, c.batch.res.as<float>(), T, tap_slot);
@@ -1689,14 +1741,14 @@ namespace lajilao::models::glimmer_1_5
                         lw.cache_v.as<int8_t>(), lw.cache_k_scale.as<float>(),
                         lw.cache_v_scale.as<float>(), pos0, T, local_head, local_kv,
                         cfg.head_dim, cfg.rms_eps, cfg.rope_base, sliding, c.device,
-                        stream);
+                        stream, ring_cap);
                     batch_ops::gqa_attention_batch_int8_on_device(
                         c.batch.q.as<float>(), lw.cache_k.as<int8_t>(),
                         lw.cache_v.as<int8_t>(), lw.cache_k_scale.as<float>(),
                         lw.cache_v_scale.as<float>(), c.batch.attn_out.as<float>(), pos0,
                         T, local_head, local_kv, cfg.head_dim,
                         sliding ? cfg.sliding_window : 0, attn_scale, c.device, stream,
-                        c.batch.attn_split.as<float>());
+                        c.batch.attn_split.as<float>(), ring_cap);
                 }
                 else
                 {
@@ -1705,12 +1757,12 @@ namespace lajilao::models::glimmer_1_5
                         c.batch.v.as<float>(), lw.q_norm.buf.as<float>(),
                         lw.k_norm.buf.as<float>(), lw.cache_k.data(), lw.cache_v.data(),
                         pos0, T, local_head, local_kv, cfg.head_dim, cfg.rms_eps,
-                        cfg.rope_base, sliding, c.device, stream);
+                        cfg.rope_base, sliding, c.device, stream, ring_cap);
                     batch_ops::gqa_attention_batch_on_device(
                         c.batch.q.as<float>(), lw.cache_k.data(), lw.cache_v.data(),
                         c.batch.attn_out.as<float>(), pos0, T, local_head, local_kv,
                         cfg.head_dim, sliding ? cfg.sliding_window : 0, attn_scale,
-                        c.device, stream, c.batch.attn_split.as<float>());
+                        c.device, stream, c.batch.attn_split.as<float>(), ring_cap);
                 }
                 batch_fused_ops::attn_gate_q8_1_batch(c.batch.attn_out.as<float>(),
                                                       c.batch.gate.as<float>(), q8, T, q_local,
@@ -3204,6 +3256,27 @@ namespace lajilao::models::glimmer_1_5
                 ++l;
             if (l >= tokens.size())
                 l = tokens.size() - 1;
+            // SWA ring caches only retain the newest cap positions. If the
+            // previous sequence ran past the ring cap, reusing an earlier
+            // prefix would miss the sliding-window history, so force a full
+            // restart instead of returning an unsafe prefix.
+            if (l > 0)
+            {
+                const bool has_swa =
+                    std::any_of(cfg.sw_pattern.begin(), cfg.sw_pattern.end(),
+                                [](uint8_t v) { return v != 0; });
+                if (has_swa)
+                {
+                    const int swa_cap = static_cast<int>(std::min<int64_t>(
+                        max_context, static_cast<int64_t>(cfg.sliding_window) + max_batch));
+                    const int old_len = static_cast<int>(kv_tokens.size());
+                    const int oldest = std::max(0, old_len - swa_cap);
+                    const int win_start =
+                        std::max(0, static_cast<int>(l) + 1 - cfg.sliding_window);
+                    if (oldest > win_start)
+                        return 0;
+                }
+            }
             return static_cast<int>(l);
         }
 
@@ -3245,6 +3318,7 @@ namespace lajilao::models::glimmer_1_5
     const Tokenizer &GlimmerModel::tokenizer() const { return *impl_->tokenizer; }
     int GlimmerModel::position() const { return impl_->position; }
     bool GlimmerModel::kv_int8() const { return impl_->kv_int8; }
+    size_t GlimmerModel::kv_cache_bytes() const { return impl_->kv_cache_bytes(); }
     void GlimmerModel::reset_sequence() { impl_->reset_sequence(); }
     int GlimmerModel::reusable_prefix_length(const std::vector<int32_t> &tokens) const
     {

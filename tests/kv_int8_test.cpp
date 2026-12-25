@@ -182,7 +182,8 @@ namespace
     std::vector<float> cpu_attention(const std::vector<float> &q,
                                      const std::vector<float> &cache_k,
                                      const std::vector<float> &cache_v, int pos0, int T,
-                                     int n_head, int n_kv, int D, int sw_win, float scale)
+                                     int n_head, int n_kv, int D, int sw_win, float scale,
+                                     int cache_cap = 0)
     {
         std::vector<float> out(static_cast<size_t>(T) * static_cast<size_t>(n_head) *
                                    static_cast<size_t>(D),
@@ -205,8 +206,9 @@ namespace
                 double mx = -std::numeric_limits<double>::infinity();
                 for (int p = p0; p < end_p; ++p)
                 {
+                    const int slot = (cache_cap > 0) ? (p % cache_cap) : p;
                     const float *kr = cache_k.data() +
-                                      (static_cast<size_t>(p) * static_cast<size_t>(n_kv) +
+                                      (static_cast<size_t>(slot) * static_cast<size_t>(n_kv) +
                                        static_cast<size_t>(kv_h)) *
                                           static_cast<size_t>(D);
                     double dot = 0.0;
@@ -230,9 +232,10 @@ namespace
                 for (size_t i = 0; i < scores.size(); ++i)
                 {
                     const int pp = p0 + static_cast<int>(i);
+                    const int slot = (cache_cap > 0) ? (pp % cache_cap) : pp;
                     const float *vr =
                         cache_v.data() +
-                        (static_cast<size_t>(pp) * static_cast<size_t>(n_kv) +
+                        (static_cast<size_t>(slot) * static_cast<size_t>(n_kv) +
                          static_cast<size_t>(kv_h)) *
                             static_cast<size_t>(D);
                     const double w = p[i] / denom;
@@ -514,6 +517,249 @@ namespace
         run_attention_case(8, 2, 64, 7, 3, 0);       // generic head_dim=64
     }
 
+    void fill_qkv_pos(int pos, int n_head, int n_kv, int D, std::vector<float> &q,
+                      std::vector<float> &k, std::vector<float> &v)
+    {
+        q.resize(static_cast<size_t>(n_head) * D);
+        k.resize(static_cast<size_t>(n_kv) * D);
+        v.resize(static_cast<size_t>(n_kv) * D);
+        for (size_t i = 0; i < q.size(); ++i)
+            q[i] = deterministic_value(100 + pos, static_cast<int>(i));
+        for (size_t i = 0; i < k.size(); ++i)
+            k[i] = deterministic_value(300 + pos, static_cast<int>(i));
+        for (size_t i = 0; i < v.size(); ++i)
+            v[i] = deterministic_value(700 + pos, static_cast<int>(i));
+    }
+
+    void run_ring_attention_case(int n_head, int n_kv, int D, int win, int max_batch,
+                                 int query_pos0, int query_T, bool use_dyn = false)
+    {
+        const int cap = win + max_batch;
+        const int total_pos = query_pos0 + query_T;
+        const float eps = 1e-5f;
+        const float rope_base = 500000.0f;
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(D));
+        std::vector<float> qn(D), kn(D);
+        for (int d = 0; d < D; ++d)
+        {
+            qn[d] = 0.8f + 0.002f * static_cast<float>(d);
+            kn[d] = 1.1f - 0.003f * static_cast<float>(d);
+        }
+        DevBuf<float> d_qn(qn.size()), d_kn(kn.size());
+        d_qn.upload(qn);
+        d_kn.upload(kn);
+
+        DevBuf<__half> d_ck16(static_cast<size_t>(cap) * n_kv * D);
+        DevBuf<__half> d_cv16(static_cast<size_t>(cap) * n_kv * D);
+        DevBuf<int8_t> d_ck8(static_cast<size_t>(cap) * n_kv * D);
+        DevBuf<int8_t> d_cv8(static_cast<size_t>(cap) * n_kv * D);
+        DevBuf<float> d_sks(static_cast<size_t>(cap) * n_kv);
+        DevBuf<float> d_svs(static_cast<size_t>(cap) * n_kv);
+
+        auto write_chunk = [&](int pos0, int T)
+        {
+            std::vector<float> q(static_cast<size_t>(T) * n_head * D);
+            std::vector<float> k(static_cast<size_t>(T) * n_kv * D);
+            std::vector<float> v(static_cast<size_t>(T) * n_kv * D);
+            for (int t = 0; t < T; ++t)
+            {
+                std::vector<float> q1, k1, v1;
+                fill_qkv_pos(pos0 + t, n_head, n_kv, D, q1, k1, v1);
+                std::copy(q1.begin(), q1.end(), q.begin() + static_cast<size_t>(t) * n_head * D);
+                std::copy(k1.begin(), k1.end(), k.begin() + static_cast<size_t>(t) * n_kv * D);
+                std::copy(v1.begin(), v1.end(), v.begin() + static_cast<size_t>(t) * n_kv * D);
+            }
+            DevBuf<float> dq16(q.size()), dk16(k.size()), dv16(v.size());
+            DevBuf<float> dq8(q.size()), dk8(k.size()), dv8(v.size());
+            dq16.upload(q);
+            dk16.upload(k);
+            dv16.upload(v);
+            dq8.upload(q);
+            dk8.upload(k);
+            dv8.upload(v);
+            batch_ops::qk_norm_rope_kv_batch_on_device(
+                dq16.ptr, dk16.ptr, dv16.ptr, d_qn.ptr, d_kn.ptr, d_ck16.ptr, d_cv16.ptr,
+                pos0, T, n_head, n_kv, D, eps, rope_base, true, 0, nullptr, cap);
+            batch_ops::qk_norm_rope_kv_batch_int8_on_device(
+                dq8.ptr, dk8.ptr, dv8.ptr, d_qn.ptr, d_kn.ptr, d_ck8.ptr, d_cv8.ptr,
+                d_sks.ptr, d_svs.ptr, pos0, T, n_head, n_kv, D, eps, rope_base, true, 0,
+                nullptr, cap);
+        };
+
+        for (int p = 0; p < query_pos0;)
+        {
+            const int T = std::min(max_batch, query_pos0 - p);
+            write_chunk(p, T);
+            p += T;
+        }
+        check_cuda(cudaDeviceSynchronize(), "ring history write sync");
+
+        std::vector<float> q_raw(static_cast<size_t>(query_T) * n_head * D);
+        std::vector<float> k_raw(static_cast<size_t>(query_T) * n_kv * D);
+        std::vector<float> v_raw(static_cast<size_t>(query_T) * n_kv * D);
+        for (int t = 0; t < query_T; ++t)
+        {
+            std::vector<float> q1, k1, v1;
+            fill_qkv_pos(query_pos0 + t, n_head, n_kv, D, q1, k1, v1);
+            std::copy(q1.begin(), q1.end(), q_raw.begin() + static_cast<size_t>(t) * n_head * D);
+            std::copy(k1.begin(), k1.end(), k_raw.begin() + static_cast<size_t>(t) * n_kv * D);
+            std::copy(v1.begin(), v1.end(), v_raw.begin() + static_cast<size_t>(t) * n_kv * D);
+        }
+        DevBuf<float> dq16(q_raw.size()), dk16(k_raw.size()), dv16(v_raw.size());
+        DevBuf<float> dq8(q_raw.size()), dk8(k_raw.size()), dv8(v_raw.size());
+        dq16.upload(q_raw);
+        dk16.upload(k_raw);
+        dv16.upload(v_raw);
+        dq8.upload(q_raw);
+        dk8.upload(k_raw);
+        dv8.upload(v_raw);
+        if (use_dyn)
+        {
+            if (query_T != 1 || D != 128)
+                throw std::runtime_error("dyn ring query expects T=1, D=128");
+            int32_t qpos = query_pos0;
+            DevBuf<int32_t> d_pos(1);
+            check_cuda(cudaMemcpy(d_pos.ptr, &qpos, sizeof(int32_t), cudaMemcpyHostToDevice),
+                       "ring pos upload");
+            glimmer_kernels::qk_norm_rope_kv_dyn(
+                dq16.ptr, dk16.ptr, dv16.ptr, d_qn.ptr, d_kn.ptr, d_ck16.ptr, d_cv16.ptr,
+                d_pos.ptr, n_head, n_kv, D, eps, rope_base, true, nullptr, cap);
+            glimmer_kernels::qk_norm_rope_kv_int8_dyn(
+                dq8.ptr, dk8.ptr, dv8.ptr, d_qn.ptr, d_kn.ptr, d_ck8.ptr, d_cv8.ptr,
+                d_sks.ptr, d_svs.ptr, d_pos.ptr, n_head, n_kv, D, eps, rope_base, true,
+                nullptr, cap);
+            check_cuda(cudaDeviceSynchronize(), "ring dyn query write sync");
+        }
+        else
+        {
+            batch_ops::qk_norm_rope_kv_batch_on_device(
+                dq16.ptr, dk16.ptr, dv16.ptr, d_qn.ptr, d_kn.ptr, d_ck16.ptr, d_cv16.ptr,
+                query_pos0, query_T, n_head, n_kv, D, eps, rope_base, true, 0, nullptr,
+                cap);
+            batch_ops::qk_norm_rope_kv_batch_int8_on_device(
+                dq8.ptr, dk8.ptr, dv8.ptr, d_qn.ptr, d_kn.ptr, d_ck8.ptr, d_cv8.ptr,
+                d_sks.ptr, d_svs.ptr, query_pos0, query_T, n_head, n_kv, D, eps, rope_base,
+                true, 0, nullptr, cap);
+            check_cuda(cudaDeviceSynchronize(), "ring query write sync");
+        }
+
+        const auto q16_host = dq16.download();
+        const auto q8_host = dq8.download();
+        const auto ck16 = d_ck16.download();
+        const auto cv16 = d_cv16.download();
+        const auto ck8 = d_ck8.download();
+        const auto cv8 = d_cv8.download();
+        const auto sks = d_sks.download();
+        const auto svs = d_svs.download();
+
+        float qdiff = 0.0f;
+        for (size_t i = 0; i < q16_host.size(); ++i)
+            qdiff = std::max(qdiff, std::fabs(q16_host[i] - q8_host[i]));
+        CHECK(qdiff < 1e-5f);
+
+        // Each ring slot must hold the latest absolute position that maps to it.
+        for (int slot = 0; slot < cap; ++slot)
+        {
+            const int last_pos = slot + ((total_pos - 1 - slot) / cap) * cap;
+            std::vector<float> q1, k1, v1, qref, kref, vref;
+            fill_qkv_pos(last_pos, n_head, n_kv, D, q1, k1, v1);
+            cpu_qk_norm_rope(q1, k1, v1, qn, kn, last_pos, 1, n_head, n_kv, D, eps,
+                             rope_base, true, qref, kref, vref);
+            const RefQuant rk = cpu_quantize_rows(kref, n_kv, D);
+            const RefQuant rv = cpu_quantize_rows(vref, n_kv, D);
+            for (int h = 0; h < n_kv; ++h)
+            {
+                const size_t si = static_cast<size_t>(slot) * n_kv + h;
+                CHECK(std::fabs(sks[si] - rk.scale[h]) <=
+                      1e-5f * std::max(1.0f, std::fabs(rk.scale[h])));
+                CHECK(std::fabs(svs[si] - rv.scale[h]) <=
+                      1e-5f * std::max(1.0f, std::fabs(rv.scale[h])));
+                for (int d = 0; d < D; ++d)
+                {
+                    const size_t ci =
+                        (static_cast<size_t>(slot) * n_kv + h) * D + d;
+                    const size_t refi = static_cast<size_t>(h) * D + d;
+                    const float kh = __half2float(ck16[ci]);
+                    const float vh = __half2float(cv16[ci]);
+                    const float kq = static_cast<float>(ck8[ci]) * sks[si];
+                    const float vq = static_cast<float>(cv8[ci]) * svs[si];
+                    CHECK(std::fabs(kh - kref[refi]) < 5e-3f);
+                    CHECK(std::fabs(vh - vref[refi]) < 5e-3f);
+                    CHECK(std::fabs(kq - kref[refi]) <=
+                          0.5f * std::max(std::fabs(rk.scale[h]), 1e-6f) + 2e-3f);
+                    CHECK(std::fabs(vq - vref[refi]) <=
+                          0.5f * std::max(std::fabs(rv.scale[h]), 1e-6f) + 2e-3f);
+                }
+            }
+        }
+
+        std::vector<float> k16_f(static_cast<size_t>(cap) * n_kv * D);
+        std::vector<float> v16_f(static_cast<size_t>(cap) * n_kv * D);
+        for (size_t i = 0; i < k16_f.size(); ++i)
+        {
+            k16_f[i] = __half2float(ck16[i]);
+            v16_f[i] = __half2float(cv16[i]);
+        }
+        std::vector<float> k8_f, v8_f;
+        dequantize_cache(ck8, sks, cap, n_kv, D, k8_f);
+        dequantize_cache(cv8, svs, cap, n_kv, D, v8_f);
+        const auto ref16 = cpu_attention(q16_host, k16_f, v16_f, query_pos0, query_T, n_head,
+                                         n_kv, D, win, attn_scale, cap);
+        const auto ref8 = cpu_attention(q16_host, k8_f, v8_f, query_pos0, query_T, n_head,
+                                        n_kv, D, win, attn_scale, cap);
+
+        DevBuf<float> d_split(1024 * 1024);
+        DevBuf<float> d_out16(static_cast<size_t>(query_T) * n_head * D);
+        DevBuf<float> d_out8(static_cast<size_t>(query_T) * n_head * D);
+        if (use_dyn)
+        {
+            int32_t qpos = query_pos0;
+            DevBuf<int32_t> d_pos(1);
+            check_cuda(cudaMemcpy(d_pos.ptr, &qpos, sizeof(int32_t), cudaMemcpyHostToDevice),
+                       "ring attn pos upload");
+            glimmer_kernels::gqa_attention_dyn(
+                dq16.ptr, d_ck16.ptr, d_cv16.ptr, d_out16.ptr, d_pos.ptr, n_head, n_kv,
+                D, win, attn_scale, nullptr, cap);
+            glimmer_kernels::gqa_attention_int8_dyn(
+                dq8.ptr, d_ck8.ptr, d_cv8.ptr, d_sks.ptr, d_svs.ptr, d_out8.ptr,
+                d_pos.ptr, n_head, n_kv, D, win, attn_scale, nullptr, cap);
+            check_cuda(cudaDeviceSynchronize(), "ring dyn attention sync");
+        }
+        else
+        {
+            batch_ops::gqa_attention_batch_on_device(
+                dq16.ptr, d_ck16.ptr, d_cv16.ptr, d_out16.ptr, query_pos0, query_T, n_head,
+                n_kv, D, win, attn_scale, 0, nullptr, d_split.ptr, cap);
+            batch_ops::gqa_attention_batch_int8_on_device(
+                dq8.ptr, d_ck8.ptr, d_cv8.ptr, d_sks.ptr, d_svs.ptr, d_out8.ptr,
+                query_pos0, query_T, n_head, n_kv, D, win, attn_scale, 0, nullptr,
+                d_split.ptr, cap);
+            check_cuda(cudaDeviceSynchronize(), "ring attention sync");
+        }
+        const auto out16 = d_out16.download();
+        const auto out8 = d_out8.download();
+        float err16 = 0.0f, err8 = 0.0f;
+        for (size_t i = 0; i < out16.size(); ++i)
+        {
+            err16 = std::max(err16, std::fabs(out16[i] - ref16[i]));
+            err8 = std::max(err8, std::fabs(out8[i] - ref8[i]));
+        }
+        if (err16 >= 5e-3f || err8 >= 5e-4f)
+            std::fprintf(stderr, "ring attention err16=%g err8=%g (heads=%d kv=%d D=%d)\n",
+                         err16, err8, n_head, n_kv, D);
+        CHECK(err16 < 5e-3f);
+        CHECK(err8 < 5e-4f);
+    }
+
+    void test_ring_paths()
+    {
+        run_ring_attention_case(32, 2, 128, 64, 16, 144, 4);
+        run_ring_attention_case(16, 1, 128, 64, 16, 300, 1);
+        run_ring_attention_case(8, 1, 128, 64, 16, 144, 4);
+        run_ring_attention_case(8, 2, 64, 32, 8, 100, 4);
+        run_ring_attention_case(32, 2, 128, 16, 4, 40, 1, true);
+    }
+
     void test_dyn_matches_batch_and_invalid_head_dim()
     {
         const int n_head = 32, n_kv = 2, D = 128;
@@ -677,6 +923,7 @@ int main()
     {
         test_write_quant_matches_fp16();
         test_attention_paths();
+        test_ring_paths();
         test_dyn_matches_batch_and_invalid_head_dim();
     }
     catch (const std::exception &e)

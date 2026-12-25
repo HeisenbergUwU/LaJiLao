@@ -109,6 +109,9 @@ namespace lajilao::models::glimmer_1_5
         const Tokenizer &tokenizer() const;
         int position() const;
         bool kv_int8() const;
+        // 所有层 KV cache（K/V 数据 + INT8 scale）的总字节数（跨设备合计）。
+        // Total allocated K/V data + scale bytes across all layers/devices.
+        size_t kv_cache_bytes() const;
 
         // 清零序列位置，保留已分配显存和权重。
         // Reset logical sequence position while keeping weights and allocations.

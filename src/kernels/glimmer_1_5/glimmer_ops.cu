@@ -2284,9 +2284,11 @@ namespace
                                            __half *__restrict__ cache_v,
                                            int pos_arg, const int32_t *pos_dev,
                                            int n_head, int n_kv, int head_dim,
-                                           float eps, float rope_base, bool use_rope)
+                                           float eps, float rope_base, bool use_rope,
+                                           int cache_cap)
     {
         const int pos = pos_dev ? *pos_dev : pos_arg;
+        const int slot = (cache_cap > 0) ? (pos % cache_cap) : pos;
         const int h = static_cast<int>(blockIdx.x);
         const int tid = static_cast<int>(threadIdx.x);
         const int i0 = 2 * tid;
@@ -2340,7 +2342,7 @@ namespace
         }
         else
         {
-            const size_t dst = (static_cast<size_t>(pos) * static_cast<size_t>(n_kv) +
+            const size_t dst = (static_cast<size_t>(slot) * static_cast<size_t>(n_kv) +
                                 static_cast<size_t>(head)) *
                                static_cast<size_t>(head_dim);
             cache_k[dst + i0] = __float2half_rn(x0);
@@ -2357,7 +2359,7 @@ namespace
                                          float *__restrict__ out,
                                          int pos_arg, const int32_t *pos_dev,
                                          int n_head, int n_kv, int head_dim,
-                                         int sw_win, float scale)
+                                         int sw_win, float scale, int cache_cap)
     {
         const int pos = pos_dev ? *pos_dev : pos_arg;
         constexpr int kWarps = 4;
@@ -2377,7 +2379,8 @@ namespace
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         for (int p = p0 + warp; p < end_p; p += kWarps)
         {
-            const size_t off = (static_cast<size_t>(p) * static_cast<size_t>(n_kv) +
+            const int slot = (cache_cap > 0) ? (p % cache_cap) : p;
+            const size_t off = (static_cast<size_t>(slot) * static_cast<size_t>(n_kv) +
                                 static_cast<size_t>(kv_h)) *
                                    static_cast<size_t>(head_dim) +
                                dbase;
@@ -2452,9 +2455,11 @@ namespace
                                                 float *__restrict__ cache_v_scale,
                                                 int pos_arg, const int32_t *pos_dev,
                                                 int n_head, int n_kv, int head_dim,
-                                                float eps, float rope_base, bool use_rope)
+                                                float eps, float rope_base, bool use_rope,
+                                                int cache_cap)
     {
         const int pos = pos_dev ? *pos_dev : pos_arg;
+        const int slot = (cache_cap > 0) ? (pos % cache_cap) : pos;
         const int h = static_cast<int>(blockIdx.x);
         const int tid = static_cast<int>(threadIdx.x);
         const int i0 = 2 * tid;
@@ -2535,7 +2540,7 @@ namespace
                 bkmax = fmaxf(bkmax, warp_kmax[w]);
                 bvmax = fmaxf(bvmax, warp_vmax[w]);
             }
-            const size_t si = static_cast<size_t>(pos) * static_cast<size_t>(n_kv) +
+            const size_t si = static_cast<size_t>(slot) * static_cast<size_t>(n_kv) +
                               static_cast<size_t>(head);
             cache_k_scale[si] = bkmax / 127.0f;
             cache_v_scale[si] = bvmax / 127.0f;
@@ -2543,7 +2548,7 @@ namespace
             scale_inv[1] = (bvmax > 0.0f) ? (127.0f / bvmax) : 0.0f;
         }
         __syncthreads();
-        const size_t dst = (static_cast<size_t>(pos) * static_cast<size_t>(n_kv) +
+        const size_t dst = (static_cast<size_t>(slot) * static_cast<size_t>(n_kv) +
                             static_cast<size_t>(head)) *
                            static_cast<size_t>(head_dim);
         cache_k[dst + i0] = quantize_i8_dyn(x0, scale_inv[0]);
@@ -2560,7 +2565,7 @@ namespace
                                               float *__restrict__ out,
                                               int pos_arg, const int32_t *pos_dev,
                                               int n_head, int n_kv, int head_dim,
-                                              int sw_win, float scale)
+                                              int sw_win, float scale, int cache_cap)
     {
         const int pos = pos_dev ? *pos_dev : pos_arg;
         constexpr int kWarps = 4;
@@ -2580,11 +2585,12 @@ namespace
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         for (int p = p0 + warp; p < end_p; p += kWarps)
         {
-            const size_t off = (static_cast<size_t>(p) * static_cast<size_t>(n_kv) +
+            const int slot = (cache_cap > 0) ? (p % cache_cap) : p;
+            const size_t off = (static_cast<size_t>(slot) * static_cast<size_t>(n_kv) +
                                 static_cast<size_t>(kv_h)) *
                                    static_cast<size_t>(head_dim) +
                                dbase;
-            const size_t si = static_cast<size_t>(p) * static_cast<size_t>(n_kv) +
+            const size_t si = static_cast<size_t>(slot) * static_cast<size_t>(n_kv) +
                               static_cast<size_t>(kv_h);
             const float sk = scale_k[si];
             const float sv = scale_v[si];
@@ -2727,27 +2733,32 @@ void qk_norm_rope_kv_dyn(float *q, float *k, const float *v,
                          const float *q_norm, const float *k_norm,
                          void *cache_k_half, void *cache_v_half,
                          const int32_t *pos_dev, int n_head, int n_kv, int head_dim,
-                         float eps, float rope_base, bool use_rope, cudaStream_t stream)
+                         float eps, float rope_base, bool use_rope, cudaStream_t stream,
+                         int cache_cap)
 {
+    if (cache_cap < 0)
+        throw std::invalid_argument("qk_norm_rope_kv_dyn: cache_cap must be non-negative");
     const unsigned grid = static_cast<unsigned>(n_head + n_kv);
     const unsigned block = static_cast<unsigned>(head_dim / 2);
     qk_norm_rope_kv_kernel<<<grid, block, 0, stream>>>(
         q, k, v, q_norm, k_norm, static_cast<__half *>(cache_k_half),
         static_cast<__half *>(cache_v_half), 0, pos_dev, n_head, n_kv, head_dim,
-        eps, rope_base, use_rope);
+        eps, rope_base, use_rope, cache_cap);
     check_cuda(cudaGetLastError(), "qk_norm_rope_kv_dyn");
 }
 
 void gqa_attention_dyn(const float *q, const void *cache_k_half, const void *cache_v_half,
                        float *out, const int32_t *pos_dev, int n_head, int n_kv, int head_dim,
-                       int sliding_window, float scale, cudaStream_t stream)
+                       int sliding_window, float scale, cudaStream_t stream, int cache_cap)
 {
+    if (cache_cap < 0)
+        throw std::invalid_argument("gqa_attention_dyn: cache_cap must be non-negative");
     if (head_dim != 128)
         throw std::invalid_argument("gqa_attention_dyn requires head_dim=128");
     gqa_attention_kernel<<<n_head, 128, 0, stream>>>(
         q, static_cast<const __half *>(cache_k_half),
         static_cast<const __half *>(cache_v_half), out, 0, pos_dev, n_head, n_kv,
-        head_dim, sliding_window, scale);
+        head_dim, sliding_window, scale, cache_cap);
     check_cuda(cudaGetLastError(), "gqa_attention_dyn");
 }
 
@@ -2757,8 +2768,11 @@ void qk_norm_rope_kv_int8_dyn(float *q, float *k, const float *v,
                               float *cache_k_scale, float *cache_v_scale,
                               const int32_t *pos_dev, int n_head, int n_kv, int head_dim,
                               float eps, float rope_base, bool use_rope,
-                              cudaStream_t stream)
+                              cudaStream_t stream, int cache_cap)
 {
+    if (cache_cap < 0)
+        throw std::invalid_argument(
+            "qk_norm_rope_kv_int8_dyn: cache_cap must be non-negative");
     if (head_dim != 128)
         throw std::invalid_argument(
             "qk_norm_rope_kv_int8_dyn requires head_dim=128");
@@ -2770,7 +2784,7 @@ void qk_norm_rope_kv_int8_dyn(float *q, float *k, const float *v,
     const unsigned block = static_cast<unsigned>(head_dim / 2);
     qk_norm_rope_kv_int8_kernel<<<grid, block, 0, stream>>>(
         q, k, v, q_norm, k_norm, cache_k, cache_v, cache_k_scale, cache_v_scale,
-        0, pos_dev, n_head, n_kv, head_dim, eps, rope_base, use_rope);
+        0, pos_dev, n_head, n_kv, head_dim, eps, rope_base, use_rope, cache_cap);
     check_cuda(cudaGetLastError(), "qk_norm_rope_kv_int8_dyn");
 }
 
@@ -2778,8 +2792,12 @@ void gqa_attention_int8_dyn(const float *q, const int8_t *cache_k,
                             const int8_t *cache_v, const float *cache_k_scale,
                             const float *cache_v_scale, float *out,
                             const int32_t *pos_dev, int n_head, int n_kv, int head_dim,
-                            int sliding_window, float scale, cudaStream_t stream)
+                            int sliding_window, float scale, cudaStream_t stream,
+                            int cache_cap)
 {
+    if (cache_cap < 0)
+        throw std::invalid_argument(
+            "gqa_attention_int8_dyn: cache_cap must be non-negative");
     if (head_dim != 128)
         throw std::invalid_argument("gqa_attention_int8_dyn requires head_dim=128");
     if (q == nullptr || cache_k == nullptr || cache_v == nullptr ||
@@ -2787,7 +2805,7 @@ void gqa_attention_int8_dyn(const float *q, const int8_t *cache_k,
         throw std::invalid_argument("gqa_attention_int8_dyn: null pointer");
     gqa_attention_int8_kernel<<<n_head, 128, 0, stream>>>(
         q, cache_k, cache_v, cache_k_scale, cache_v_scale, out, 0, pos_dev,
-        n_head, n_kv, head_dim, sliding_window, scale);
+        n_head, n_kv, head_dim, sliding_window, scale, cache_cap);
     check_cuda(cudaGetLastError(), "gqa_attention_int8_dyn");
 }
 

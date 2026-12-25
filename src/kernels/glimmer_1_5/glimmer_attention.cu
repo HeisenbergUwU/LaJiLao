@@ -217,7 +217,8 @@ namespace batch_ops
                                                      int pos0,
                                                      int n_head, int n_kv,
                                                      int head_dim, float eps,
-                                                     float rope_base, bool use_rope)
+                                                     float rope_base, bool use_rope,
+                                                     int cache_cap)
         {
             const int h = static_cast<int>(blockIdx.x);
             const int t = static_cast<int>(blockIdx.y);
@@ -266,8 +267,9 @@ namespace batch_ops
             const float inv = warp_sq[0];
             const float *nw = is_q ? q_norm : k_norm;
 
+            const int slot = (cache_cap > 0) ? (pos % cache_cap) : pos;
             const std::size_t cache_row =
-                (static_cast<std::size_t>(pos) * n_kv + head) * head_dim;
+                (static_cast<std::size_t>(slot) * n_kv + head) * head_dim;
             const float *vrow = v + (static_cast<std::size_t>(t) * n_kv + head) * head_dim;
 
             if constexpr (!INT8)
@@ -402,7 +404,7 @@ namespace batch_ops
                             vmax = fmaxf(vmax, warp_vmax[w]);
                         }
                         const std::size_t si =
-                            static_cast<std::size_t>(pos) * n_kv +
+                            static_cast<std::size_t>(slot) * n_kv +
                             static_cast<std::size_t>(head);
                         scale_k[si] = kmax / 127.0f;
                         scale_v[si] = vmax / 127.0f;
@@ -473,7 +475,7 @@ namespace batch_ops
                         vmax = fmaxf(vmax, warp_vmax[w]);
                     }
                     const std::size_t si =
-                        static_cast<std::size_t>(pos) * n_kv + static_cast<std::size_t>(head);
+                        static_cast<std::size_t>(slot) * n_kv + static_cast<std::size_t>(head);
                     scale_k[si] = kmax / 127.0f;
                     scale_v[si] = vmax / 127.0f;
                     scale_inv[0] = (kmax > 0.0f) ? (127.0f / kmax) : 0.0f;
@@ -507,7 +509,7 @@ namespace batch_ops
                                            float *__restrict__ out,
                                            int pos0,
                                            int n_head, int n_kv, int sw_win,
-                                           float scale)
+                                           float scale, int cache_cap)
         {
             constexpr int kWarps = 4;
             constexpr int kWidth = 128;
@@ -535,13 +537,15 @@ namespace batch_ops
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             for (int p = p0 + warp; p < end_p; p += kWarps)
             {
+                const int slot = (cache_cap > 0) ? (p % cache_cap) : p;
                 const std::size_t off =
-                    (static_cast<std::size_t>(p) * n_kv + kv_h) * kWidth + dbase;
+                    (static_cast<std::size_t>(slot) * n_kv + kv_h) * kWidth + dbase;
                 float k0, k1, k2, k3, v0, v1, v2, v3;
                 if constexpr (INT8)
                 {
                     const std::size_t si =
-                        static_cast<std::size_t>(p) * n_kv + static_cast<std::size_t>(kv_h);
+                        static_cast<std::size_t>(slot) * n_kv +
+                        static_cast<std::size_t>(kv_h);
                     const float sk = scale_k[si];
                     const float sv = scale_v[si];
                     k0 = static_cast<float>(ck_q[off + 0]) * sk;
@@ -651,7 +655,8 @@ namespace batch_ops
                                                  int n_head, int n_kv,
                                                  int sw_win, float scale,
                                                  int num_splits,
-                                                 float *part_o, float *part_m, float *part_l)
+                                                 float *part_o, float *part_m, float *part_l,
+                                                 int cache_cap)
         {
             constexpr int kHeads = 16;
             constexpr int kWarps = 4;
@@ -732,15 +737,16 @@ namespace batch_ops
                 {
                     const int key_idx = blk + st * 8 + g;
                     const int pkey = (key_idx < end_p) ? key_idx : (end_p - 1);
+                    const int slot = (cache_cap > 0) ? (pkey % cache_cap) : pkey;
                     if constexpr (INT8)
                     {
                         kbase_q[st] =
-                            ck_head_q + static_cast<std::size_t>(pkey) * cache_row_stride;
+                            ck_head_q + static_cast<std::size_t>(slot) * cache_row_stride;
                     }
                     else
                     {
                         kbase_h[st] =
-                            ck_head_h + static_cast<std::size_t>(pkey) * cache_row_stride;
+                            ck_head_h + static_cast<std::size_t>(slot) * cache_row_stride;
                     }
                 }
 
@@ -791,8 +797,10 @@ namespace batch_ops
                     {
                         const int pk0 = v0 ? k0 : (end_p - 1);
                         const int pk1 = v1 ? (k0 + 1) : (end_p - 1);
-                        sk0 = scale_k[static_cast<std::size_t>(pk0) * n_kv + kv_h];
-                        sk1 = scale_k[static_cast<std::size_t>(pk1) * n_kv + kv_h];
+                        const int slot0 = (cache_cap > 0) ? (pk0 % cache_cap) : pk0;
+                        const int slot1 = (cache_cap > 0) ? (pk1 % cache_cap) : pk1;
+                        sk0 = scale_k[static_cast<std::size_t>(slot0) * n_kv + kv_h];
+                        sk1 = scale_k[static_cast<std::size_t>(slot1) * n_kv + kv_h];
                     }
                     s[st][0] = v0 ? s[st][0] * (scale * sk0) : kMaskNeg;
                     s[st][1] = v1 ? s[st][1] * (scale * sk1) : kMaskNeg;
@@ -836,8 +844,10 @@ namespace batch_ops
                         const int key1 = key0 + 1;
                         const int pk0 = (key0 < end_p) ? key0 : (end_p - 1);
                         const int pk1 = (key1 < end_p) ? key1 : (end_p - 1);
-                        sv0 = scale_v[static_cast<std::size_t>(pk0) * n_kv + kv_h];
-                        sv1 = scale_v[static_cast<std::size_t>(pk1) * n_kv + kv_h];
+                        const int slot0 = (cache_cap > 0) ? (pk0 % cache_cap) : pk0;
+                        const int slot1 = (cache_cap > 0) ? (pk1 % cache_cap) : pk1;
+                        sv0 = scale_v[static_cast<std::size_t>(slot0) * n_kv + kv_h];
+                        sv1 = scale_v[static_cast<std::size_t>(slot1) * n_kv + kv_h];
                     }
                     preg[st][0] = floats_to_half2_bits(pa0 * sv0, pa1 * sv1);
                     preg[st][1] = floats_to_half2_bits(pb0 * sv0, pb1 * sv1);
@@ -870,14 +880,16 @@ namespace batch_ops
                     const int ky1 = ky0 + 1;
                     const int pk0 = (ky0 < end_p) ? ky0 : (end_p - 1);
                     const int pk1 = (ky1 < end_p) ? ky1 : (end_p - 1);
+                    const int slot0 = (cache_cap > 0) ? (pk0 % cache_cap) : pk0;
+                    const int slot1 = (cache_cap > 0) ? (pk1 % cache_cap) : pk1;
                     const __half *vrow0_h =
-                        cv_head_h + static_cast<std::size_t>(pk0) * cache_row_stride;
+                        cv_head_h + static_cast<std::size_t>(slot0) * cache_row_stride;
                     const __half *vrow1_h =
-                        cv_head_h + static_cast<std::size_t>(pk1) * cache_row_stride;
+                        cv_head_h + static_cast<std::size_t>(slot1) * cache_row_stride;
                     const int8_t *vrow0_q =
-                        cv_head_q + static_cast<std::size_t>(pk0) * cache_row_stride;
+                        cv_head_q + static_cast<std::size_t>(slot0) * cache_row_stride;
                     const int8_t *vrow1_q =
-                        cv_head_q + static_cast<std::size_t>(pk1) * cache_row_stride;
+                        cv_head_q + static_cast<std::size_t>(slot1) * cache_row_stride;
                     const uint32_t a0 = preg[st][0];
                     const uint32_t a1 = preg[st][1];
 #pragma unroll
@@ -1077,7 +1089,7 @@ namespace batch_ops
                                                            int pos0,
                                                            int n_head, int n_kv,
                                                            int head_dim, int sw_win,
-                                                           float scale)
+                                                           float scale, int cache_cap)
         {
             constexpr int kMaxDimsPerLane = 8;
             const int h = static_cast<int>(blockIdx.x);
@@ -1108,10 +1120,11 @@ namespace batch_ops
             float l = 0.0f;
             for (int p = p0; p < end_p; ++p)
             {
+                const int slot = (cache_cap > 0) ? (p % cache_cap) : p;
                 const std::size_t off =
-                    (static_cast<std::size_t>(p) * n_kv + kv_h) * head_dim;
+                    (static_cast<std::size_t>(slot) * n_kv + kv_h) * head_dim;
                 const std::size_t si =
-                    static_cast<std::size_t>(p) * n_kv + static_cast<std::size_t>(kv_h);
+                    static_cast<std::size_t>(slot) * n_kv + static_cast<std::size_t>(kv_h);
                 const float sk = INT8 ? scale_k[si] : 1.0f;
                 const float sv = INT8 ? scale_v[si] : 1.0f;
                 float dot = 0.0f;
@@ -1163,7 +1176,7 @@ namespace batch_ops
                        void *cache_v, float *scale_k, float *scale_v, int pos0, int T,
                        int n_head, int n_kv, int head_dim, float eps, float rope_base,
                        bool use_rope, int device, cudaStream_t stream, std::size_t bytes,
-                       const char *op)
+                       const char *op, int cache_cap)
         {
             const int block = qk_block_dim(head_dim);
             const dim3 grid(static_cast<unsigned>(n_head + n_kv), static_cast<unsigned>(T));
@@ -1171,7 +1184,7 @@ namespace batch_ops
                 INT8 ? static_cast<std::size_t>(head_dim) * sizeof(float) : 0;
             qk_norm_rope_kv_batch_kernel<INT8><<<grid, block, smem, stream>>>(
                 q, k, v, q_norm, k_norm, cache_k, cache_v, scale_k, scale_v, pos0, n_head,
-                n_kv, head_dim, eps, rope_base, use_rope);
+                n_kv, head_dim, eps, rope_base, use_rope, cache_cap);
             BATCH_OPS_CUDA_CHECK(cudaGetLastError(), op, device, bytes);
         }
 
@@ -1209,7 +1222,8 @@ namespace batch_ops
                          const float *scale_k, const float *scale_v, float *out,
                          int pos0, int T, int n_head, int n_kv, int head_dim,
                          int sliding_window, float scale, int device, cudaStream_t stream,
-                         std::size_t bytes, const char *op, float *split_workspace = nullptr)
+                         std::size_t bytes, const char *op, float *split_workspace,
+                         int cache_cap)
         {
             if (head_dim == 128 && (n_head / n_kv) == 16 && T >= 1)
             {
@@ -1229,7 +1243,7 @@ namespace batch_ops
                                     static_cast<unsigned>(splits));
                     gqa_attention_batch_128_gqa16_kernel<4, INT8><<<grid, 128, 0, stream>>>(
                         q, cache_k, cache_v, scale_k, scale_v, out, pos0, n_head, n_kv,
-                        sliding_window, scale, splits, part_o, part_m, part_l);
+                        sliding_window, scale, splits, part_o, part_m, part_l, cache_cap);
                     const dim3 cgrid(static_cast<unsigned>(T),
                                      static_cast<unsigned>(n_kv));
                     gqa_attention_batch_128_gqa16_combine_kernel<<<cgrid, 256, 0, stream>>>(
@@ -1240,7 +1254,7 @@ namespace batch_ops
                     const dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>(n_kv));
                     gqa_attention_batch_128_gqa16_kernel<4, INT8><<<grid, 128, 0, stream>>>(
                         q, cache_k, cache_v, scale_k, scale_v, out, pos0, n_head, n_kv,
-                        sliding_window, scale, 1, nullptr, nullptr, nullptr);
+                        sliding_window, scale, 1, nullptr, nullptr, nullptr, cache_cap);
                 }
             }
             else if (head_dim == 128)
@@ -1248,14 +1262,14 @@ namespace batch_ops
                 const dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>(T));
                 gqa_attention_batch_128_kernel<INT8><<<grid, 128, 0, stream>>>(
                     q, cache_k, cache_v, scale_k, scale_v, out, pos0, n_head, n_kv,
-                    sliding_window, scale);
+                    sliding_window, scale, cache_cap);
             }
             else
             {
                 const dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>(T));
                 gqa_attention_batch_generic_kernel<INT8><<<grid, 32, 0, stream>>>(
                     q, cache_k, cache_v, scale_k, scale_v, out, pos0, n_head, n_kv,
-                    head_dim, sliding_window, scale);
+                    head_dim, sliding_window, scale, cache_cap);
             }
             BATCH_OPS_CUDA_CHECK(cudaGetLastError(), op, device, bytes);
         }
@@ -1267,18 +1281,21 @@ namespace batch_ops
                                          void *cache_k, void *cache_v,
                                          int pos0, int T, int n_head, int n_kv, int head_dim,
                                          float eps, float rope_base, bool use_rope,
-                                         int device_id, cudaStream_t stream)
+                                         int device_id, cudaStream_t stream, int cache_cap)
     {
         const char *op = "qk_norm_rope_kv_batch_on_device";
         const std::size_t bytes = qk_bytes_estimate(T, n_head, n_kv, head_dim);
         DeviceGuard guard(device_id, op, bytes);
+        require_arg(cache_cap >= 0, op,
+                    "cache_cap must be non-negative (got " + std::to_string(cache_cap) +
+                        ")");
         validate_qk_args(q, k, v, q_norm, k_norm, cache_k, cache_v, pos0, T, n_head, n_kv,
                          head_dim, eps, rope_base, use_rope, op);
         if (T == 0)
             return;
         launch_qk<false>(q, k, v, q_norm, k_norm, cache_k, cache_v, nullptr, nullptr,
                          pos0, T, n_head, n_kv, head_dim, eps, rope_base, use_rope,
-                         guard.device(), stream, bytes, op);
+                         guard.device(), stream, bytes, op, cache_cap);
     }
 
     void qk_norm_rope_kv_batch_int8_on_device(float *q, float *k, const float *v,
@@ -1288,11 +1305,14 @@ namespace batch_ops
                                               int pos0, int T, int n_head, int n_kv,
                                               int head_dim, float eps, float rope_base,
                                               bool use_rope, int device_id,
-                                              cudaStream_t stream)
+                                              cudaStream_t stream, int cache_cap)
     {
         const char *op = "qk_norm_rope_kv_batch_int8_on_device";
         const std::size_t bytes = qk_bytes_estimate(T, n_head, n_kv, head_dim);
         DeviceGuard guard(device_id, op, bytes);
+        require_arg(cache_cap >= 0, op,
+                    "cache_cap must be non-negative (got " + std::to_string(cache_cap) +
+                        ")");
         require_arg(head_dim > 4, op,
                     "INT8 KV cache requires head_dim > 4 (got " +
                         std::to_string(head_dim) + ")");
@@ -1306,7 +1326,7 @@ namespace batch_ops
                     "cache_v_scale must be non-null when T > 0");
         launch_qk<true>(q, k, v, q_norm, k_norm, cache_k, cache_v, cache_k_scale,
                         cache_v_scale, pos0, T, n_head, n_kv, head_dim, eps, rope_base,
-                        use_rope, guard.device(), stream, bytes, op);
+                        use_rope, guard.device(), stream, bytes, op, cache_cap);
     }
 
     void gqa_attention_batch_on_device(const float *q, const void *cache_k,
@@ -1314,18 +1334,21 @@ namespace batch_ops
                                        int pos0, int T, int n_head, int n_kv, int head_dim,
                                        int sliding_window, float scale,
                                        int device_id, cudaStream_t stream,
-                                       float *split_workspace)
+                                       float *split_workspace, int cache_cap)
     {
         const char *op = "gqa_attention_batch_on_device";
         const std::size_t bytes = attn_bytes_estimate(T, n_head, n_kv, head_dim);
         DeviceGuard guard(device_id, op, bytes);
+        require_arg(cache_cap >= 0, op,
+                    "cache_cap must be non-negative (got " + std::to_string(cache_cap) +
+                        ")");
         validate_attn_args(q, cache_k, cache_v, out, pos0, T, n_head, n_kv, head_dim,
                            scale, op);
         if (T == 0)
             return;
         launch_attn<false>(q, cache_k, cache_v, nullptr, nullptr, out, pos0, T, n_head,
                            n_kv, head_dim, sliding_window, scale, guard.device(), stream,
-                           bytes, op, split_workspace);
+                           bytes, op, split_workspace, cache_cap);
     }
 
     void gqa_attention_batch_int8_on_device(const float *q, const int8_t *cache_k,
@@ -1335,11 +1358,14 @@ namespace batch_ops
                                             int pos0, int T, int n_head, int n_kv,
                                             int head_dim, int sliding_window, float scale,
                                             int device_id, cudaStream_t stream,
-                                            float *split_workspace)
+                                            float *split_workspace, int cache_cap)
     {
         const char *op = "gqa_attention_batch_int8_on_device";
         const std::size_t bytes = attn_bytes_estimate(T, n_head, n_kv, head_dim);
         DeviceGuard guard(device_id, op, bytes);
+        require_arg(cache_cap >= 0, op,
+                    "cache_cap must be non-negative (got " + std::to_string(cache_cap) +
+                        ")");
         require_arg(head_dim > 4, op,
                     "INT8 KV cache requires head_dim > 4 (got " +
                         std::to_string(head_dim) + ")");
@@ -1353,7 +1379,7 @@ namespace batch_ops
                     "cache_v_scale must be non-null when T > 0");
         launch_attn<true>(q, cache_k, cache_v, cache_k_scale, cache_v_scale, out, pos0, T,
                           n_head, n_kv, head_dim, sliding_window, scale, guard.device(),
-                          stream, bytes, op, split_workspace);
+                          stream, bytes, op, split_workspace, cache_cap);
     }
 
 } // namespace batch_ops
