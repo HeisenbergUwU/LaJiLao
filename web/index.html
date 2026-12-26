@@ -37,6 +37,17 @@
         --warn-tint: #fffbeb;
         --code-bg: #111111;
         --code-ink: #eeeeee;
+        --px-cpu: #f97316;
+        --px-mem: #22c55e;
+        --px-disk: #3b82f6;
+        --px-gpu: #a855f7;
+        --px-outline: #1e293b;
+        --px-cpu-off: #fed7aa;
+        --px-mem-off: #bbf7d0;
+        --px-disk-off: #bfdbfe;
+        --px-gpu-off: #e9d5ff;
+        --px-hot: #f43f5e;
+        --px-shadow: rgba(30, 41, 59, 0.22);
         color-scheme: light;
       }
       [data-theme="dark"] {
@@ -55,6 +66,13 @@
         --warn-tint: #231c0c;
         --code-bg: #000000;
         --code-ink: #e5e5e5;
+        --px-outline: #cbd5e1;
+        --px-cpu-off: #4a2c16;
+        --px-mem-off: #14361f;
+        --px-disk-off: #172b4d;
+        --px-gpu-off: #34204d;
+        --px-hot: #fb7185;
+        --px-shadow: rgba(0, 0, 0, 0.5);
         color-scheme: dark;
       }
       * {
@@ -1063,8 +1081,18 @@
         font-weight: 500;
         font-size: 15px;
       }
-      .sys-item .bar {
-        margin-top: 7px;
+      .px-art {
+        display: flex;
+        justify-content: center;
+        margin-top: 8px;
+        min-height: 75px;
+        align-items: center;
+      }
+      .px-svg {
+        display: block;
+        shape-rendering: crispEdges;
+        image-rendering: pixelated;
+        filter: drop-shadow(2px 2px 0 var(--px-shadow));
       }
       .sys-item .small {
         margin-top: 5px;
@@ -1327,21 +1355,21 @@
                 <div class="sys-head">
                   <span>CPU</span><b id="cpu-percent">—</b>
                 </div>
-                <div class="bar"><i id="cpu-bar"></i></div>
+                <div class="px-art" id="cpu-art" data-icon="cpu"></div>
                 <div class="small" id="cpu-meta">—</div>
               </div>
               <div class="sys-item">
                 <div class="sys-head">
                   <span data-i18n="memory">内存</span><b id="mem-percent">—</b>
                 </div>
-                <div class="bar"><i id="mem-bar"></i></div>
+                <div class="px-art" id="mem-art" data-icon="mem"></div>
                 <div class="small" id="mem-meta">—</div>
               </div>
               <div class="sys-item">
                 <div class="sys-head">
                   <span data-i18n="disk_root">硬盘 /</span><b id="disk-percent">—</b>
                 </div>
-                <div class="bar"><i id="disk-bar"></i></div>
+                <div class="px-art" id="disk-art" data-icon="disk"></div>
                 <div class="small" id="disk-meta">—</div>
               </div>
               <div class="sys-item">
@@ -2253,6 +2281,209 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
             ? (e / 1024).toFixed(1) + " GiB"
             : e.toFixed(0) + " MiB";
       }
+      const PX_MAPS = {
+        cpu: [
+          "....X......X....",
+          "....X......X....",
+          "..############..",
+          "..#..........#..",
+          "X.#.AA.AA.AA.#.X",
+          "X.#.AA.AA.AA.#.X",
+          "X.#.AA.AA.AA.#.X",
+          "..#..........#..",
+          "X.#.AA.AA.AA.#.X",
+          "X.#.AA.AA.AA.#.X",
+          "X.#.AA.AA.AA.#.X",
+          "..#..........#..",
+          "..############..",
+          "....X......X....",
+          "....X......X....",
+        ],
+        mem: [
+          ".##############.",
+          "#..............#",
+          "#.XX.XX.XX.XX..#",
+          "#..............#",
+          "#.BBBBBBBBBBBB.#",
+          "#..............#",
+          "################",
+          ".#.#.#.#.#.#.#.#",
+        ],
+        disk: [
+          ".....######.....",
+          "...##......##...",
+          "..#..RRRRRR..#..",
+          ".#..R......R..#.",
+          ".#..R......R..#.",
+          ".#..R......R..#.",
+          ".#..R......R..#.",
+          "..#..RRRRRR..#..",
+          "...##......##...",
+          ".....######.....",
+        ],
+        gpu: [
+          ".##############.",
+          "#..............#",
+          "#....AAAAAA....#",
+          "#...AA....AA...#",
+          "#...A..HH..A...#",
+          "#...A..HH..A...#",
+          "#...AA....AA...#",
+          "#....AAAAAA....#",
+          "#.BBBBBBBBBBBB.#",
+          "################",
+          ".#.#.#.#.#.#.#.#",
+        ],
+      };
+      const PX_DISK_HEAD = [
+        [6, 4],
+        [7, 4],
+        [8, 4],
+        [9, 4],
+        [9, 5],
+        [9, 6],
+        [8, 6],
+        [7, 6],
+        [6, 6],
+        [6, 5],
+      ];
+      const pixelIcons = new Map();
+      const pixelReduceMotion = !!(
+        window.matchMedia &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      );
+      function clampPct(e) {
+        const n = Number(e);
+        return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : 0;
+      }
+      function mountPixelIcon(key, icon, host) {
+        const rows = PX_MAPS[icon] || [];
+        const cols = rows.length ? rows[0].length : 0;
+        const cell = 5;
+        const ns = "http://www.w3.org/2000/svg";
+        const svg = document.createElementNS(ns, "svg");
+        svg.setAttribute("class", "px-svg");
+        svg.setAttribute("viewBox", `0 0 ${cols * cell} ${rows.length * cell}`);
+        svg.setAttribute("width", cols * cell);
+        svg.setAttribute("height", rows.length * cell);
+        svg.setAttribute("aria-hidden", "true");
+        const dyn = { A: [], B: [], H: [], R: [], X: [] };
+        const accentVar = `var(--px-${icon})`;
+        const offVar = `var(--px-${icon}-off)`;
+        for (let r = 0; r < rows.length; r++) {
+          for (let c = 0; c < cols; c++) {
+            const ch = rows[r][c];
+            if (ch === ".") continue;
+            const rect = document.createElementNS(ns, "rect");
+            rect.setAttribute("x", c * cell);
+            rect.setAttribute("y", r * cell);
+            rect.setAttribute("width", cell);
+            rect.setAttribute("height", cell);
+            if (ch === "#") {
+              rect.setAttribute("fill", "var(--px-outline)");
+            } else if (ch === "X" || ch === "H") {
+              rect.setAttribute("fill", "var(--px-outline)");
+              rect.setAttribute("opacity", "0.6");
+            } else {
+              rect.setAttribute("fill", offVar);
+            }
+            svg.appendChild(rect);
+            if (dyn[ch]) dyn[ch].push({ el: rect, c, r });
+          }
+        }
+        let head = null;
+        if (icon === "disk") {
+          head = document.createElementNS(ns, "rect");
+          head.setAttribute("width", cell);
+          head.setAttribute("height", cell);
+          head.setAttribute("fill", "var(--px-outline)");
+          head.setAttribute("x", PX_DISK_HEAD[0][0] * cell);
+          head.setAttribute("y", PX_DISK_HEAD[0][1] * cell);
+          svg.appendChild(head);
+        }
+        host.replaceChildren(svg);
+        return {
+          key,
+          icon,
+          host,
+          svg,
+          set(value, aux, tSec) {
+            const v = clampPct(value);
+            const t = Number.isFinite(tSec) ? tSec : 0;
+            if (icon === "cpu") {
+              const litBlocks = Math.ceil((v / 100) * 6);
+              const flicker = Math.floor(t * 9) % 3 === 1;
+              for (const item of dyn.A) {
+                const block = (item.r < 7 ? 0 : 3) + Math.floor((item.c - 4) / 3);
+                let lit = block < litBlocks;
+                if (lit && block === litBlocks - 1 && flicker) lit = false;
+                item.el.setAttribute("fill", lit ? accentVar : offVar);
+              }
+            } else if (icon === "mem") {
+              const litCells = Math.round((v / 100) * 12);
+              dyn.B.forEach((item, i) =>
+                item.el.setAttribute("fill", i < litCells ? accentVar : offVar),
+              );
+              const chipOn = v > 35 && Math.floor(t * 2) % 2 === 0;
+              dyn.X.forEach((item) => {
+                if (item.r === 2) {
+                  item.el.setAttribute("opacity", chipOn ? "0.6" : "0.25");
+                }
+              });
+            } else if (icon === "disk") {
+              const litCells = Math.round((v / 100) * 20);
+              dyn.R.forEach((item, i) =>
+                item.el.setAttribute("fill", i < litCells ? accentVar : offVar),
+              );
+              const step = Math.floor(t * 4) % PX_DISK_HEAD.length;
+              const pos = PX_DISK_HEAD[step];
+              head.setAttribute("x", pos[0] * cell);
+              head.setAttribute("y", pos[1] * cell);
+              head.setAttribute(
+                "fill",
+                step % 3 === 0 ? "var(--px-hot)" : "var(--px-outline)",
+              );
+            }
+          },
+        };
+      }
+      function registerPixelIcon(key, icon, host) {
+        if (!host) return null;
+        const existing = pixelIcons.get(key);
+        if (existing && existing.host === host && host.contains(existing.svg)) {
+          return existing;
+        }
+        const mounted = mountPixelIcon(key, icon, host);
+        pixelIcons.set(key, mounted);
+        return mounted;
+      }
+      function updatePixelIcons(nowMs) {
+        const e = (state.serverStatus && state.serverStatus.system) || {};
+        const cpu = e.cpu || {};
+        const mem = e.memory || {};
+        const disk = e.disk || {};
+        const vals = {
+          cpu: clampPct(cpu.percent),
+          mem:
+            mem.total_mb != null && Number(mem.total_mb) > 0
+              ? clampPct(mem.percent)
+              : 0,
+          disk:
+            disk.total_mb != null && Number(disk.total_mb) > 0
+              ? clampPct(disk.percent)
+              : 0,
+        };
+        const tSec = pixelReduceMotion ? 0 : (Number(nowMs) || 0) / 1000;
+        pixelIcons.forEach((item) => {
+          if (!(item.icon in vals)) return;
+          item.set(vals[item.icon], null, tSec);
+        });
+      }
+      function pixelTick(now) {
+        if (!document.hidden) updatePixelIcons(now);
+        requestAnimationFrame(pixelTick);
+      }
+      if (!pixelReduceMotion) requestAnimationFrame(pixelTick);
       function renderSystem() {
         const e = (state.serverStatus && state.serverStatus.system) || {},
           n = e.cpu || {},
@@ -2262,31 +2493,28 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           "host-meta",
           [e.hostname, e.kernel].filter(Boolean).join(" · ") || "host",
         );
-        const s = Number(n.percent || 0);
+        const s = clampPct(n.percent);
         (text("cpu-percent", s.toFixed(1) + "%"),
-          setBar("cpu-bar", s),
           text(
             "cpu-meta",
             `${n.cores || "?"} cores · load ${Number(n.load1 || 0).toFixed(2)} / ${Number(n.load5 || 0).toFixed(2)} / ${Number(n.load15 || 0).toFixed(2)}${n.model ? " · " + n.model : ""}`,
           ));
-        const u = Number(t_mem.percent || 0);
+        const u = clampPct(t_mem.percent);
         (text(
           "mem-percent",
           t_mem.total_mb != null ? u.toFixed(1) + "%" : "—",
         ),
-          setBar("mem-bar", u),
           text(
             "mem-meta",
             t_mem.total_mb != null
               ? `${fmtMiB(t_mem.used_mb)} / ${fmtMiB(t_mem.total_mb)} · ${tr("available_mb", { x: fmtMiB(t_mem.available_mb) })}`
               : "—",
           ));
-        const o = Number(a.percent || 0);
+        const o = clampPct(a.percent);
         (text(
           "disk-percent",
           a.total_mb != null ? o.toFixed(1) + "%" : "—",
         ),
-          setBar("disk-bar", o),
           text(
             "disk-meta",
             a.total_mb != null
@@ -2304,6 +2532,10 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
               : "—",
           ),
           text("kernel-meta", e.kernel || ""));
+        registerPixelIcon("sys:cpu", "cpu", $("cpu-art"));
+        registerPixelIcon("sys:mem", "mem", $("mem-art"));
+        registerPixelIcon("sys:disk", "disk", $("disk-art"));
+        updatePixelIcons(performance.now());
       }
       function renderStateMachine() {
         const e = state.serverStatus;
