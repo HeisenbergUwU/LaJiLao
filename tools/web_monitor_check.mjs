@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import http from "node:http";
 import { fileURLToPath } from "node:url";
 
-const mode = process.argv.find((a) => ["system", "gpu", "edge"].includes(a)) || "system";
+const mode = process.argv.find((a) => ["system", "gpu", "gpu-edge", "edge"].includes(a)) || "system";
 const reduced = process.argv.includes("--reduced");
 
 const systemBase = {
@@ -22,6 +22,36 @@ const systemBase = {
 let status;
 if (mode === "system") {
   status = { status: "ok", engine_state: "idle", system: systemBase, gpus: [] };
+} else if (mode === "gpu-edge") {
+  status = {
+    status: "ok",
+    engine_state: "idle",
+    system: systemBase,
+    gpus: [
+      {
+        id: 0,
+        name: "RTX 2080 Ti",
+        used_mb: 900,
+        total_mb: 1000,
+        free_mb: 100,
+        utilization_percent: 150,
+        temperature_c: 80,
+        power_w: 280,
+        cc: "7.5",
+      },
+      {
+        id: 1,
+        name: "RTX 2080 Ti",
+        used_mb: 0,
+        total_mb: 0,
+        free_mb: 0,
+        utilization_percent: -10,
+        temperature_c: 40,
+        power_w: 20,
+        cc: "7.5",
+      },
+    ],
+  };
 } else if (mode === "gpu") {
   status = {
     status: "ok",
@@ -144,6 +174,11 @@ try {
     assert.equal(countFill(dom, "mem"), 0, "memory total 0 should be unlit");
     assert.equal(countFill(dom, "disk"), 20, "disk 150% should clamp to 100% (full ring)");
     assert.ok(/>100\.0%</.test(dom), "disk percent should clamp to 100.0%");
+  } else if (mode === "gpu-edge") {
+    assert.ok(dom.includes("100% util"), "150% util should clamp to 100% in text");
+    assert.ok(dom.includes("0% util"), "-10% util should clamp to 0% in text");
+    assert.ok(!dom.includes("150% util"), "raw 150% util leaked into text");
+    assert.ok(!dom.includes("-10% util"), "raw -10% util leaked into text");
   } else if (mode === "gpu") {
     assert.ok(dom.includes('data-icon="gpu"'), "missing GPU pixel icon");
     assert.ok(dom.includes('data-key="gpu-0"'), "missing GPU pixel key");

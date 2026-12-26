@@ -2642,7 +2642,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           const o =
               typeof a.utilization_percent == "number" &&
               Number.isFinite(a.utilization_percent)
-                ? a.utilization_percent
+                ? clampPct(a.utilization_percent)
                 : null,
             i =
               typeof a.temperature_c == "number"
