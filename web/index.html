@@ -1102,16 +1102,6 @@
         overflow: hidden;
         text-overflow: ellipsis;
       }
-      .gpu-bars {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 9px;
-        margin-top: 8px;
-      }
-      .gpu-bars .small {
-        font-size: 10px;
-        font-family: var(--mono);
-      }
       .state-machine {
         padding: 12px 15px;
         display: flex;
@@ -1185,9 +1175,6 @@
         }
         .sys-item:nth-child(n + 3) {
           border-top: 1px solid var(--line);
-        }
-        .gpu-bars {
-          grid-template-columns: 1fr;
         }
       }
       .thinking {
@@ -2443,6 +2430,26 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
                 "fill",
                 step % 3 === 0 ? "var(--px-hot)" : "var(--px-outline)",
               );
+            } else if (icon === "gpu") {
+              const phase = Math.floor(t * (2 + v / 14));
+              for (const item of dyn.A) {
+                const ang = Math.atan2(item.r - 5, item.c - 8.5);
+                const sector = Math.floor(((ang + Math.PI) / (Math.PI * 2)) * 8);
+                const lit = (sector + phase) % 2 === 0 && v > 2;
+                item.el.setAttribute("fill", lit ? accentVar : offVar);
+              }
+              dyn.H.forEach((item) => {
+                item.el.setAttribute("opacity", v > 2 ? "0.6" : "0.25");
+              });
+              const vram = aux == null ? 0 : clampPct(aux);
+              const litCells = Math.round((vram / 100) * 12);
+              dyn.B.forEach((item, i) => {
+                const lit = i < litCells;
+                item.el.setAttribute(
+                  "fill",
+                  lit ? (vram > 85 ? "var(--px-hot)" : accentVar) : offVar,
+                );
+              });
             }
           },
         };
@@ -2478,6 +2485,23 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           if (!(item.icon in vals)) return;
           item.set(vals[item.icon], null, tSec);
         });
+        const gpus = (state.serverStatus && state.serverStatus.gpus) || [];
+        for (const gpu of gpus) {
+          const item = pixelIcons.get("gpu:" + gpu.id);
+          if (!item || item.icon !== "gpu") continue;
+          const util =
+            typeof gpu.utilization_percent === "number" &&
+            Number.isFinite(gpu.utilization_percent)
+              ? clampPct(gpu.utilization_percent)
+              : 0;
+          const total = Number(gpu.total_mb);
+          const used = Number(gpu.used_mb);
+          const vram =
+            Number.isFinite(total) && total > 0 && Number.isFinite(used)
+              ? clampPct((used / total) * 100)
+              : 0;
+          item.set(util, vram, tSec);
+        }
       }
       function pixelTick(now) {
         if (!document.hidden) updatePixelIcons(now);
@@ -2569,51 +2593,84 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           n = $("gpu-grid");
         if ((($("gpu-panel").hidden = !e.length), !e.length)) {
           text("gpu-note", tr("no_cuda_gpu"));
+          if (n) {
+            n.dataset.stamp = "";
+          }
+          for (const key of [...pixelIcons.keys()]) {
+            if (key.startsWith("gpu:")) pixelIcons.delete(key);
+          }
           return;
         }
         text("gpu-note", tr("gpu_count", { n: e.length }));
         const stamp = JSON.stringify(
-          e.map((a) => [
-            a.id,
-            a.used_mb,
-            a.free_mb,
-            a.utilization_percent,
-            a.temperature_c,
-            a.power_w,
-            state.lang,
-          ]),
+          e.map((a) => [a.id, a.name, a.cc, state.lang]),
         );
         if (n.dataset.stamp !== stamp) {
-          ((n.dataset.stamp = stamp), n.replaceChildren());
+          n.dataset.stamp = stamp;
+          n.replaceChildren();
+          const live = new Set(e.map((a) => "gpu:" + a.id));
+          for (const key of [...pixelIcons.keys()]) {
+            if (key.startsWith("gpu:") && !live.has(key)) pixelIcons.delete(key);
+          }
           for (const a of e) {
-            const s = document.createElement("div");
-            s.className = "gpu";
-            const u =
-                a.total_mb > 0
-                  ? Math.min(100, Math.max(0, (a.used_mb / a.total_mb) * 100))
-                  : 0,
-              o =
-                typeof a.utilization_percent == "number"
-                  ? a.utilization_percent
-                  : null,
-              i =
-                typeof a.temperature_c == "number"
-                  ? a.temperature_c + "°C"
-                  : "—",
-              r =
-                typeof a.power_w == "number"
-                  ? a.power_w.toFixed(0) + "W"
-                  : "—";
-            const meta = tr("gpu_vram_meta", {
-              used: Number(a.used_mb || 0).toFixed(0),
-              total: Number(a.total_mb || 0).toFixed(0),
-              free: Number(a.free_mb || 0).toFixed(0),
-              cc: String(a.cc || "").replace(".", ""),
-            });
-            s.innerHTML = `<div class="gpu-head"><span class="gpu-name">${escapeHtml("GPU " + a.id + " · " + a.name)}</span><span class="small">${o != null ? o + "% util · " : ""}${i} · ${r}</span></div><div class="gpu-meta">${escapeHtml(meta)}</div><div class="gpu-bars"><div><div class="small">${escapeHtml(tr("gpu_vram_pct", { pct: u.toFixed(1) }))}</div><div class="bar"><i style="width:${u.toFixed(1)}%"></i></div></div><div><div class="small">GPU ${o != null ? o + "%" : "—"}</div><div class="bar"><i style="width:${o ?? 0}%"></i></div></div></div>`;
-            n.append(s);
+            const card = document.createElement("div");
+            card.className = "gpu";
+            card.dataset.gpu = String(a.id);
+            const head = document.createElement("div");
+            head.className = "gpu-head";
+            const name = document.createElement("span");
+            name.className = "gpu-name";
+            name.textContent = "GPU " + a.id + " · " + a.name;
+            const stat = document.createElement("span");
+            stat.className = "small";
+            stat.dataset.gpuStat = "";
+            head.append(name, stat);
+            const meta = document.createElement("div");
+            meta.className = "gpu-meta";
+            meta.dataset.gpuMeta = "";
+            const art = document.createElement("div");
+            art.className = "px-art";
+            art.dataset.icon = "gpu";
+            art.dataset.key = "gpu-" + a.id;
+            card.append(head, meta, art);
+            n.append(card);
           }
         }
+        for (const a of e) {
+          const card = n.querySelector(`[data-gpu="${a.id}"]`);
+          if (!card) continue;
+          const o =
+              typeof a.utilization_percent == "number" &&
+              Number.isFinite(a.utilization_percent)
+                ? a.utilization_percent
+                : null,
+            i =
+              typeof a.temperature_c == "number"
+                ? a.temperature_c + "°C"
+                : "—",
+            r =
+              typeof a.power_w == "number"
+                ? a.power_w.toFixed(0) + "W"
+                : "—";
+          const meta = tr("gpu_vram_meta", {
+            used: Number(a.used_mb || 0).toFixed(0),
+            total: Number(a.total_mb || 0).toFixed(0),
+            free: Number(a.free_mb || 0).toFixed(0),
+            cc: String(a.cc || "").replace(".", ""),
+          });
+          const stat = card.querySelector("[data-gpu-stat]");
+          if (stat) {
+            stat.textContent = `${o != null ? o + "% util · " : ""}${i} · ${r}`;
+          }
+          const metaEl = card.querySelector("[data-gpu-meta]");
+          if (metaEl) metaEl.textContent = meta;
+          registerPixelIcon(
+            "gpu:" + a.id,
+            "gpu",
+            card.querySelector('[data-icon="gpu"]'),
+          );
+        }
+        updatePixelIcons(performance.now());
       }
       function renderModels() {
         const e = state.serverStatus;

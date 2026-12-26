@@ -79,6 +79,11 @@ function countFill(dom, name) {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return (dom.match(new RegExp(`fill="var\\(--px-${escaped}\\)"`, "g")) || []).length;
 }
+function fillRows(dom, name) {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`<rect[^>]*fill="var\\(--px-${escaped}\\)"[^>]*>`, "g");
+  return (dom.match(re) || []).map((tag) => Number((tag.match(/y="(\d+)"/) || [])[1]));
+}
 
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const port = server.address().port;
@@ -141,12 +146,16 @@ try {
     assert.ok(/>100\.0%</.test(dom), "disk percent should clamp to 100.0%");
   } else if (mode === "gpu") {
     assert.ok(dom.includes('data-icon="gpu"'), "missing GPU pixel icon");
+    assert.ok(dom.includes('data-key="gpu-0"'), "missing GPU pixel key");
     assert.equal((dom.match(/class="px-svg"/g) || []).length, 4, "expected 4 pixel SVGs");
     assert.ok(!dom.includes("gpu-bars"), "old gpu-bars still present");
-    const vram = countFill(dom, "gpu");
+    const rows = fillRows(dom, "gpu");
+    const vram = rows.filter((y) => y === 40).length;
+    const fan = rows.filter((y) => y >= 10 && y <= 35).length;
+    assert.equal(vram, 8, `GPU VRAM lit cells ${vram}, expected 8 (70% of 12)`);
+    assert.ok(fan >= 4, `GPU fan lit cells ${fan}, expected >= 4`);
     assert.ok(dom.includes("GPU 0 · RTX 2080 Ti"), "GPU name missing");
     assert.ok(dom.includes("80% util"), "GPU util text missing");
-    assert.ok(vram >= 8, `GPU lit cells ${vram} should include VRAM bar`);
     assert.ok(!dom.includes('class="bar"'), "plain .bar meters should be gone from GPU card");
   }
   console.log(`PASS ${mode}${reduced ? " (reduced)" : ""}`);
