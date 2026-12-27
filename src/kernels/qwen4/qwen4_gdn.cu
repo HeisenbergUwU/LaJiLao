@@ -410,69 +410,78 @@ namespace lajilao::models::qwen4::kernels
             const int tid = static_cast<int>(threadIdx.x);
             const int lane = tid & 31;
             const int warp = tid >> 5;
-            const int col_in_warp = lane >> 3;
-            const int lane_in_col = lane & 7;
-            const int col = col_group * 32 + warp * 4 + col_in_warp;
+            const int col_in_warp = lane >> 4;
+            const int lane_in_col = lane & 15;
+            const int col = col_group * 16 + warp * 2 + col_in_warp;
             if (col >= 128)
                 return;
             const int hg = h + rank * 8 + (h >= 8 ? 8 : 0);
             const int kh = h & 7;
-            __shared__ float s_beta[1024];
-            __shared__ float s_decay[1024];
-            for (int t = static_cast<int>(threadIdx.x); t < T; t += 128)
-            {
-                const float beta =
-                    sigmoidf_dev(qkvz[static_cast<size_t>(t) * 6208 + 6144 + hg]);
-                const float alpha = qkvz[static_cast<size_t>(t) * 6208 + 6176 + hg];
-                const float av = alpha + dt_bias[hg];
-                const float sp = (av > 20.0f) ? av : log1pf(expf(av));
-                s_beta[t] = beta;
-                s_decay[t] = expf(ssm_a[hg] * sp);
-            }
-            __syncthreads();
+            constexpr int kStepTile = 1024;
+            __shared__ float s_beta[kStepTile];
+            __shared__ float s_decay[kStepTile];
             float *st = state + static_cast<size_t>(h) * 128u * 128u +
                         static_cast<size_t>(col) * 128u;
-            float s[16];
+            float s[8];
 #pragma unroll
-            for (int r = 0; r < 16; ++r)
-                s[r] = st[r * 8 + lane_in_col];
-#pragma unroll 2
-            for (int t = 0; t < T; ++t)
+            for (int r = 0; r < 8; ++r)
+                s[r] = st[r * 16 + lane_in_col];
+            for (int t0 = 0; t0 < T; t0 += kStepTile)
             {
-                const float beta = s_beta[t];
-                const float decay = s_decay[t];
-                const float *qrow = qn + static_cast<size_t>(t) * 1024 + kh * 128;
-                const float *krow = kn + static_cast<size_t>(t) * 1024 + kh * 128;
-                float kv = 0.0f;
-#pragma unroll
-                for (int r = 0; r < 16; ++r)
+                const int tcnt = min(kStepTile, T - t0);
+                for (int t = static_cast<int>(threadIdx.x); t < tcnt; t += 256)
                 {
-                    const int i = r * 8 + lane_in_col;
-                    kv = fmaf(s[r], krow[i], kv);
+                    const int gt = t0 + t;
+                    const float beta =
+                        sigmoidf_dev(qkvz[static_cast<size_t>(gt) * 6208 + 6144 + hg]);
+                    const float alpha = qkvz[static_cast<size_t>(gt) * 6208 + 6176 + hg];
+                    const float av = alpha + dt_bias[hg];
+                    const float sp = (av > 20.0f) ? av : log1pf(expf(av));
+                    s_beta[t] = beta;
+                    s_decay[t] = expf(ssm_a[hg] * sp);
                 }
-#pragma unroll
-                for (int off = 4; off > 0; off >>= 1)
-                    kv += __shfl_xor_sync(0xffffffffu, kv, off, 8);
-                const float vval = conv_out[static_cast<size_t>(t) * 4096 + 2048 + h * 128 + col];
-                const float delta = (vval - decay * kv) * beta;
-                float attn = 0.0f;
-#pragma unroll
-                for (int r = 0; r < 16; ++r)
+                __syncthreads();
+#pragma unroll 2
+                for (int t = 0; t < tcnt; ++t)
                 {
-                    const int i = r * 8 + lane_in_col;
-                    s[r] = decay * s[r] + krow[i] * delta;
-                    attn = fmaf(s[r], qrow[i], attn);
-                }
+                    const int gt = t0 + t;
+                    const float beta = s_beta[t];
+                    const float decay = s_decay[t];
+                    const float *qrow = qn + static_cast<size_t>(gt) * 1024 + kh * 128;
+                    const float *krow = kn + static_cast<size_t>(gt) * 1024 + kh * 128;
+                    float kv = 0.0f;
 #pragma unroll
-                for (int off = 4; off > 0; off >>= 1)
-                    attn += __shfl_xor_sync(0xffffffffu, attn, off, 8);
-                if (lane_in_col == 0)
-                    out_o[static_cast<size_t>(t) * 2048 + h * 128 + col] =
-                        attn * 0.08838834764831845f;
+                    for (int r = 0; r < 8; ++r)
+                    {
+                        const int i = r * 16 + lane_in_col;
+                        kv = fmaf(s[r], krow[i], kv);
+                    }
+#pragma unroll
+                    for (int off = 8; off > 0; off >>= 1)
+                        kv += __shfl_xor_sync(0xffffffffu, kv, off, 16);
+                    const float vval =
+                        conv_out[static_cast<size_t>(gt) * 4096 + 2048 + h * 128 + col];
+                    const float delta = (vval - decay * kv) * beta;
+                    float attn = 0.0f;
+#pragma unroll
+                    for (int r = 0; r < 8; ++r)
+                    {
+                        const int i = r * 16 + lane_in_col;
+                        s[r] = decay * s[r] + krow[i] * delta;
+                        attn = fmaf(s[r], qrow[i], attn);
+                    }
+#pragma unroll
+                    for (int off = 8; off > 0; off >>= 1)
+                        attn += __shfl_xor_sync(0xffffffffu, attn, off, 16);
+                    if (lane_in_col == 0)
+                        out_o[static_cast<size_t>(gt) * 2048 + h * 128 + col] =
+                            attn * 0.08838834764831845f;
+                }
+                __syncthreads();
             }
 #pragma unroll
-            for (int r = 0; r < 16; ++r)
-                st[r * 8 + lane_in_col] = s[r];
+            for (int r = 0; r < 8; ++r)
+                st[r * 16 + lane_in_col] = s[r];
 #else
             (void)qn; (void)kn; (void)conv_out; (void)qkvz; (void)ssm_a; (void)dt_bias;
             (void)state; (void)out_o; (void)rank; (void)T;
@@ -599,7 +608,7 @@ namespace lajilao::models::qwen4::kernels
                            cudaStream_t stream)
     {
         DeviceGuard guard(device, "gdn_step_tp_batch");
-        gdn_step_tp_batch_kernel<<<dim3(16, 4), 256, 0, stream>>>(
+        gdn_step_tp_batch_kernel<<<dim3(16, 8), 256, 0, stream>>>(
             qn, kn, conv_out, qkvz, ssm_a, dt_bias, state, out_o, rank, T);
         QWEN4_CHECK(cudaGetLastError(), "gdn_step_tp_batch launch", device);
     }

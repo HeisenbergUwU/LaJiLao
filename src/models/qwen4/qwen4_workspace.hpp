@@ -140,12 +140,10 @@ namespace lajilao::models::qwen4
             constexpr int PB = kernels::kPrefillChunk;
             max_blocks = context / 4 + 2;
             capacity =
-                static_cast<size_t>(PB) * (1u << 20) +
                 static_cast<size_t>(PB) *
-                    (static_cast<size_t>(128 + 512 + 512 + 8192 + 2048 + 4 + 8192) *
-                         sizeof(float) +
-                     static_cast<size_t>(max_blocks) * sizeof(float) +
-                     static_cast<size_t>(kQsaSelectionWidth) * sizeof(int32_t));
+                    (389120u + static_cast<size_t>(max_blocks) * sizeof(float)) +
+                static_cast<size_t>(4) * PB * kHidden * sizeof(float) +
+                (20u << 20);
             buffer = DeviceBuffer(dev, capacity);
             uint8_t *base = static_cast<uint8_t *>(buffer.data());
             size_t off = 0;
@@ -243,6 +241,13 @@ namespace lajilao::models::qwen4
             hc_inv = static_cast<float *>(alloc(static_cast<size_t>(PB) * kHc * sizeof(float)));
             verify_attn_part = static_cast<float *>(alloc(
                 static_cast<size_t>(16) * 64u * 8u * 258u * sizeof(float)));
+            for (int slot = 0; slot < 2; ++slot)
+            {
+                input_h[slot] = static_cast<float *>(
+                    alloc(static_cast<size_t>(PB) * kHidden * sizeof(float)));
+                input_ple[slot] = static_cast<float *>(
+                    alloc(static_cast<size_t>(PB) * kPleDim * sizeof(float)));
+            }
         }
         int device;
         int max_blocks = 0;
@@ -283,6 +288,9 @@ namespace lajilao::models::qwen4
         float *gate_tmp = nullptr;
         float *hc_inv = nullptr;
         float *verify_attn_part = nullptr;
+        float *input_h[2] = {nullptr, nullptr};
+        float *input_ple[2] = {nullptr, nullptr};
+        float *ple_emb_cur = nullptr;
     };
 
     struct LayerState

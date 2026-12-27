@@ -148,8 +148,9 @@ namespace lajilao::models::qwen4::forward_ops
     void launch_ple_batch(const LayerWeights &lw, BatchWorkspace &b, Workspace &w,
                           int base_pos, int T, int dev, cudaStream_t s)
     {
-        gemm_bf16_batch(lw.ple_key, b.ple_emb, b.ple_key_buf, kPleDim, kHcDim, T, dev, s);
-        gemm_bf16_batch(lw.ple_value, b.ple_emb, b.ple_val_buf, kPleDim, kHidden, T, dev, s);
+        const float *ple_in = b.ple_emb_cur != nullptr ? b.ple_emb_cur : b.ple_emb;
+        gemm_bf16_batch(lw.ple_key, ple_in, b.ple_key_buf, kPleDim, kHcDim, T, dev, s);
+        gemm_bf16_batch(lw.ple_value, ple_in, b.ple_val_buf, kPleDim, kHidden, T, dev, s);
         ple_scores_batch(b.ple_key_buf, b.h, lw.ple_norm_key, lw.ple_norm_query, b.ple_s_buf, T,
                          dev, s);
         ple_apply_batch(b.ple_val_buf, b.ple_s_buf, lw.ple_norm_conv, lw.ple_conv1d, b.ple_buf,
@@ -162,13 +163,23 @@ namespace lajilao::models::qwen4::forward_ops
         gemv_q8_0_batch_splitk(lw.hc_attn_down_ni, b.xq_xn_q, b.xq_xn_d, b.lo_raw, b.ple_buf, 4,
                                T, dev, s);
         hc_up_act_quant_batch(b.lo_raw, 260, b.hc_act_q, b.hc_act_d, T, dev, s);
-        gemv_q8_0_batch(lw.hc_attn_up_p, b.hc_act_q, b.hc_act_d, b.ple_buf, T, dev, s);
-        if (after_ple)
-            hc_finalize_norm_batch(b.ple_buf, b.h, b.hc_inv, lw.hc_attn_norm, b.x, b.xq_x_q,
-                                   b.xq_x_d, b.xq_x, kHidden, T, dev, s);
+        if (lw.hc_attn_up_p.tc != nullptr && lw.hc_attn_up_p.K == kHcRank &&
+            lw.hc_attn_up_p.N == kHcDim)
+        {
+            hc_up_finalize_tc_batch(lw.hc_attn_up_p, b.hc_act_q, b.hc_act_d, b.h, b.hc_inv,
+                                    lw.hc_attn_norm, b.xn, after_ple, b.x, b.xq_x_q, b.xq_x_d,
+                                    b.xq_x, kHidden, T, dev, s);
+        }
         else
-            hc_finalize_batch(b.ple_buf, b.xn, b.x, b.xq_x_q, b.xq_x_d, b.xq_x, kHidden, T, dev,
-                              s);
+        {
+            gemv_q8_0_batch(lw.hc_attn_up_p, b.hc_act_q, b.hc_act_d, b.ple_buf, T, dev, s);
+            if (after_ple)
+                hc_finalize_norm_batch(b.ple_buf, b.h, b.hc_inv, lw.hc_attn_norm, b.x, b.xq_x_q,
+                                       b.xq_x_d, b.xq_x, kHidden, T, dev, s);
+            else
+                hc_finalize_batch(b.ple_buf, b.xn, b.x, b.xq_x_q, b.xq_x_d, b.xq_x, kHidden, T,
+                                  dev, s);
+        }
     }
 
     void launch_hc_read_ffn_batch(const LayerWeights &lw, BatchWorkspace &b, int T, int dev,
@@ -177,9 +188,19 @@ namespace lajilao::models::qwen4::forward_ops
         gemv_q8_0_batch_splitk(lw.hc_ffn_down_ni, b.xq_xn_q, b.xq_xn_d, b.lo_raw, b.ple_buf, 4,
                                T, dev, s);
         hc_up_act_quant_batch(b.lo_raw, 260, b.hc_act_q, b.hc_act_d, T, dev, s);
-        gemv_q8_0_batch(lw.hc_ffn_up_p, b.hc_act_q, b.hc_act_d, b.ple_buf, T, dev, s);
-        hc_finalize_norm_batch(b.ple_buf, b.h, b.hc_inv, lw.hc_ffn_norm, b.x, b.xq_x_q,
-                               b.xq_x_d, b.xq_x, kHidden, T, dev, s);
+        if (lw.hc_ffn_up_p.tc != nullptr && lw.hc_ffn_up_p.K == kHcRank &&
+            lw.hc_ffn_up_p.N == kHcDim)
+        {
+            hc_up_finalize_tc_batch(lw.hc_ffn_up_p, b.hc_act_q, b.hc_act_d, b.h, b.hc_inv,
+                                    lw.hc_ffn_norm, b.xn, true, b.x, b.xq_x_q, b.xq_x_d,
+                                    b.xq_x, kHidden, T, dev, s);
+        }
+        else
+        {
+            gemv_q8_0_batch(lw.hc_ffn_up_p, b.hc_act_q, b.hc_act_d, b.ple_buf, T, dev, s);
+            hc_finalize_norm_batch(b.ple_buf, b.h, b.hc_inv, lw.hc_ffn_norm, b.x, b.xq_x_q,
+                                   b.xq_x_d, b.xq_x, kHidden, T, dev, s);
+        }
     }
 
     void launch_gdn_mixer_batch_tp(const LayerWeights &lw, BatchWorkspace &b, LayerState &st,

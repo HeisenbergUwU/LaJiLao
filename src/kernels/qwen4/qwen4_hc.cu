@@ -638,6 +638,212 @@ namespace lajilao::models::qwen4::kernels
 #endif
         }
 
+        // Fused HC-up Q8_0 TC GEMM (K=256, N=4*dim) + sigmoid/finalize + Q8/Q8_1
+        // quantization. One CTA covers 32 tokens x 64 dims; each warp computes one
+        // 16-dim slice across all four HC channels sequentially, then the warp's
+        // values are transposed through shared memory for coalesced quantized writes.
+        template <bool NormMode>
+        __global__ void __launch_bounds__(128) hc_up_finalize_tc_batch_kernel(
+            const uint8_t *__restrict__ wtc, const int8_t *__restrict__ act_q,
+            const uint16_t *__restrict__ act_d, const float *__restrict__ h,
+            const float *__restrict__ inv_t, const float *__restrict__ norm,
+            const float *__restrict__ xn, float *__restrict__ x_out,
+            int8_t *__restrict__ xq, uint16_t *__restrict__ xd_out,
+            Q81Block *__restrict__ xq81, int dim, int T)
+        {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+            constexpr int XQ_STRIDE = 272;
+            constexpr int VSTRIDE = 66;
+            const int tid = static_cast<int>(threadIdx.x);
+            const int warp = tid >> 5;
+            const int lane = tid & 31;
+            const int g = lane >> 2;
+            const int tig = lane & 3;
+            const int token_base = static_cast<int>(blockIdx.x) * 32;
+            const int d_base = static_cast<int>(blockIdx.y) * 64;
+            __shared__ __align__(16) union
+            {
+                int8_t xq[32 * XQ_STRIDE];
+                float v[32 * VSTRIDE];
+            } sm;
+            __shared__ __align__(16) float s_dx[8 * 32];
+            for (int idx = tid; idx < 32 * 8; idx += 128)
+            {
+                const int t_loc = idx >> 3;
+                const int b = idx & 7;
+                const int bs = (b + t_loc) & 7;
+                const int t_glob = token_base + t_loc;
+                uint4 *dst = reinterpret_cast<uint4 *>(sm.xq + t_loc * XQ_STRIDE + bs * 32);
+                if (t_glob < T)
+                {
+                    const int8_t *src = act_q + static_cast<size_t>(t_glob) * 256u +
+                                        static_cast<size_t>(b) * 32u;
+                    const uint4 a = *reinterpret_cast<const uint4 *>(src);
+                    const uint4 c = *reinterpret_cast<const uint4 *>(src + 16);
+                    dst[0] = make_uint4(a.x, c.x, a.y, c.y);
+                    dst[1] = make_uint4(a.z, c.z, a.w, c.w);
+                    s_dx[b * 32 + t_loc] =
+                        half_bits_to_float(act_d[static_cast<size_t>(t_glob) * 8u + b]);
+                }
+                else
+                {
+                    dst[0] = make_uint4(0u, 0u, 0u, 0u);
+                    dst[1] = make_uint4(0u, 0u, 0u, 0u);
+                    s_dx[b * 32 + t_loc] = 0.0f;
+                }
+            }
+            __syncthreads();
+            float vout[4][4];
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    vout[nt][j] = 0.0f;
+            const int wd = warp;
+            const int dloc0 = wd * 16 + g;
+            const int dloc1 = dloc0 + 8;
+            for (int c = 0; c < 4; ++c)
+            {
+                float pre[4][4];
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        pre[nt][j] = 0.0f;
+                const int rt = c * 128 + static_cast<int>(blockIdx.y) * 4 + wd;
+                for (int b = 0; b < 8; ++b)
+                {
+                    const uint8_t *wblk =
+                        wtc + (static_cast<size_t>(rt) * 8u + static_cast<size_t>(b)) * 544u;
+                    const uint32_t a0 = *reinterpret_cast<const uint32_t *>(wblk + lane * 4);
+                    const uint32_t a1 =
+                        *reinterpret_cast<const uint32_t *>(wblk + 128 + lane * 4);
+                    const uint32_t a2 =
+                        *reinterpret_cast<const uint32_t *>(wblk + 256 + lane * 4);
+                    const uint32_t a3 =
+                        *reinterpret_cast<const uint32_t *>(wblk + 384 + lane * 4);
+                    const uint32_t ds_pair =
+                        *reinterpret_cast<const uint32_t *>(wblk + 512 + g * 4);
+                    const float dw0 =
+                        half_bits_to_float(static_cast<uint16_t>(ds_pair & 0xffffu));
+                    const float dw1 =
+                        half_bits_to_float(static_cast<uint16_t>(ds_pair >> 16));
+                    const int bsw = (b + g) & 7;
+                    const int8_t *xbase = sm.xq + g * XQ_STRIDE + bsw * 32 + tig * 8;
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt)
+                    {
+                        const uint2 xv = *reinterpret_cast<const uint2 *>(
+                            xbase + nt * 8 * XQ_STRIDE);
+                        int32_t d[4] = {0, 0, 0, 0};
+                        mma_s8_m16n8k32(d, a0, a1, a2, a3, xv.x, xv.y);
+                        const int t0 = nt * 8 + 2 * tig;
+                        const float2 dx =
+                            *reinterpret_cast<const float2 *>(&s_dx[b * 32 + t0]);
+                        pre[nt][0] =
+                            fmaf(dw0 * dx.x, static_cast<float>(d[0]), pre[nt][0]);
+                        pre[nt][1] =
+                            fmaf(dw0 * dx.y, static_cast<float>(d[1]), pre[nt][1]);
+                        pre[nt][2] =
+                            fmaf(dw1 * dx.x, static_cast<float>(d[2]), pre[nt][2]);
+                        pre[nt][3] =
+                            fmaf(dw1 * dx.y, static_cast<float>(d[3]), pre[nt][3]);
+                    }
+                }
+                const int d0 = d_base + dloc0;
+                const int d1 = d_base + dloc1;
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+                {
+                    const int t0 = token_base + nt * 8 + 2 * tig;
+                    const int t1 = t0 + 1;
+                    if (t0 < T)
+                    {
+                        const float invc = NormMode ? inv_t[static_cast<size_t>(t0) * 4u + c]
+                                                    : 1.0f;
+                        float x0, x1;
+                        if constexpr (NormMode)
+                        {
+                            const size_t base = static_cast<size_t>(t0 * 4 + c) *
+                                                static_cast<size_t>(dim);
+                            x0 = h[base + d0] * invc *
+                                 norm[static_cast<size_t>(c) * dim + d0];
+                            x1 = h[base + d1] * invc *
+                                 norm[static_cast<size_t>(c) * dim + d1];
+                        }
+                        else
+                        {
+                            const size_t base = static_cast<size_t>(t0 * 4 + c) *
+                                                static_cast<size_t>(dim);
+                            x0 = xn[base + d0];
+                            x1 = xn[base + d1];
+                        }
+                        vout[nt][0] += x0 * sigmoidf_dev(pre[nt][0]);
+                        vout[nt][2] += x1 * sigmoidf_dev(pre[nt][2]);
+                    }
+                    if (t1 < T)
+                    {
+                        const float invc = NormMode ? inv_t[static_cast<size_t>(t1) * 4u + c]
+                                                    : 1.0f;
+                        float x0, x1;
+                        if constexpr (NormMode)
+                        {
+                            const size_t base = static_cast<size_t>(t1 * 4 + c) *
+                                                static_cast<size_t>(dim);
+                            x0 = h[base + d0] * invc *
+                                 norm[static_cast<size_t>(c) * dim + d0];
+                            x1 = h[base + d1] * invc *
+                                 norm[static_cast<size_t>(c) * dim + d1];
+                        }
+                        else
+                        {
+                            const size_t base = static_cast<size_t>(t1 * 4 + c) *
+                                                static_cast<size_t>(dim);
+                            x0 = xn[base + d0];
+                            x1 = xn[base + d1];
+                        }
+                        vout[nt][1] += x0 * sigmoidf_dev(pre[nt][1]);
+                        vout[nt][3] += x1 * sigmoidf_dev(pre[nt][3]);
+                    }
+                }
+            }
+            __syncthreads();
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+            {
+                const int t0 = nt * 8 + 2 * tig;
+                const int t1 = t0 + 1;
+                sm.v[t0 * VSTRIDE + dloc0] = vout[nt][0] * 0.25f;
+                sm.v[t1 * VSTRIDE + dloc0] = vout[nt][1] * 0.25f;
+                sm.v[t0 * VSTRIDE + dloc1] = vout[nt][2] * 0.25f;
+                sm.v[t1 * VSTRIDE + dloc1] = vout[nt][3] * 0.25f;
+            }
+            __syncthreads();
+            for (int task = warp; task < 64; task += 4)
+            {
+                const int t_loc = task >> 1;
+                const int hb = task & 1;
+                const int t_glob = token_base + t_loc;
+                if (t_glob >= T)
+                    continue;
+                const float v = sm.v[t_loc * VSTRIDE + hb * 32 + lane];
+                const int dblock = d_base + hb * 32;
+                x_out[static_cast<size_t>(t_glob) * dim + dblock + lane] = v;
+                const int blk_index = static_cast<int>(blockIdx.y) * 2 + hb;
+                write_split_block_from_warp(
+                    v, lane, xq + static_cast<size_t>(t_glob) * dim + dblock,
+                    xd_out + static_cast<size_t>(t_glob) * (dim / 32) + blk_index);
+                if (xq81 != nullptr)
+                    write_q8_block_from_warp(
+                        v, lane,
+                        xq81 + static_cast<size_t>(t_glob) * (dim / 32) + blk_index);
+            }
+#else
+            (void)wtc; (void)act_q; (void)act_d; (void)h; (void)inv_t; (void)norm;
+            (void)xn; (void)x_out; (void)xq; (void)xd_out; (void)xq81; (void)dim; (void)T;
+#endif
+        }
+
     } // namespace
 
     void hc_finalize_split(const float *xn, const float *gate, float *x_out, int8_t *x_q,
@@ -777,6 +983,26 @@ namespace lajilao::models::qwen4::kernels
         QWEN4_CHECK(cudaGetLastError(), "hc_finalize_norm_batch launch", device);
     }
 
+
+    void hc_up_finalize_tc_batch(const Q8Packed &w, const int8_t *act_q,
+                                 const uint16_t *act_d, const float *h, const float *inv_t,
+                                 const float *norm, const float *xn, bool norm_mode,
+                                 float *x_out, int8_t *xq, uint16_t *xd_out, Q81 *xq81,
+                                 int dim, int T, int device, cudaStream_t stream)
+    {
+        if (w.K != kHcRank || w.N != 4 * dim || w.tc == nullptr || (dim % 64) != 0 || T <= 0)
+            throw std::invalid_argument("hc_up_finalize_tc_batch: invalid shape");
+        DeviceGuard guard(device, "hc_up_finalize_tc_batch");
+        const dim3 grid(static_cast<unsigned>((T + 31) / 32), static_cast<unsigned>(dim / 64));
+        Q81Block *xq81b = reinterpret_cast<Q81Block *>(xq81);
+        if (norm_mode)
+            hc_up_finalize_tc_batch_kernel<true><<<grid, 128, 0, stream>>>(
+                w.tc, act_q, act_d, h, inv_t, norm, xn, x_out, xq, xd_out, xq81b, dim, T);
+        else
+            hc_up_finalize_tc_batch_kernel<false><<<grid, 128, 0, stream>>>(
+                w.tc, act_q, act_d, h, inv_t, norm, xn, x_out, xq, xd_out, xq81b, dim, T);
+        QWEN4_CHECK(cudaGetLastError(), "hc_up_finalize_tc_batch launch", device);
+    }
 
     void hc_update_read_fused(float *h, const float *local_y, const float *peer_y,
                               const float *raw, const float *next_norm, float *xn_out,

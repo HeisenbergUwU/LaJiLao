@@ -668,106 +668,188 @@ namespace lajilao::models::qwen4::kernels
             }
         }
 
-        __global__ void qsa_attention_sparse_batch_kernel(
+        // Tensor-core sparse attention for prefill batches (one CTA per token).
+        // QK and PV use mma.sync.m16n8k8 (sm_75) with online softmax; K/V are
+        // staged once per 32-cell tile in shared memory instead of being re-read
+        // by every head warp.
+        __global__ void __launch_bounds__(128) qsa_attention_sparse_tc_batch_kernel(
             const float *__restrict__ q, const float *__restrict__ gate_sig,
             const uint16_t *__restrict__ ck, const uint16_t *__restrict__ cv,
             const int32_t *__restrict__ ids, int base_pos, int cap,
             int8_t *__restrict__ out_q, uint16_t *__restrict__ out_d, int T)
         {
+            constexpr int BN = 32;
+            constexpr int KSTRIDE = 264;
+            constexpr int VSTRIDE = BN + 2;
             const int t = static_cast<int>(blockIdx.x);
             if (t >= T)
                 return;
             const int tid = static_cast<int>(threadIdx.x);
             const int lane = tid & 31;
             const int warp = tid >> 5;
+            const int g = lane >> 2;
+            const int tig = lane & 3;
             const int n_kv = base_pos + t + 1;
             const int width = n_kv < kQsaSelectionWidth ? n_kv : kQsaSelectionWidth;
             const int32_t *idrow = ids + static_cast<size_t>(t) * cap;
             const float *qt = q + static_cast<size_t>(t) * 2048u;
+            uint32_t qa[32];
+#pragma unroll
+            for (int ks = 0; ks < 32; ++ks)
+            {
+                const int d0 = (2 * tig) * 32 + ks;
+                const int d1 = (2 * tig + 1) * 32 + ks;
+                const __half2 hv = __floats2half2_rn(qt[g * 256 + d0], qt[g * 256 + d1]);
+                qa[ks] = *reinterpret_cast<const uint32_t *>(&hv);
+            }
+            __shared__ __align__(16) union SharedKV
+            {
+                __half k[BN][KSTRIDE];
+                __half v[256][VSTRIDE];
+                float o[8][256];
+            } sm;
+            __shared__ __align__(16) __half sP[8][BN];
+            __shared__ float sS[8][BN];
+            __shared__ float sM[8];
+            __shared__ float sL[8];
+            __shared__ float sAlpha[8];
+            float o_acc[8][4];
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt)
+            {
+                o_acc[nt][0] = 0.0f;
+                o_acc[nt][1] = 0.0f;
+                o_acc[nt][2] = 0.0f;
+                o_acc[nt][3] = 0.0f;
+            }
+            const int ntiles = (width + BN - 1) / BN;
+            for (int tile = 0; tile < ntiles; ++tile)
+            {
+                const int base_cell = tile * BN;
+                if (tile > 0)
+                    __syncthreads();
+                for (int idx = tid; idx < BN * 32; idx += 128)
+                {
+                    const int c = idx >> 5;
+                    const int seg = idx & 31;
+                    const int s = base_cell + c;
+                    uint4 val = make_uint4(0u, 0u, 0u, 0u);
+                    if (s < width)
+                    {
+                        const int cell = idrow[s];
+                        val = *reinterpret_cast<const uint4 *>(
+                            ck + static_cast<size_t>(cell) * 256u + static_cast<size_t>(seg) * 8u);
+                    }
+                    *reinterpret_cast<uint4 *>(&sm.k[c][seg * 8]) = val;
+                }
+                __syncthreads();
+                float sa[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float sb[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                const int kcell = warp * 8 + g;
+#pragma unroll
+                for (int ks = 0; ks < 32; ks += 2)
+                {
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t *>(
+                        &sm.k[kcell][ks * 8 + 2 * tig]);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t *>(
+                        &sm.k[kcell][(ks + 1) * 8 + 2 * tig]);
+                    mma_f16_m16n8k8(sa, qa[ks], 0u, b0);
+                    mma_f16_m16n8k8(sb, qa[ks + 1], 0u, b1);
+                }
+                const int c0 = warp * 8 + 2 * tig;
+                const float sc0 = (sa[0] + sb[0]) * 0.0625f;
+                const float sc1 = (sa[1] + sb[1]) * 0.0625f;
+                sS[g][c0] = (base_cell + c0 < width) ? sc0 : -INFINITY;
+                sS[g][c0 + 1] = (base_cell + c0 + 1 < width) ? sc1 : -INFINITY;
+                __syncthreads();
+#pragma unroll
+                for (int r = 0; r < 2; ++r)
+                {
+                    const int h = warp * 2 + r;
+                    const float sc = sS[h][lane];
+                    float mx = sc;
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1)
+                        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+                    const float Mold = (tile == 0) ? -INFINITY : sM[h];
+                    const float Lold = (tile == 0) ? 0.0f : sL[h];
+                    const float Mnew = fmaxf(Mold, mx);
+                    const float alpha = (Mold == -INFINITY) ? 0.0f : __expf(Mold - Mnew);
+                    const float p = (sc == -INFINITY) ? 0.0f : __expf(sc - Mnew);
+                    float psum = p;
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1)
+                        psum += __shfl_xor_sync(0xffffffffu, psum, off);
+                    if (lane == 0)
+                    {
+                        sM[h] = Mnew;
+                        sL[h] = Lold * alpha + psum;
+                        sAlpha[h] = alpha;
+                    }
+                    sP[h][lane] = __float2half_rn(p);
+                }
+                for (int idx = tid; idx < BN * 32; idx += 128)
+                {
+                    const int c = idx >> 5;
+                    const int seg = idx & 31;
+                    const int s = base_cell + c;
+                    uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+                    if (s < width)
+                    {
+                        const int cell = idrow[s];
+                        raw = *reinterpret_cast<const uint4 *>(
+                            cv + static_cast<size_t>(cell) * 256u + static_cast<size_t>(seg) * 8u);
+                    }
+                    const uint16_t *w = reinterpret_cast<const uint16_t *>(&raw);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        sm.v[j * 32 + seg][c] = __ushort_as_half(w[j]);
+                }
+                __syncthreads();
+                const float alpha = sAlpha[g];
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt)
+                {
+                    o_acc[nt][0] *= alpha;
+                    o_acc[nt][1] *= alpha;
+                }
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt)
+                {
+                    const int dim0 = warp * 64 + nt * 8;
+#pragma unroll
+                    for (int ck0 = 0; ck0 < BN; ck0 += 8)
+                    {
+                        const uint32_t a0 = *reinterpret_cast<const uint32_t *>(
+                            &sP[g][ck0 + 2 * tig]);
+                        const uint32_t b0 = *reinterpret_cast<const uint32_t *>(
+                            &sm.v[dim0 + g][ck0 + 2 * tig]);
+                        mma_f16_m16n8k8(o_acc[nt], a0, 0u, b0);
+                    }
+                }
+            }
+            __syncthreads();
+            const float inv_l = 1.0f / sL[g];
+            float *sO = &sm.o[0][0];
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt)
+            {
+                const int dim0 = warp * 64 + nt * 8;
+                const int d = dim0 + 2 * tig;
+                sO[g * 256 + d] = o_acc[nt][0] * inv_l;
+                sO[g * 256 + d + 1] = o_acc[nt][1] * inv_l;
+            }
+            __syncthreads();
             const float *gt = gate_sig + static_cast<size_t>(t) * 2048u;
-            float q0[8], q1[8], a0[8], a1[8];
-#pragma unroll
-            for (int j = 0; j < 8; ++j)
-            {
-                const int d = j * 32 + lane;
-                q0[j] = qt[(warp * 2) * 256 + d];
-                q1[j] = qt[(warp * 2 + 1) * 256 + d];
-                a0[j] = 0.0f;
-                a1[j] = 0.0f;
-            }
-            float m0 = -INFINITY, l0 = 0.0f;
-            float m1 = -INFINITY, l1 = 0.0f;
-#pragma unroll 2
-            for (int s = 0; s < width; ++s)
-            {
-                const int cell = idrow[s];
-                const size_t off = static_cast<size_t>(cell) * 256u +
-                                   static_cast<size_t>(lane) * 8u;
-                const uint4 kvv = *reinterpret_cast<const uint4 *>(ck + off);
-                const uint4 vvv = *reinterpret_cast<const uint4 *>(cv + off);
-                float p0 = 0.0f, p1 = 0.0f;
-#pragma unroll
-                for (int j = 0; j < 8; ++j)
-                {
-                    const float kv = half_word(kvv, j);
-                    p0 = fmaf(q0[j], kv, p0);
-                    p1 = fmaf(q1[j], kv, p1);
-                }
-#pragma unroll
-                for (int r = 16; r > 0; r >>= 1)
-                {
-                    p0 += __shfl_xor_sync(0xffffffffu, p0, r);
-                    p1 += __shfl_xor_sync(0xffffffffu, p1, r);
-                }
-                p0 *= 0.0625f;
-                p1 *= 0.0625f;
-                float al0 = 1.0f, e0;
-                if (p0 > m0)
-                {
-                    al0 = (m0 == -INFINITY) ? 0.0f : __expf(m0 - p0);
-                    e0 = 1.0f;
-                    m0 = p0;
-                }
-                else
-                {
-                    e0 = __expf(p0 - m0);
-                }
-                l0 = l0 * al0 + e0;
-                float al1 = 1.0f, e1;
-                if (p1 > m1)
-                {
-                    al1 = (m1 == -INFINITY) ? 0.0f : __expf(m1 - p1);
-                    e1 = 1.0f;
-                    m1 = p1;
-                }
-                else
-                {
-                    e1 = __expf(p1 - m1);
-                }
-                l1 = l1 * al1 + e1;
-#pragma unroll
-                for (int j = 0; j < 8; ++j)
-                {
-                    const float vv = half_word(vvv, j);
-                    a0[j] = fmaf(a0[j], al0, e0 * vv);
-                    a1[j] = fmaf(a1[j], al1, e1 * vv);
-                }
-            }
-            const float inv0 = 1.0f / l0;
-            const float inv1 = 1.0f / l1;
             int8_t *oq = out_q + static_cast<size_t>(t) * 2048u;
             uint16_t *od = out_d + static_cast<size_t>(t) * 64u;
-            const int h0 = warp * 2, h1 = warp * 2 + 1;
-#pragma unroll
-            for (int j = 0; j < 8; ++j)
+            for (int blk = warp; blk < 64; blk += 4)
             {
-                const int d = j * 32 + lane;
-                const float v0 = (a0[j] * inv0) * gt[h0 * 256 + d];
-                const float v1 = (a1[j] * inv1) * gt[h1 * 256 + d];
-                write_split_block_from_warp(v0, lane, oq + h0 * 256 + j * 32,
-                                            od + h0 * 8 + j);
-                write_split_block_from_warp(v1, lane, oq + h1 * 256 + j * 32,
-                                            od + h1 * 8 + j);
+                const int h = blk >> 3;
+                const int b = blk & 7;
+                const int d = b * 32 + lane;
+                const float v = sO[h * 256 + d] * gt[h * 256 + d];
+                write_split_block_from_warp(v, lane, oq + h * 256 + b * 32, od + h * 8 + b);
             }
         }
 
@@ -1108,7 +1190,7 @@ namespace lajilao::models::qwen4::kernels
                 scratch, gate_sig, T, out_q, out_d);
         }
         else
-            qsa_attention_sparse_batch_kernel<<<T, 128, 0, stream>>>(
+            qsa_attention_sparse_tc_batch_kernel<<<T, 128, 0, stream>>>(
                 q, gate_sig, ck, cv, ids, base_pos, cap, out_q, out_d, T);
         QWEN4_CHECK(cudaGetLastError(), "qsa_attention_sparse_batch launch", device);
     }

@@ -25,6 +25,7 @@
 #include <cstring>
 #include <cuda_runtime.h>
 #include <fcntl.h>
+#include <future>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -359,8 +360,12 @@ namespace lajilao::models::qwen4
         std::map<int, std::unique_ptr<BatchWorkspace>> batch_workspaces;
         std::map<int, std::unique_ptr<DeviceBuffer>> sample_scratch;
         std::map<int, std::unique_ptr<Stream>> streams;
+        std::map<int, std::unique_ptr<Stream>> copy_streams;
+        std::unique_ptr<Event> copy_done_ev[2][2];
         std::unique_ptr<PinnedHostBuffer> batch_h_stage;
         std::unique_ptr<PinnedHostBuffer> batch_ple_stage;
+        std::unique_ptr<PinnedHostBuffer> batch_h_stage_b;
+        std::unique_ptr<PinnedHostBuffer> batch_ple_stage_b;
         bool p2p = false;
         std::unique_ptr<PinnedHostBuffer> xfer_host;
         std::unique_ptr<PinnedHostBuffer> ple_stage;
@@ -1676,6 +1681,7 @@ namespace lajilao::models::qwen4
                 batch_workspaces.emplace(d, std::make_unique<BatchWorkspace>(d, opt.context));
                 sample_scratch.emplace(d, std::make_unique<DeviceBuffer>(d, 65536));
                 streams.emplace(d, std::make_unique<Stream>(d, true));
+                copy_streams.emplace(d, std::make_unique<Stream>(d, true));
                 aux_streams.emplace(d, std::make_unique<Stream>(d, true));
                 if (d == dev0 || (opt.num_gpus == 2 && d == dev1))
                 {
@@ -1700,6 +1706,10 @@ namespace lajilao::models::qwen4
                 static_cast<size_t>(kernels::kPrefillChunk) * kHidden * sizeof(float));
             batch_ple_stage = std::make_unique<PinnedHostBuffer>(
                 static_cast<size_t>(kernels::kPrefillChunk) * kPleDim * sizeof(float));
+            batch_h_stage_b = std::make_unique<PinnedHostBuffer>(
+                static_cast<size_t>(kernels::kPrefillChunk) * kHidden * sizeof(float));
+            batch_ple_stage_b = std::make_unique<PinnedHostBuffer>(
+                static_cast<size_t>(kernels::kPrefillChunk) * kPleDim * sizeof(float));
             mtp_tok_stage = std::make_unique<PinnedHostBuffer>(64 * sizeof(int32_t));
             if (tp_mode && (opt.lookup || !opt.mtp_path.empty()))
             {
@@ -1716,6 +1726,9 @@ namespace lajilao::models::qwen4
             }
             if (tp_mode)
             {
+                for (int r = 0; r < 2; ++r)
+                    for (int sl = 0; sl < 2; ++sl)
+                        copy_done_ev[r][sl] = std::make_unique<Event>(r == 0 ? dev0 : dev1);
                 tp_meta_stage = std::make_unique<PinnedHostBuffer>(16);
                 if (!tp_graph_on)
                 {
@@ -2651,17 +2664,18 @@ namespace lajilao::models::qwen4
             const int dev0 = opt.device0, dev1 = opt.device1;
             float *hstage = static_cast<float *>(batch_h_stage->data());
             float *plestage = static_cast<float *>(batch_ple_stage->data());
+            float *hstage_b = static_cast<float *>(batch_h_stage_b->data());
+            float *plestage_b = static_cast<float *>(batch_ple_stage_b->data());
             std::vector<float> ple_tmp;
             size_t done = 0;
             last_argmax = -1;
-            while (done < tokens.size())
+            auto prepare_chunk_host = [&](size_t start, int T, bool use_b, int max_threads)
             {
-                const int T = static_cast<int>(
-                    std::min<size_t>(static_cast<size_t>(kernels::kPrefillChunk), tokens.size() - done));
-                const int base_pos = pos;
+                float *hs = use_b ? hstage_b : hstage;
+                float *ps = use_b ? plestage_b : plestage;
                 auto host_row = [&](int i)
                 {
-                    const size_t g = done + static_cast<size_t>(i);
+                    const size_t g = start + static_cast<size_t>(i);
                     const int32_t token = tokens[g];
                     if (!no_ple)
                     {
@@ -2680,12 +2694,12 @@ namespace lajilao::models::qwen4
                         }
                         compute_ple_embedding_ctx(
                             token, p[0], p[1],
-                            plestage + static_cast<size_t>(i) * kPleDim);
+                            ps + static_cast<size_t>(i) * kPleDim);
                     }
-                    compute_token_embedding(token, hstage + static_cast<size_t>(i) * kHidden);
+                    compute_token_embedding(token, hs + static_cast<size_t>(i) * kHidden);
                 };
                 const int host_threads =
-                    (T >= 64) ? std::min(8, std::max(1, T / 32)) : 1;
+                    (T >= 64) ? std::min(max_threads, std::max(1, T / 32)) : 1;
                 if (host_threads <= 1)
                 {
                     for (int i = 0; i < T; ++i)
@@ -2713,6 +2727,38 @@ namespace lajilao::models::qwen4
                     for (auto &th : workers)
                         th.join();
                 }
+            };
+            const int t0 = static_cast<int>(std::min<size_t>(
+                static_cast<size_t>(kernels::kPrefillChunk), tokens.size()));
+            prepare_chunk_host(0, t0, false, 8);
+            bool chunk_use_b = false;
+            {
+                const size_t emb_bytes = static_cast<size_t>(t0) * kHidden * sizeof(float);
+                const size_t ple_bytes = static_cast<size_t>(t0) * kPleDim * sizeof(float);
+                for (int rank = 0; rank < 2; ++rank)
+                {
+                    const int dev = rank == 0 ? dev0 : dev1;
+                    BatchWorkspace &b = bws(dev);
+                    cudaStream_t s = stream(dev).get();
+                    Device(dev).set_current();
+                    QWEN4_MODEL_CHECK(
+                        cudaMemcpyAsync(b.input_h[0], hstage, emb_bytes,
+                                        cudaMemcpyHostToDevice, s),
+                        "upload batch emb", dev);
+                    if (!no_ple)
+                        QWEN4_MODEL_CHECK(
+                            cudaMemcpyAsync(b.input_ple[0], plestage, ple_bytes,
+                                            cudaMemcpyHostToDevice, s),
+                            "upload batch ple", dev);
+                }
+            }
+            while (done < tokens.size())
+            {
+                const int T = static_cast<int>(
+                    std::min<size_t>(static_cast<size_t>(kernels::kPrefillChunk), tokens.size() - done));
+                const int base_pos = pos;
+                hstage = chunk_use_b ? hstage_b : hstage;
+                plestage = chunk_use_b ? plestage_b : plestage;
                 for (int i = 0; i < T; ++i)
                 {
                     const int32_t token = tokens[done + static_cast<size_t>(i)];
@@ -2721,56 +2767,34 @@ namespace lajilao::models::qwen4
                         token_hist.erase(token_hist.begin());
                     all_tokens.push_back(token);
                 }
+                std::future<void> prefetch;
+                const int slot = chunk_use_b ? 1 : 0;
                 {
                     BatchWorkspace &b0 = bws(dev0);
                     BatchWorkspace &b1 = bws(dev1);
                     cudaStream_t s0 = stream(dev0).get();
                     cudaStream_t s1 = stream(dev1).get();
-                    const size_t emb_bytes = static_cast<size_t>(T) * kHidden * sizeof(float);
-                    const size_t ple_bytes = static_cast<size_t>(T) * kPleDim * sizeof(float);
-                    Device(dev0).set_current();
-                    QWEN4_MODEL_CHECK(
-                        cudaMemcpyAsync(b0.ple_key_buf, hstage, emb_bytes, cudaMemcpyHostToDevice,
-                                        s0),
-                        "upload batch emb", dev0);
-                    if (!no_ple)
-                        QWEN4_MODEL_CHECK(
-                            cudaMemcpyAsync(b0.ple_emb, plestage, ple_bytes,
-                                            cudaMemcpyHostToDevice, s0),
-                            "upload batch ple", dev0);
-                    if (p2p)
+                    if (done > 0)
                     {
-                        Event ev(dev0);
-                        ev.record(s0);
-                        Device(dev1).set_current();
-                        ev.wait(s1);
-                        QWEN4_MODEL_CHECK(
-                            cudaMemcpyPeerAsync(b1.ple_key_buf, dev1, b0.ple_key_buf, dev0,
-                                                emb_bytes, s1),
-                            "peer batch emb", dev1);
-                        if (!no_ple)
-                            QWEN4_MODEL_CHECK(
-                                cudaMemcpyPeerAsync(b1.ple_emb, dev1, b0.ple_emb, dev0,
-                                                    ple_bytes, s1),
-                                "peer batch ple", dev1);
+                        copy_done_ev[0][slot]->wait(s0);
+                        copy_done_ev[1][slot]->wait(s1);
                     }
-                    else
-                    {
-                        Device(dev1).set_current();
-                        QWEN4_MODEL_CHECK(
-                            cudaMemcpyAsync(b1.ple_key_buf, hstage, emb_bytes,
-                                            cudaMemcpyHostToDevice, s1),
-                            "upload batch emb1", dev1);
-                        if (!no_ple)
-                            QWEN4_MODEL_CHECK(
-                                cudaMemcpyAsync(b1.ple_emb, plestage, ple_bytes,
-                                                cudaMemcpyHostToDevice, s1),
-                                "upload batch ple1", dev1);
-                    }
+                    b0.ple_emb_cur = b0.input_ple[slot];
+                    b1.ple_emb_cur = b1.input_ple[slot];
                     Device(dev0).set_current();
-                    kernels::init_h_from_emb_batch(b0.ple_key_buf, b0.h, T, kHidden, dev0, s0);
+                    kernels::init_h_from_emb_batch(b0.input_h[slot], b0.h, T, kHidden, dev0, s0);
                     Device(dev1).set_current();
-                    kernels::init_h_from_emb_batch(b1.ple_key_buf, b1.h, T, kHidden, dev1, s1);
+                    kernels::init_h_from_emb_batch(b1.input_h[slot], b1.h, T, kHidden, dev1, s1);
+                }
+                const size_t next_done = done + static_cast<size_t>(T);
+                if (next_done < tokens.size())
+                {
+                    const int next_T = static_cast<int>(std::min<size_t>(
+                        static_cast<size_t>(kernels::kPrefillChunk), tokens.size() - next_done));
+                    const bool next_b = !chunk_use_b;
+                    prefetch = std::async(std::launch::async,
+                                          [&, next_done, next_T, next_b]
+                                          { prepare_chunk_host(next_done, next_T, next_b, 2); });
                 }
                 tp_reduce_event_idx = 0;
                 for (int l = 0; l < kLayers; ++l)
@@ -2784,6 +2808,36 @@ namespace lajilao::models::qwen4
                     batch_phase_c(l, 0, T);
                     batch_phase_c(l, 1, T);
                 }
+                if (prefetch.valid())
+                    prefetch.wait();
+                if (next_done < tokens.size())
+                {
+                    const int next_T = static_cast<int>(std::min<size_t>(
+                        static_cast<size_t>(kernels::kPrefillChunk), tokens.size() - next_done));
+                    const int next_slot = slot ^ 1;
+                    float *nh = chunk_use_b ? hstage : hstage_b;
+                    float *np = chunk_use_b ? plestage : plestage_b;
+                    const size_t emb_bytes = static_cast<size_t>(next_T) * kHidden * sizeof(float);
+                    const size_t ple_bytes = static_cast<size_t>(next_T) * kPleDim * sizeof(float);
+                    for (int rank = 0; rank < 2; ++rank)
+                    {
+                        const int dev = rank == 0 ? dev0 : dev1;
+                        BatchWorkspace &b = bws(dev);
+                        cudaStream_t cs = copy_streams.at(dev)->get();
+                        Device(dev).set_current();
+                        QWEN4_MODEL_CHECK(
+                            cudaMemcpyAsync(b.input_h[next_slot], nh, emb_bytes,
+                                            cudaMemcpyHostToDevice, cs),
+                            "prefetch batch emb", dev);
+                        if (!no_ple)
+                            QWEN4_MODEL_CHECK(
+                                cudaMemcpyAsync(b.input_ple[next_slot], np, ple_bytes,
+                                                cudaMemcpyHostToDevice, cs),
+                                "prefetch batch ple", dev);
+                        copy_done_ev[rank][next_slot]->record(cs);
+                    }
+                }
+                chunk_use_b = !chunk_use_b;
                 const bool is_last_chunk = (done + static_cast<size_t>(T) == tokens.size());
                 if (is_last_chunk && all_rows_argmax)
                 {

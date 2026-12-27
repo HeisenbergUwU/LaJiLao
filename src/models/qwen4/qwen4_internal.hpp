@@ -163,7 +163,7 @@ namespace lajilao::models::qwen4
 namespace lajilao::models::qwen4::kernels
 {
     // Batched prefill chunk size shared by TP batch kernels.
-    constexpr int kPrefillChunk = 1024;
+    constexpr int kPrefillChunk = 2048;
 } // namespace lajilao::models::qwen4::kernels
 
 // Domain-split kernel launch declarations (implementations in src/kernels/qwen4/*.cu).

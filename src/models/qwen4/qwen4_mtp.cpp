@@ -128,6 +128,7 @@ namespace lajilao::models::qwen4
 
         const uint8_t *embed_dev = nullptr;
         const uint8_t *head_weight = nullptr;
+        uint8_t *head_weight_q4 = nullptr;
         const uint8_t *experts = nullptr;
 
         // Scratch arena pointers.
@@ -425,11 +426,11 @@ namespace lajilao::models::qwen4
             }
 
             pre_norm_emb =
-                load_f32_norm(dense, idx, "pre_fc_norm_embedding.weight", 2048, 1.0f);
+                load_f32_norm(dense, idx, "pre_fc_norm_embedding.weight", 2048, 0.0f);
             pre_norm_hid =
-                load_f32_norm(dense, idx, "pre_fc_norm_hidden.weight", 8192, 1.0f);
-            q_norm = load_f32_norm(dense, idx, "self_attn.q_norm.weight", 256, 1.0f);
-            k_norm = load_f32_norm(dense, idx, "self_attn.k_norm.weight", 256, 1.0f);
+                load_f32_norm(dense, idx, "pre_fc_norm_hidden.weight", 8192, 0.0f);
+            q_norm = load_f32_norm(dense, idx, "self_attn.q_norm.weight", 256, 0.0f);
+            k_norm = load_f32_norm(dense, idx, "self_attn.k_norm.weight", 256, 0.0f);
 
             load_hc(dense, idx, "attn_hyper_connection", ahc_down_ni, ahc_up, ahc_norm, true);
             load_hc(dense, idx, "mlp_hyper_connection", mhc_down_ni, mhc_up, mhc_norm, true);
@@ -502,7 +503,8 @@ namespace lajilao::models::qwen4
                 owned.push_back(std::move(emb));
             }
 
-            // Target LM head full Q6_K weight on this device.
+            // Target LM head: Q6_K file weights converted chunk-wise into a Q4_K
+            // decode copy (the drafter's head is the hot path of every draft step).
             {
                 MappedFile model_file(model_path);
                 const gguf::ModelIndex midx =
@@ -513,19 +515,33 @@ namespace lajilao::models::qwen4
                 if (tw->type != 14 || static_cast<int>(tw->dims.size()) != 2 ||
                     tw->dims[0] != kHidden || tw->dims[1] != kVocab)
                     mtp_fail("target output.weight is not Q6_K [2048, 248320]");
-                auto hw = std::make_unique<DeviceBuffer>(device, static_cast<size_t>(tw->num_bytes));
-                Device(device).set_current();
+                const size_t q4bytes = static_cast<size_t>(kVocab) *
+                                       static_cast<size_t>(kHidden / 256) * 144u;
+                auto hq4 = std::make_unique<DeviceBuffer>(device, q4bytes + 256u);
+                const int row_nb = kHidden / 256;
+                constexpr int kRows = 8192;
+                auto q6tmp = std::make_unique<DeviceBuffer>(
+                    device, static_cast<size_t>(kRows) * row_nb * 210u);
                 const uint8_t *src = model_file.data() + midx.payload_offset + tw->offset;
-                const size_t chunk = 16u << 20;
-                for (size_t off = 0; off < static_cast<size_t>(tw->num_bytes); off += chunk)
+                Device(device).set_current();
+                for (int r = 0; r < kVocab; r += kRows)
                 {
-                    const size_t n = std::min(chunk, static_cast<size_t>(tw->num_bytes) - off);
-                    cuda_ok(cudaMemcpy(static_cast<uint8_t *>(hw->data()) + off, src + off, n,
+                    const int nr = std::min(kRows, kVocab - r);
+                    const size_t bytes = static_cast<size_t>(nr) * row_nb * 210u;
+                    cuda_ok(cudaMemcpy(q6tmp->data(),
+                                       src + static_cast<size_t>(r) * row_nb * 210u, bytes,
                                        cudaMemcpyHostToDevice),
-                            "upload head weight", device);
+                            "upload head q6 chunk", device);
+                    kernels::convert_q6k_to_q4k(
+                        q6tmp->data(),
+                        static_cast<uint8_t *>(hq4->data()) +
+                            static_cast<size_t>(r) * row_nb * 144u,
+                        kHidden, nr, device, nullptr);
                 }
-                head_weight = reinterpret_cast<const uint8_t *>(hw->data());
-                owned.push_back(std::move(hw));
+                cuda_ok(cudaDeviceSynchronize(), "MTP head q4 convert sync", device);
+                head_weight_q4 = static_cast<uint8_t *>(hq4->data());
+                head_weight = nullptr;
+                owned.push_back(std::move(hq4));
             }
 
             // Scratch arena.
@@ -636,8 +652,7 @@ namespace lajilao::models::qwen4
             const int ctx = context;
 
             embed_iq4_dequant(embed_dev, embed_row_bytes, d_tok, E, kHidden, dev, s);
-            fwht128_rows(E, Ex, 1, kHidden, dev, s);
-            rmsnorm_f32(Ex, pre_norm_emb, en, kHidden, eps, dev, s);
+            rmsnorm_f32(E, pre_norm_emb, en, kHidden, eps, dev, s);
             quantize_split_from_f32(en, en_q, en_d, kHidden, dev, s);
             gemv_q8_0(fc_embedding, en_q, en_d, e2, dev, s);
 
@@ -671,8 +686,7 @@ namespace lajilao::models::qwen4
             gemv_q8_0(shared_gu, xq_x_q, xq_x_d, shared_gu_buf, dev, s);
             gemv_q8_0_shared_down(shared_down, shared_gu_buf, shared_out, dev, s);
 
-            fwht128_rows(x, xr, 1, kHidden, dev, s);
-            quantize_split_from_f32(xr, xr_q, xr_d, kHidden, dev, s);
+            quantize_split_from_f32(x, xr_q, xr_d, kHidden, dev, s);
             mtp_moe_gate_up(experts, ids, xr_q, xr_d, gu, dev, s);
             swiglu_quantize_split_batch(gu, act_q, act_d, 8, dev, s);
             mtp_moe_down_combine(experts, ids, wts, act_q, act_d, sg, shared_out, y, dev, s);
@@ -684,11 +698,12 @@ namespace lajilao::models::qwen4
                                       s);
                 gemv_q8_0(fhc_down, xq_xn_q, xq_xn_d, lo_raw, dev, s);
                 hc_up_finalize(fhc_up, lo_raw, xn, x, xq_x_q, xq_x_d, nullptr, kHidden, dev, s);
-                fwht128_rows(x, xr, 1, kHidden, dev, s);
-                quantize_q8_1(xr, q81_head, kHidden, dev, s);
-                ::q6k::gemv_q6k_q8_1_rows_cuda(
-                    head_weight, reinterpret_cast<const ::q6k::Q8_1Block *>(q81_head),
-                    head_logits, kVocab, kHidden, 1, dev, s);
+                quantize_split_from_f32(x, xr_q, xr_d, kHidden, dev, s);
+                Q8Packed hp;
+                hp.q4 = head_weight_q4;
+                hp.K = kHidden;
+                hp.N = kVocab;
+                gemv_q8_0(hp, xr_q, xr_d, head_logits, dev, s);
                 argmax_f32(head_logits, kVocab, d_tok_out, dev, s);
             }
         }
