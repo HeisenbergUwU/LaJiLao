@@ -2,6 +2,8 @@
 # Keep only the logo assets under docs/ so README renders correctly.
 /docs/*
 !/docs/logo.png
+!/docs/demo.gif
+!/docs/demo.mp4
 /playground/
 /benchmarks/
 /build/

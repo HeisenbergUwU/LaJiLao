@@ -49,6 +49,12 @@ ctest --test-dir build --output-on-failure
   --gpus 0,1 --context 4096 --api-key "$LAJILAO_API_KEY"
 ```
 
+## Demo
+
+![Lajilao Qwen4 local chat demo](docs/demo.gif)
+
+2 × RTX 2080 Ti 22G, local Qwen4-35B-A3B, real-time screen recording with no speed-up. Full-quality clip: [docs/demo.mp4](docs/demo.mp4).
+
 ## Qwen4-35B-A3B (qwen4exp)
 
 <details>

@@ -49,6 +49,12 @@ ctest --test-dir build --output-on-failure
   --gpus 0,1 --context 4096 --api-key "$LAJILAO_API_KEY"
 ```
 
+## 演示
+
+![Lajilao Qwen4 本地对话演示](docs/demo.gif)
+
+2 × RTX 2080 Ti 22G，本地 Qwen4-35B-A3B，实时录屏无加速。完整画质：[docs/demo.mp4](docs/demo.mp4)。
+
 ## Qwen4-35B-A3B（qwen4exp）
 
 <details>

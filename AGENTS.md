@@ -192,10 +192,12 @@ Use this flow for any Qwen4/Strata performance or correctness comparison on the 
 ### Web UI
 - Default dark theme uses a **pure black (`#000`) background** with layered dark surfaces (panel/card gradients, borders, soft shadows) and restrained colored accents (cyan/violet primary accents, green/yellow/red status, colored monitor icons/pixel art, colored logo/favicon). Light theme remains available via toggle but is not the default.
 - Chat Markdown renderer supports headings, lists, blockquotes, tables, inline code, links, and fenced code blocks with a language label; preserve single line breaks for chat/poetry.
+- LaTeX math is rendered client-side to native MathML (no external CDN): inline `$...$` / `\(...\)` and display `$$...$$` / `\[...\]`, supporting fractions, roots, scripts, Greek/operators, `\left/\right`, accents, and basic matrix environments. Code blocks/inline code are never math-parsed.
 - Every fenced code block has a click-to-copy button; clipboard writes must include a non-secure-context fallback (`textarea` + `execCommand("copy")`) so copying works over LAN HTTP. Monitor detail copy uses the same fallback.
 
 ### README / model cards
 - Qwen4 and Glimmer 1.5 model cards must stay at the same level: collapsed `<details>` cards in `README.md` and `README_EN.md`, compact and factual (we document an inference engine, not a model brochure). Keep both language versions in sync.
+- README demo media lives under `docs/` (whitelisted in `.gitignore`: `docs/demo.gif` inline, `docs/demo.mp4` full-quality link); keep the GIF under GitHub's 10 MB limit and sync both README languages.
 
 ### Server tests
 - After server queue/cancel/UTF-8 changes, rebuild and run `./build/bin/lajilao_server_test` (must report `OK (N checks, 0 failures)`).
