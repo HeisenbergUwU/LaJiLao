@@ -80,7 +80,10 @@ Recommended downloads: base [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwe
 
 </details>
 
-## Glimmer 1.5 performance
+## Glimmer 1.5
+
+<details>
+<summary><b>Glimmer 1.5 model card (performance / implementation / limitations)</b></summary>
 
 2 × RTX 2080 Ti 22G, Muse-Glimmer 1.5 30B UD-Q4_K_XL + DFlash2 Q4_K, dual-GPU TP, concurrency 1.
 
@@ -90,6 +93,14 @@ Recommended downloads: base [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwe
 | DFlash2 decode (short context, high acceptance, 128 tokens) | — | ~288 tok/s | — |
 | e2e TTFT (`pp=10240`, llama.cpp TP) | 15.92 s | 9.50–9.86 s | 1.62–1.68× faster |
 | Prefill throughput (llama.cpp TP) | ~638.5 t/s | ~1039–1079 t/s | ~1.6–1.7× |
+
+### Implementation & limitations
+
+- Dual-GPU layer-split PP + P2P (pinned-host fallback); Q4_K/Q8_1 DP4A decode, Turing INT8 Tensor Core batched prefill, GQA HMMA attention, dual-GPU pipeline.
+- DFlash2 speculative decoding: target-layer taps + draft sidecar (drafter on single GPU1); fixed-prompt greedy output is token-identical to baseline/Strata.
+- Limits: interactive chat has no DFlash2; drafter is not layer-split and does not overlap asynchronously with target verify; baseline context=4096.
+
+</details>
 
 ## Friendly links
 

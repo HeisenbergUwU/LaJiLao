@@ -80,7 +80,10 @@ ctest --test-dir build --output-on-failure
 
 </details>
 
-## Glimmer 1.5 性能对比
+## Glimmer 1.5
+
+<details>
+<summary><b>Glimmer 1.5 模型卡片（性能 / 实现 / 限制）</b></summary>
 
 2 × RTX 2080 Ti 22G，Muse-Glimmer 1.5 30B UD-Q4_K_XL + DFlash2 Q4_K，双卡 TP，单并发。
 
@@ -90,6 +93,14 @@ ctest --test-dir build --output-on-failure
 | DFlash2 decode（短上下文，高接受率，128 token） | — | ~288 tok/s | — |
 | e2e TTFT（pp=10240，llama.cpp TP） | 15.92 s | 9.50–9.86 s | 快 1.62–1.68× |
 | prefill 吞吐（llama.cpp TP） | ~638.5 t/s | ~1039–1079 t/s | 约 1.6–1.7× |
+
+### 实现与限制
+
+- 双卡按层 PP + P2P（不可用时 pinned host 回退）；Q4_K/Q8_1 DP4A decode、Turing INT8 Tensor Core 批量 prefill、GQA HMMA attention、双卡流水线。
+- DFlash2 投机解码：目标层 tap + draft sidecar（drafter 单卡 GPU1）；固定 prompt 贪心输出与 baseline/Strata 逐 token 一致。
+- 限制：交互式 chat 未接 DFlash2；drafter 未做层切分、与 target verify 未异步 overlap；基准 context=4096。
+
+</details>
 
 ## 友情链接
 
