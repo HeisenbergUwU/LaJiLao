@@ -328,7 +328,8 @@ namespace lajilao::models::qwen4::kernels
                     const int warp = tid >> 5;
                     const int lane = tid & 31;
                     const int bin = 255 - tid;
-                    int hv = (tid < 256) ? hist[bin] : 0;
+                    const int hist_bin = (tid < 256) ? hist[bin] : 0;
+                    int hv = hist_bin;
                     const unsigned mask = 0xffffffffu;
 #pragma unroll
                     for (int off = 1; off < 32; off <<= 1)
@@ -355,7 +356,7 @@ namespace lajilao::models::qwen4::kernels
                     }
                     __syncthreads();
                     const int suffix_incl = hv + ((warp == 0) ? 0 : s_warp[warp - 1]);
-                    const int suffix_greater = suffix_incl - hist[bin];
+                    const int suffix_greater = suffix_incl - hist_bin;
                     if (tid < 256 && above + suffix_incl >= static_cast<int>(width) &&
                         above + suffix_greater < static_cast<int>(width))
                     {
