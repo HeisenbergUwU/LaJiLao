@@ -87,6 +87,12 @@ Directives from the user (must be preserved while iterating):
 
 When changing cross-module interfaces, update related headers and docs in sync; new modules must have a matching place in the README architecture section.
 
+### Directory layout conventions
+
+- `src/models/<model_dir>/` and `include/lajilao/models/<model_dir>/` group by model family with matching names (`src/models/<model_dir>/<model>_model.cpp`, `include/lajilao/models/<model_dir>/<model>.hpp`). Shared tokenizer stays in `src/core/tokenizer.cpp`.
+- `src/kernels/<model_dir>/` mirrors `src/models/<model_dir>/` and holds model-specific CUDA kernels only (`<model>_*.cu` / `*.cuh`); model-agnostic primitives belong in `src/core/`; every new kernel needs a numerical correctness test under `tests/`.
+- **No Markdown files inside code directories** (`src/`, `include/`, `tests/`, `web/`, etc.). Directory conventions live in this `AGENTS.md`; long-form docs belong under `docs/`.
+
 ## Build and Test
 
 > Commands below follow the CMake targets once scaffolding lands; confirm actual target names in `CMakeLists.txt` before relying on them.
@@ -158,9 +164,41 @@ Use this flow for any Qwen4/Strata performance or correctness comparison on the 
    - Keep results in `README.md`/`docs/`; do not commit temp configs, logs, weights or build artifacts.
 6. **Restore the host**
    - Confirm no Strata/benchmark processes remain and GPUs are free (`nvidia-smi`).
-   - Restart `lajilao-server` with its original model config (this host's Glimmer config:
-     `./build/bin/lajilao-server --backend glimmer --host 127.0.0.1 --port 7999 --models /tmp/opencode/models-long.json`),
+   - Restart `lajilao-server` with its original model config (this host's resident config:
+     `./build/bin/lajilao-server --backend glimmer --host :: --port 7999 --models /tmp/opencode/models-long.json --api-key-file /tmp/opencode/lajilao-api-key`),
      verify `/health`, and leave the 280W power limit in place. Never leave the server stopped.
+
+## Server / Sampling / Docs Conventions (agreed)
+
+### Request queue & cancellation
+- `lajilao-server` strictly processes **one request at a time in FIFO order** (single worker, no concurrent model execution).
+- Maximum outstanding requests = **256** (running + queued). Additional requests must fail immediately with HTTP **429** (`request queue full (max 256 outstanding requests)`).
+- Client disconnect must cancel queued or running requests promptly:
+  - queued jobs are removed so they never start and free their slot;
+  - running requests stop at the next token / prefill chunk;
+  - Qwen4 calls `reset()` and Glimmer calls `reset_sequence()` before finishing, so the next request works normally;
+  - monitor record ends as `error`, `http_status = 499`, `"client disconnected"` — never leave a stuck `decode`/`prefill` or nonzero `queued`.
+- Disconnect checks must not depend on event arrival: poll the peer socket (`peer_disconnected()`) on every wait-loop iteration (including active non-stream requests and long prefill chunk callbacks).
+
+### UTF-8 & monitor detail
+- Streaming output must split only on complete UTF-8 codepoints (`utf8_safe_prefix_len` holdback); deltas, tool fields, errors, and monitor detail strings are sanitized (`utf8_sanitize`) before JSON serialization.
+- `/api/requests?id=<id>` must never return HTTP 500 because of malformed token bytes (e.g. token splitting mid Chinese/emoji codepoint).
+
+### Qwen4 sampling defaults & API
+- Official Qwen4 defaults surfaced by server/UI: **temperature 1.0, top_p 0.95, top_k 20** (`temperature 0` = greedy).
+- OpenAI-compatible request accepts `top_k` in `[0, 1024]` (`0` disables top-k); invalid values return HTTP 400. UI exposes temperature, top-p, top-k and sends all three; values persist with conversation settings.
+- Both CPU/fallback and Qwen4 GPU sampling paths must implement the same top-k + top-p semantics.
+
+### Web UI
+- Default dark theme uses a **pure black (`#000`) background** with layered dark surfaces (panel/card gradients, borders, soft shadows) and restrained colored accents (cyan/violet primary accents, green/yellow/red status, colored monitor icons/pixel art, colored logo/favicon). Light theme remains available via toggle but is not the default.
+- Chat Markdown renderer supports headings, lists, blockquotes, tables, inline code, links, and fenced code blocks with a language label; preserve single line breaks for chat/poetry.
+- Every fenced code block has a click-to-copy button; clipboard writes must include a non-secure-context fallback (`textarea` + `execCommand("copy")`) so copying works over LAN HTTP. Monitor detail copy uses the same fallback.
+
+### README / model cards
+- Qwen4 and Glimmer 1.5 model cards must stay at the same level: collapsed `<details>` cards in `README.md` and `README_EN.md`, compact and factual (we document an inference engine, not a model brochure). Keep both language versions in sync.
+
+### Server tests
+- After server queue/cancel/UTF-8 changes, rebuild and run `./build/bin/lajilao_server_test` (must report `OK (N checks, 0 failures)`).
 
 ## Workflow for Agents
 
