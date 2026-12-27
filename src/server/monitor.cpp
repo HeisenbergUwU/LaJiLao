@@ -1,5 +1,7 @@
 #include "monitor.hpp"
 
+#include "lajilao/server/utf8.hpp"
+
 #include <algorithm>
 #include <chrono>
 
@@ -292,14 +294,14 @@ namespace lajilao::server
         json["reasoning_length"] = r.reasoning.size();
         json["response_format"] = r.stream ? "SSE stream" : "JSON";
         if (!r.error.empty())
-            json["error"] = r.error;
+            json["error"] = utf8_sanitize(r.error);
         if (detail)
         {
-            json["input"] = r.input;
-            json["reasoning"] = r.reasoning;
-            json["output"] = r.output;
-            json["request"] = r.request;
-            json["response"] = r.response;
+            json["input"] = utf8_sanitize(r.input);
+            json["reasoning"] = utf8_sanitize(r.reasoning);
+            json["output"] = utf8_sanitize(r.output);
+            json["request"] = utf8_sanitize(r.request);
+            json["response"] = utf8_sanitize(r.response);
         }
         return json;
     }

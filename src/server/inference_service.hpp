@@ -11,12 +11,14 @@
 #include "model_cache.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -76,12 +78,15 @@ namespace lajilao::server
         // Blocks until an event is available. Returns false after the stream closed
         // and all events were consumed.
         bool pop_event(GenerationEvent &out);
+        // Waits up to timeout_ms for an event. Returns false on timeout or close.
+        bool try_pop_event(GenerationEvent &out, int timeout_ms);
+        bool is_closed() const;
 
         void cancel() { cancelled_.store(true); }
         bool cancelled() const { return cancelled_.load(); }
 
     private:
-        std::mutex mutex_;
+        mutable std::mutex mutex_;
         std::condition_variable cv_;
         std::deque<GenerationEvent> events_;
         bool closed_ = false;
@@ -103,6 +108,12 @@ namespace lajilao::server
         std::string loaded_model;
         std::string default_model;
         size_t queued = 0;
+    };
+
+    class QueueFullError : public std::runtime_error
+    {
+    public:
+        explicit QueueFullError(const std::string &message) : std::runtime_error(message) {}
     };
 
     class InferenceService
@@ -130,8 +141,13 @@ namespace lajilao::server
                                                  std::string prompt_text, bool chat,
                                                  GenerationParams params);
 
+        // Cancels one request and immediately drops it from the pending FIFO queue
+        // if the worker has not started it yet.
+        void cancel(const std::shared_ptr<GenerationHandle> &handle);
         void cancel_all();
         void stop();
+
+        static constexpr size_t kMaxOutstandingRequests = 256;
 
     private:
         void run_job(std::shared_ptr<GenerationHandle> handle, std::string model_name,

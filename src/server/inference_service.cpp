@@ -1,6 +1,7 @@
 #include "inference_service.hpp"
 
 #include "lajilao/core/tokenizer.hpp"
+#include "lajilao/server/utf8.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -18,6 +19,10 @@ namespace lajilao::server
         {
             return token == eos1 || token == eos2 || token == eot;
         }
+
+        struct PrefillCancelled
+        {
+        };
     } // namespace
 
     void GenerationHandle::start()
@@ -128,13 +133,31 @@ namespace lajilao::server
 
     bool GenerationHandle::pop_event(GenerationEvent &out)
     {
+        return try_pop_event(out, -1);
+    }
+
+    bool GenerationHandle::try_pop_event(GenerationEvent &out, int timeout_ms)
+    {
         std::unique_lock<std::mutex> lock(mutex_);
-        cv_.wait(lock, [this]() { return !events_.empty() || closed_; });
+        if (events_.empty() && !closed_)
+        {
+            if (timeout_ms < 0)
+                cv_.wait(lock, [this]() { return !events_.empty() || closed_; });
+            else
+                cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                             [this]() { return !events_.empty() || closed_; });
+        }
         if (events_.empty())
             return false;
         out = std::move(events_.front());
         events_.pop_front();
         return true;
+    }
+
+    bool GenerationHandle::is_closed() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return closed_;
     }
 
     namespace
@@ -287,6 +310,10 @@ namespace lajilao::server
                                [](const std::weak_ptr<GenerationHandle> &weak)
                                { return weak.expired(); }),
                 active_handles_.end());
+            if (active_handles_.size() >= kMaxOutstandingRequests)
+                throw QueueFullError("request queue full (max " +
+                                     std::to_string(kMaxOutstandingRequests) +
+                                     " outstanding requests)");
             active_handles_.push_back(handle);
         }
         const bool queued = queue_.submit(
@@ -311,10 +338,18 @@ namespace lajilao::server
                 {
                     handle->fail("unknown inference error");
                 }
-            });
+            },
+            [handle]() { return handle->cancelled(); });
         if (!queued)
             handle->fail("inference service is stopping", 503);
         return handle;
+    }
+
+    void InferenceService::cancel(const std::shared_ptr<GenerationHandle> &handle)
+    {
+        if (handle)
+            handle->cancel();
+        queue_.remove_cancelled();
     }
 
     void InferenceService::cancel_all()
@@ -329,6 +364,7 @@ namespace lajilao::server
                 h->cancel();
         }
         active_handles_.clear();
+        queue_.remove_cancelled();
     }
 
     void InferenceService::stop() { queue_.stop(); }
@@ -437,12 +473,15 @@ namespace lajilao::server
                 size_t safe_end = flush_all
                                       ? visible.size()
                                       : stream_emit_limit(visible, params.stop, &stopped);
+                if (!flush_all)
+                    safe_end = std::min(safe_end, utf8_safe_prefix_len(visible));
                 if (safe_end < emitted.size())
                     emitted.clear();
                 if (safe_end > emitted.size())
                 {
-                    handle->push_delta(visible.substr(emitted.size(),
-                                                      safe_end - emitted.size()));
+                    const std::string chunk =
+                        visible.substr(emitted.size(), safe_end - emitted.size());
+                    handle->push_delta(utf8_sanitize(chunk));
                     emitted.assign(visible.data(), safe_end);
                 }
                 return stopped;
@@ -454,11 +493,13 @@ namespace lajilao::server
                 {
                     bool dummy = false;
                     safe_end = stream_emit_limit(r, {}, &dummy);
+                    safe_end = std::min(safe_end, utf8_safe_prefix_len(r));
                 }
                 if (safe_end > emitted_reasoning)
                 {
-                    handle->push_reasoning(
-                        r.substr(emitted_reasoning, safe_end - emitted_reasoning));
+                    const std::string chunk =
+                        r.substr(emitted_reasoning, safe_end - emitted_reasoning);
+                    handle->push_reasoning(utf8_sanitize(chunk));
                     emitted_reasoning = safe_end;
                 }
             };
@@ -496,23 +537,18 @@ namespace lajilao::server
                     if (params.include_reasoning)
                         emit_reasoning(reasoning, false);
                     bool stopped = false;
-                    const size_t limit = stream_emit_limit(content_text, params.stop, &stopped);
-                    if (stopped)
-                    {
-                        if (limit > emitted.size())
-                        {
-                            handle->push_delta(
-                                content_text.substr(emitted.size(), limit - emitted.size()));
-                            emitted.assign(content_text.data(), limit);
-                        }
-                        finish_reason = "stop";
-                        return false;
-                    }
+                    size_t limit = stream_emit_limit(content_text, params.stop, &stopped);
+                    limit = std::min(limit, utf8_safe_prefix_len(content_text));
                     if (limit > emitted.size())
                     {
-                        handle->push_delta(
-                            content_text.substr(emitted.size(), limit - emitted.size()));
+                        handle->push_delta(utf8_sanitize(
+                            content_text.substr(emitted.size(), limit - emitted.size())));
                         emitted.assign(content_text.data(), limit);
+                    }
+                    if (stopped)
+                    {
+                        finish_reason = "stop";
+                        return false;
                     }
                     return true;
                 }
@@ -545,57 +581,77 @@ namespace lajilao::server
                     const int reused = qwen4.prepare_prefix(prompt);
                     cached_tokens = reused;
                     handle->set_phase("prefill", prompt_tokens, completion_tokens, reused);
+                    bool prefill_cancelled = false;
                     if (reused < static_cast<int>(prompt.size()))
                     {
                         std::vector<int32_t> suffix(prompt.begin() + reused, prompt.end());
                         const auto on_progress = [handle, reused, prompt_tokens](int done,
                                                                                  int) {
+                            if (handle->cancelled())
+                                throw PrefillCancelled{};
                             handle->set_prefill_progress(reused + done, prompt_tokens);
                         };
-                        qwen4.prefill(suffix, true, on_progress);
+                        try
+                        {
+                            qwen4.prefill(suffix, true, on_progress);
+                        }
+                        catch (const PrefillCancelled &)
+                        {
+                            finish_reason = "cancelled";
+                            prefill_cancelled = true;
+                        }
                     }
                     else
                     {
                         handle->set_prefill_progress(prompt_tokens, prompt_tokens);
                     }
-                    auto next_token = [&]() -> int32_t
+                    if (!prefill_cancelled)
                     {
-                        if (greedy)
-                            return qwen4.last_argmax();
-                        return qwen4.sample_last(params.temperature, top_p, rng());
-                    };
-                    if (greedy && qwen4.can_spec_decode())
-                    {
-                        auto on_token = [&](int32_t token) -> bool
+                        auto next_token = [&]() -> int32_t
                         {
-                            if (handle->cancelled())
-                            {
-                                finish_reason = "cancelled";
-                                return false;
-                            }
-                            if (!process_token(token))
-                                return false;
-                            return completion_tokens < params.max_tokens;
+                            if (greedy)
+                                return qwen4.last_argmax();
+                            return qwen4.sample_last(params.temperature, top_p, rng());
                         };
-                        qwen4.decode_spec_stream(params.max_tokens + 1, on_token);
-                    }
-                    else
-                    {
-                        int32_t token = next_token();
-                        for (int generated = 0; generated < params.max_tokens; ++generated)
+                        if (greedy && qwen4.can_spec_decode())
                         {
-                            if (handle->cancelled())
+                            auto on_token = [&](int32_t token) -> bool
                             {
-                                finish_reason = "cancelled";
-                                break;
-                            }
-                            if (!process_token(token))
-                                break;
-                            if (generated + 1 >= params.max_tokens)
-                                break;
-                            qwen4.forward_token(token, true);
-                            token = next_token();
+                                if (handle->cancelled())
+                                {
+                                    finish_reason = "cancelled";
+                                    return false;
+                                }
+                                if (!process_token(token))
+                                    return false;
+                                return completion_tokens < params.max_tokens;
+                            };
+                            qwen4.decode_spec_stream(params.max_tokens + 1, on_token);
                         }
+                        else
+                        {
+                            int32_t token = next_token();
+                            for (int generated = 0; generated < params.max_tokens; ++generated)
+                            {
+                                if (handle->cancelled())
+                                {
+                                    finish_reason = "cancelled";
+                                    break;
+                                }
+                                if (!process_token(token))
+                                    break;
+                                if (generated + 1 >= params.max_tokens)
+                                    break;
+                                qwen4.forward_token(token, true);
+                                token = next_token();
+                            }
+                        }
+                    }
+                    if (finish_reason == "cancelled" || handle->cancelled())
+                    {
+                        if (finish_reason != "stop")
+                            finish_reason = "cancelled";
+                        qwen4.reset();
                     }
                 }
             }
@@ -729,6 +785,9 @@ namespace lajilao::server
                 }
             }
 
+            if (finish_reason == "cancelled" && !is_qwen4)
+                model->glimmer->reset_sequence();
+
             // Flush any remaining visible text (held-back stop prefixes / UTF-8 tail).
             if (chat)
             {
@@ -754,6 +813,10 @@ namespace lajilao::server
                 final_text = final_visible;
                 emit_safe(final_text, true);
             }
+            final_text = utf8_sanitize(final_text);
+            reasoning = utf8_sanitize(reasoning);
+            for (auto &tc : tool_calls)
+                tc.arguments = utf8_sanitize(tc.arguments);
 
             GenerationOutput output{final_text, finish_reason, completion_tokens, prompt_tokens};
             output.reasoning = reasoning;

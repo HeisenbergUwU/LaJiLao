@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -19,6 +20,7 @@ namespace lajilao::server
     public:
         using Job = std::function<void()>;
         using ErrorHandler = std::function<void(std::exception_ptr)>;
+        using CancelCheck = std::function<bool()>;
 
         SerialJobQueue() = default;
         ~SerialJobQueue() { stop(); }
@@ -58,7 +60,7 @@ namespace lajilao::server
             return running_ && !stop_requested_;
         }
 
-        bool submit(Job job, ErrorHandler on_error = {})
+        bool submit(Job job, ErrorHandler on_error = {}, CancelCheck cancelled = {})
         {
             if (!job)
                 return false;
@@ -66,7 +68,8 @@ namespace lajilao::server
                 std::lock_guard<std::mutex> lock(mu_);
                 if (!running_ || stop_requested_)
                     return false;
-                queue_.push_back(Item{std::move(job), std::move(on_error)});
+                queue_.push_back(
+                    Item{std::move(job), std::move(on_error), std::move(cancelled)});
             }
             cv_.notify_one();
             return true;
@@ -78,11 +81,26 @@ namespace lajilao::server
             return queue_.size();
         }
 
+        // Drops queued (not yet running) jobs whose cancellation predicate is true.
+        // Used when a client disconnects so waiting requests do not occupy queue slots.
+        size_t remove_cancelled()
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            const size_t before = queue_.size();
+            queue_.erase(
+                std::remove_if(queue_.begin(), queue_.end(),
+                               [](const Item &item)
+                               { return item.cancelled && item.cancelled(); }),
+                queue_.end());
+            return before - queue_.size();
+        }
+
     private:
         struct Item
         {
             Job job;
             ErrorHandler on_error;
+            CancelCheck cancelled;
         };
 
         void worker_loop()

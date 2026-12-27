@@ -8,6 +8,7 @@
 #include "lajilao/server/http.hpp"
 #include "lajilao/server/model_config.hpp"
 #include "lajilao/server/openai.hpp"
+#include "lajilao/server/utf8.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -173,16 +174,17 @@ namespace
                 delta_obj["role"] = "assistant";
             if (!delta.empty() || !first_role)
             {
+                const std::string safe_delta = lajilao::server::utf8_sanitize(delta);
                 if (reasoning)
-                    delta_obj["reasoning_content"] = delta;
+                    delta_obj["reasoning_content"] = safe_delta;
                 else
-                    delta_obj["content"] = delta;
+                    delta_obj["content"] = safe_delta;
             }
             choice["delta"] = std::move(delta_obj);
         }
         else
         {
-            choice["text"] = delta;
+            choice["text"] = lajilao::server::utf8_sanitize(delta);
         }
         if (finish_reason.empty())
             choice["finish_reason"] = nullptr;
@@ -209,9 +211,11 @@ namespace
         {
             nlohmann::json delta;
             delta["index"] = i;
-            delta["id"] = calls[i].id;
+            delta["id"] = lajilao::server::utf8_sanitize(calls[i].id);
             delta["type"] = "function";
-            delta["function"] = {{"name", calls[i].name}, {"arguments", calls[i].arguments}};
+            delta["function"] = {
+                {"name", lajilao::server::utf8_sanitize(calls[i].name)},
+                {"arguments", lajilao::server::utf8_sanitize(calls[i].arguments)}};
             deltas.push_back(std::move(delta));
         }
         nlohmann::json choice;
@@ -871,6 +875,12 @@ namespace
         {
             handle = service.submit(model_name, std::move(prompt_text), is_chat, params);
         }
+        catch (const QueueFullError &e)
+        {
+            monitor.finish(monitor_id, 429, nullptr, "", "", "", e.what());
+            w.send_error(429, e.what());
+            return;
+        }
         catch (const std::exception &e)
         {
             monitor.finish(monitor_id, 400, nullptr, "", "", "", e.what());
@@ -896,7 +906,7 @@ namespace
             if (!w.start_sse())
             {
                 monitor.finish(monitor_id, 499, nullptr, "", "", "", "client disconnected");
-                handle->cancel();
+                service.cancel(handle);
                 return;
             }
             if (is_chat)
@@ -905,15 +915,28 @@ namespace
                 if (!w.write_sse(chunk.dump()))
                 {
                     monitor.finish(monitor_id, 499, nullptr, "", "", "", "client disconnected");
-                    handle->cancel();
+                    service.cancel(handle);
                     return;
                 }
             }
             GenerationEvent ev;
             GenerationOutput out;
             bool finished = false;
-            while (handle->pop_event(ev))
+            while (true)
             {
+                if (w.peer_disconnected())
+                {
+                    service.cancel(handle);
+                    monitor.finish(monitor_id, 499, nullptr, "", "", "",
+                                   "client disconnected");
+                    return;
+                }
+                if (!handle->try_pop_event(ev, 100))
+                {
+                    if (handle->is_closed())
+                        break;
+                    continue;
+                }
                 if (ev.type == GenerationEvent::Type::Started)
                 {
                     monitor.mark_started(monitor_id);
@@ -939,8 +962,8 @@ namespace
                     if (!w.write_sse(chunk.dump()))
                     {
                         monitor.finish(monitor_id, 499, nullptr, "", "", "",
-                                       "client disconnected");
-                        handle->cancel();
+                                   "client disconnected");
+                        service.cancel(handle);
                         return;
                     }
                     continue;
@@ -956,8 +979,8 @@ namespace
                     if (!w.write_sse(chunk.dump()))
                     {
                         monitor.finish(monitor_id, 499, nullptr, "", "", "",
-                                       "client disconnected");
-                        handle->cancel();
+                                   "client disconnected");
+                        service.cancel(handle);
                         return;
                     }
                 }
@@ -969,9 +992,10 @@ namespace
                 }
                 else
                 {
-                    monitor.finish(monitor_id, ev.http_status, nullptr, "", "", "", ev.data);
+                    const std::string msg = lajilao::server::utf8_sanitize(ev.data);
+                    monitor.finish(monitor_id, ev.http_status, nullptr, "", "", "", msg);
                     nlohmann::json err;
-                    err["error"]["message"] = ev.data;
+                    err["error"]["message"] = msg;
                     err["error"]["type"] = "server_error";
                     err["error"]["status"] = ev.http_status;
                     (void)w.write_sse(err.dump());
@@ -987,6 +1011,7 @@ namespace
                         id, created, model_name, out.tool_calls);
                     if (!w.write_sse(tool_chunk.dump()))
                     {
+                        service.cancel(handle);
                         monitor.finish(monitor_id, 499, nullptr, "", "", "",
                                        "client disconnected");
                         return;
@@ -1017,8 +1042,21 @@ namespace
         std::string error_message;
         int error_status = 500;
         bool error = false;
-        while (handle->pop_event(ev))
+        while (true)
         {
+            if (w.peer_disconnected())
+            {
+                service.cancel(handle);
+                monitor.finish(monitor_id, 499, nullptr, "", "", "",
+                               "client disconnected");
+                return;
+            }
+            if (!handle->try_pop_event(ev, 100))
+            {
+                if (handle->is_closed())
+                    break;
+                continue;
+            }
             if (ev.type == GenerationEvent::Type::Started)
             {
                 monitor.mark_started(monitor_id);
@@ -1058,6 +1096,7 @@ namespace
         }
         if (error)
         {
+            error_message = lajilao::server::utf8_sanitize(error_message);
             monitor.finish(monitor_id, error_status, nullptr, "", "", "", error_message);
             w.send_error(error_status, error_message);
             return;
@@ -1082,10 +1121,12 @@ namespace
                 nlohmann::json calls = nlohmann::json::array();
                 for (const auto &tc : out.tool_calls)
                 {
-                    calls.push_back({{"id", tc.id},
-                                     {"type", "function"},
-                                     {"function",
-                                      {{"name", tc.name}, {"arguments", tc.arguments}}}});
+                    calls.push_back(
+                        {{"id", lajilao::server::utf8_sanitize(tc.id)},
+                         {"type", "function"},
+                         {"function",
+                          {{"name", lajilao::server::utf8_sanitize(tc.name)},
+                           {"arguments", lajilao::server::utf8_sanitize(tc.arguments)}}}});
                 }
                 message["tool_calls"] = std::move(calls);
             }

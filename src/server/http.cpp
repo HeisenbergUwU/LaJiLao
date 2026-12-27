@@ -273,6 +273,39 @@ namespace lajilao::http
         return true;
     }
 
+    bool ResponseWriter::peer_disconnected() const
+    {
+        if (fd_ < 0)
+            return true;
+        pollfd pfd{};
+        pfd.fd = fd_;
+        pfd.events = POLLIN;
+#ifdef POLLRDHUP
+        pfd.events |= POLLRDHUP;
+#endif
+        const int pr = ::poll(&pfd, 1, 0);
+        if (pr < 0)
+            return errno != EINTR && errno != EAGAIN;
+        if (pr == 0)
+            return false;
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+            return true;
+#ifdef POLLRDHUP
+        if (pfd.revents & POLLRDHUP)
+            return true;
+#endif
+        if (pfd.revents & POLLIN)
+        {
+            char c = 0;
+            const ssize_t n = ::recv(fd_, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+            if (n == 0)
+                return true;
+            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+                return true;
+        }
+        return false;
+    }
+
     bool ResponseWriter::end_sse()
     {
         if (!started_ || !ok_)
@@ -301,13 +334,18 @@ namespace lajilao::http
         if (running_.load())
             return;
         addrinfo hints{};
-        hints.ai_family = AF_INET;
+        hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = SOCK_STREAM;
         hints.ai_flags = AI_PASSIVE;
         addrinfo *res = nullptr;
         const std::string port_s = std::to_string(port_);
-        const int rc = ::getaddrinfo(host_.empty() ? nullptr : host_.c_str(), port_s.c_str(),
-                                     &hints, &res);
+        const std::string bind_host =
+            (host_.size() >= 2 && host_.front() == '[' && host_.back() == ']')
+                ? host_.substr(1, host_.size() - 2)
+                : host_;
+        const bool wildcard_v6 = bind_host == "::";
+        const int rc = ::getaddrinfo(bind_host.empty() ? nullptr : bind_host.c_str(),
+                                     port_s.c_str(), &hints, &res);
         if (rc != 0 || !res)
             throw std::runtime_error("http: getaddrinfo failed for " + host_ + ":" + port_s);
         int fd = -1;
@@ -318,6 +356,11 @@ namespace lajilao::http
                 continue;
             int yes = 1;
             ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+            if (ai->ai_family == AF_INET6)
+            {
+                int v6only = wildcard_v6 ? 0 : 1;
+                ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+            }
             if (::bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && ::listen(fd, 16) == 0)
                 break;
             ::close(fd);
@@ -327,10 +370,15 @@ namespace lajilao::http
         if (fd < 0)
             throw std::runtime_error("http: failed to bind " + host_ + ":" + port_s);
 
-        sockaddr_in bound{};
+        sockaddr_storage bound{};
         socklen_t blen = sizeof(bound);
         if (::getsockname(fd, reinterpret_cast<sockaddr *>(&bound), &blen) == 0)
-            port_ = ntohs(bound.sin_port);
+        {
+            if (bound.ss_family == AF_INET6)
+                port_ = ntohs(reinterpret_cast<const sockaddr_in6 *>(&bound)->sin6_port);
+            else if (bound.ss_family == AF_INET)
+                port_ = ntohs(reinterpret_cast<const sockaddr_in *>(&bound)->sin_port);
+        }
         listen_fd_ = fd;
         running_.store(true);
         accept_thread_ = std::thread(&HttpServer::accept_loop, this);
@@ -378,7 +426,7 @@ namespace lajilao::http
                 break;
             if (!(pfd.revents & POLLIN))
                 continue;
-            sockaddr_in peer{};
+            sockaddr_storage peer{};
             socklen_t plen = sizeof(peer);
             const int cfd = ::accept(listen_fd_, reinterpret_cast<sockaddr *>(&peer), &plen);
             if (cfd < 0)

@@ -55,6 +55,7 @@ namespace lajilao::http
         bool end_sse();
         bool ok() const { return ok_; }
         bool started() const { return started_; }
+        bool peer_disconnected() const;
 
     private:
         int fd_;
