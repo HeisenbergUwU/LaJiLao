@@ -1,3 +1,4 @@
+#include "cli_backends.hpp"
 #include "lajilao/models/glimmer_1_5/glimmer.hpp"
 #include "lajilao/core/tokenizer.hpp"
 
@@ -10,23 +11,16 @@
 #include <memory>
 #include <sstream>
 #include <string>
-#include <sys/stat.h>
 #include <vector>
 
 namespace
 {
-
-    const char *kDefaultModelPath = "/root/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf";
-    const char *kDefaultDflashPath = "/root/models/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf";
 
     std::string default_model_path()
     {
         if (const char *env = std::getenv("LAJILAO_GLIMMER_MODEL"))
             if (env[0] != '\0')
                 return env;
-        struct stat st{};
-        if (::stat(kDefaultModelPath, &st) == 0 && S_ISREG(st.st_mode))
-            return kDefaultModelPath;
         return {};
     }
 
@@ -35,9 +29,6 @@ namespace
         if (const char *env = std::getenv("LAJILAO_DFLASH_MODEL"))
             if (env[0] != '\0')
                 return env;
-        struct stat st{};
-        if (::stat(kDefaultDflashPath, &st) == 0 && S_ISREG(st.st_mode))
-            return kDefaultDflashPath;
         return {};
     }
 
@@ -180,7 +171,7 @@ namespace
 
 } // namespace
 
-int main(int argc, char **argv)
+int run_glimmer_cli(int argc, char **argv)
 {
     try
     {

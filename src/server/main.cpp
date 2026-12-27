@@ -4,6 +4,7 @@
 #include "system_monitor.hpp"
 #include "web_assets.hpp"
 
+#include "lajilao/server/chat_template.hpp"
 #include "lajilao/server/http.hpp"
 #include "lajilao/server/model_config.hpp"
 #include "lajilao/server/openai.hpp"
@@ -13,6 +14,7 @@
 #include <cctype>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <cuda_runtime.h>
 #include <dlfcn.h>
@@ -23,54 +25,54 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <sys/stat.h>
 #include <thread>
 #include <vector>
 
 namespace
 {
-    const char *kDefaultModelPath = "/root/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf";
-    const char *kDefaultDflashPath = "/root/models/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf";
     volatile std::sig_atomic_t g_stop = 0;
     std::atomic<uint64_t> g_request_counter{0};
 
     void handle_signal(int) { g_stop = 1; }
 
-    std::string default_model_path()
+    std::string env_value(const char *name)
     {
-        if (const char *env = std::getenv("LAJILAO_GLIMMER_MODEL"))
+        if (const char *env = std::getenv(name))
             if (env[0] != '\0')
                 return env;
-        struct stat st{};
-        if (::stat(kDefaultModelPath, &st) == 0 && S_ISREG(st.st_mode))
-            return kDefaultModelPath;
         return {};
     }
 
-    std::string default_dflash_path()
+    // Default backend is Qwen4. Model paths are never hardcoded: they come
+    // from flags or the backend-specific environment variables.
+    std::string default_model_path(const std::string &backend)
     {
-        if (const char *env = std::getenv("LAJILAO_DFLASH_MODEL"))
-            if (env[0] != '\0')
-                return env;
-        struct stat st{};
-        if (::stat(kDefaultDflashPath, &st) == 0 && S_ISREG(st.st_mode))
-            return kDefaultDflashPath;
-        return {};
+        return env_value(backend == "qwen4" ? "LAJILAO_QWEN4_MODEL" : "LAJILAO_GLIMMER_MODEL");
     }
+
+    std::string default_dflash_path() { return env_value("LAJILAO_DFLASH_MODEL"); }
+
+    std::string default_ple_path() { return env_value("LAJILAO_QWEN4_PLE"); }
 
     void usage(const char *argv0)
     {
         std::cerr << "Usage: " << argv0
                   << " [--host 127.0.0.1] [--port 8080]\n"
+                     "       [--backend qwen4|glimmer] [--model <model.gguf>] [--ple <ple.gguf>]\n"
                      "       [--models <models.json>] [--default-model <name>]\n"
-                     "       [--model <model.gguf>] [--gpus 0,1] [--split N] [--context 4096]\n"
+                     "       [--chat-template-codec auto|qwen4|glimmer]\n"
+                     "       [--gpus 0,1] [--split N] [--context 4096]\n"
                      "       [--api-key <key> | --api-key-file <path>]\n"
                      "       [--dflash [draft.gguf] | --dflash-path <draft.gguf> | --no-dflash]\n"
                      "  Pure C++17 HTTP inference server with OpenAI-compatible\n"
                      "  /health, /v1/models, /v1/completions and /v1/chat/completions.\n"
+                     "  Qwen4 is the default backend; pass --backend glimmer for Muse-Glimmer 1.5.\n"
+                     "  Qwen4 paths come from --model/--ple or LAJILAO_QWEN4_MODEL/LAJILAO_QWEN4_PLE.\n"
                      "  --models loads named models on demand, keeping one resident at a time.\n"
                      "  --model is legacy single-model mode; it cannot be combined with --models.\n"
-                     "  DFlash2 is auto-detected from LAJILAO_DFLASH_MODEL or the default draft path.\n";
+                     "  chat template codec defaults to auto feature detection; set it explicitly\n"
+                     "  when the embedded template is unrecognized for the selected backend.\n"
+                     "  DFlash2 is auto-detected from LAJILAO_DFLASH_MODEL.\n";
     }
 
     std::string make_id(const char *prefix)
@@ -103,9 +105,12 @@ namespace
     lajilao::server::ModelsConfig load_models_config(
         const std::string &models_path, const std::string &legacy_model_path,
         const std::string &default_model_override, const std::vector<int> &fallback_gpus,
-        int fallback_split, int fallback_context, const std::string &fallback_dflash)
+        int fallback_split, int fallback_context, const std::string &fallback_dflash,
+        const std::string &fallback_backend, const std::string &fallback_ple,
+        const std::string &fallback_chat_template_codec)
     {
         using namespace lajilao::server;
+        ModelsConfig config;
         if (!models_path.empty())
         {
             if (!legacy_model_path.empty())
@@ -123,17 +128,35 @@ namespace
                 throw std::runtime_error("failed to parse models config '" + models_path +
                                          "': " + e.what());
             }
-            return parse_models_config(root, fallback_gpus, fallback_split, fallback_context,
-                                       default_model_override, fallback_dflash);
+            config = parse_models_config(root, fallback_gpus, fallback_split, fallback_context,
+                                         default_model_override, fallback_dflash,
+                                         fallback_backend, fallback_ple,
+                                         fallback_chat_template_codec);
         }
-        if (!default_model_override.empty())
-            throw std::runtime_error("--default-model requires --models");
-        const std::string path = legacy_model_path.empty() ? default_model_path() : legacy_model_path;
-        if (path.empty())
-            throw std::runtime_error(
-                "no model found: pass --model or --models, or set LAJILAO_GLIMMER_MODEL");
-        return single_model_config(path, fallback_gpus, fallback_split, fallback_context,
-                                   fallback_dflash);
+        else
+        {
+            if (!default_model_override.empty())
+                throw std::runtime_error("--default-model requires --models");
+            const std::string path = legacy_model_path.empty()
+                                         ? default_model_path(fallback_backend)
+                                         : legacy_model_path;
+            if (path.empty())
+                throw std::runtime_error(
+                    "no model found: pass --model or --models, or set " +
+                    std::string(fallback_backend == "qwen4" ? "LAJILAO_QWEN4_MODEL"
+                                                            : "LAJILAO_GLIMMER_MODEL"));
+            config = single_model_config(path, fallback_gpus, fallback_split, fallback_context,
+                                         fallback_dflash, fallback_ple, fallback_backend,
+                                         fallback_chat_template_codec);
+        }
+        for (const auto &model : config.models)
+        {
+            if (model.backend == "qwen4" && model.ple.empty())
+                throw std::runtime_error("model '" + model.name +
+                                         "': Qwen4 requires --ple, models JSON 'ple', or "
+                                         "LAJILAO_QWEN4_PLE");
+        }
+        return config;
     }
 
     nlohmann::json make_sse_chunk(bool chat, const std::string &id, long long created,
@@ -213,6 +236,16 @@ namespace
         nvmlReturn_t (*utilization)(nvmlDevice_t, nvmlUtilization_t *) = nullptr;
         nvmlReturn_t (*temperature)(nvmlDevice_t, nvmlTemperatureSensors_t, unsigned int *) = nullptr;
         nvmlReturn_t (*power)(nvmlDevice_t, unsigned int *) = nullptr;
+        nvmlReturn_t (*pcie_gen)(nvmlDevice_t, unsigned int *) = nullptr;
+        nvmlReturn_t (*pcie_width)(nvmlDevice_t, unsigned int *) = nullptr;
+        nvmlReturn_t (*max_pcie_gen)(nvmlDevice_t, unsigned int *) = nullptr;
+        nvmlReturn_t (*max_pcie_width)(nvmlDevice_t, unsigned int *) = nullptr;
+        nvmlReturn_t (*p2p_status)(nvmlDevice_t, nvmlDevice_t, nvmlGpuP2PCapsIndex_t,
+                                   nvmlGpuP2PStatus_t *) = nullptr;
+        nvmlReturn_t (*topo_ancestor)(nvmlDevice_t, nvmlDevice_t,
+                                      nvmlGpuTopologyLevel_t *) = nullptr;
+        nvmlReturn_t (*nvlink_state)(nvmlDevice_t, unsigned int, nvmlEnableState_t *) = nullptr;
+        nvmlReturn_t (*nvlink_remote_pci)(nvmlDevice_t, unsigned int, nvmlPciInfo_t *) = nullptr;
     };
 
     NvmlApi &nvml_api()
@@ -234,6 +267,22 @@ namespace
             out.temperature =
                 reinterpret_cast<decltype(out.temperature)>(sym("nvmlDeviceGetTemperature"));
             out.power = reinterpret_cast<decltype(out.power)>(sym("nvmlDeviceGetPowerUsage"));
+            out.pcie_gen = reinterpret_cast<decltype(out.pcie_gen)>(
+                sym("nvmlDeviceGetCurrPcieLinkGeneration"));
+            out.pcie_width = reinterpret_cast<decltype(out.pcie_width)>(
+                sym("nvmlDeviceGetCurrPcieLinkWidth"));
+            out.max_pcie_gen = reinterpret_cast<decltype(out.max_pcie_gen)>(
+                sym("nvmlDeviceGetMaxPcieLinkGeneration"));
+            out.max_pcie_width = reinterpret_cast<decltype(out.max_pcie_width)>(
+                sym("nvmlDeviceGetMaxPcieLinkWidth"));
+            out.p2p_status =
+                reinterpret_cast<decltype(out.p2p_status)>(sym("nvmlDeviceGetP2PStatus"));
+            out.topo_ancestor = reinterpret_cast<decltype(out.topo_ancestor)>(
+                sym("nvmlDeviceGetTopologyCommonAncestor"));
+            out.nvlink_state =
+                reinterpret_cast<decltype(out.nvlink_state)>(sym("nvmlDeviceGetNvLinkState"));
+            out.nvlink_remote_pci = reinterpret_cast<decltype(out.nvlink_remote_pci)>(
+                sym("nvmlDeviceGetNvLinkRemotePciInfo_v2"));
             if (!out.init || !out.device_count || !out.handle_by_index || !out.utilization ||
                 !out.temperature || !out.power || out.init() != NVML_SUCCESS)
                 return NvmlApi{};
@@ -271,6 +320,14 @@ namespace
             gpu["total_mb"] = static_cast<double>(total_bytes) / (1024.0 * 1024.0);
             gpu["free_mb"] = static_cast<double>(free_bytes) / (1024.0 * 1024.0);
             gpu["used_mb"] = static_cast<double>(total_bytes - free_bytes) / (1024.0 * 1024.0);
+            {
+                char bus_id[32] = {};
+                std::snprintf(bus_id, sizeof(bus_id), "%08x:%02x:%02x.0",
+                              static_cast<unsigned>(prop.pciDomainID) & 0xffffffffu,
+                              static_cast<unsigned>(prop.pciBusID),
+                              static_cast<unsigned>(prop.pciDeviceID));
+                gpu["pci_bus_id"] = bus_id;
+            }
             if (nvml.ok)
             {
                 nvmlDevice_t handle = nullptr;
@@ -289,9 +346,142 @@ namespace
                     unsigned int power_mw = 0;
                     if (nvml.power(handle, &power_mw) == NVML_SUCCESS)
                         gpu["power_w"] = static_cast<double>(power_mw) / 1000.0;
+                    unsigned int link_val = 0;
+                    if (nvml.pcie_gen && nvml.pcie_gen(handle, &link_val) == NVML_SUCCESS)
+                        gpu["pcie_gen"] = link_val;
+                    if (nvml.pcie_width && nvml.pcie_width(handle, &link_val) == NVML_SUCCESS)
+                        gpu["pcie_width"] = link_val;
+                    if (nvml.max_pcie_gen &&
+                        nvml.max_pcie_gen(handle, &link_val) == NVML_SUCCESS)
+                        gpu["pcie_gen_max"] = link_val;
+                    if (nvml.max_pcie_width &&
+                        nvml.max_pcie_width(handle, &link_val) == NVML_SUCCESS)
+                        gpu["pcie_width_max"] = link_val;
                 }
             }
             out.push_back(std::move(gpu));
+        }
+        return out;
+    }
+
+    nlohmann::json collect_gpu_topology()
+    {
+        nlohmann::json out = {{"links", nlohmann::json::array()}};
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess)
+        {
+            (void)cudaGetLastError();
+            return out;
+        }
+        NvmlApi &nvml = nvml_api();
+        if (!nvml.ok || count < 2)
+            return out;
+        std::vector<nvmlDevice_t> handles(static_cast<size_t>(count), nullptr);
+        std::vector<std::string> bus_ids(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i)
+        {
+            cudaDeviceProp prop{};
+            if (cudaSetDevice(i) != cudaSuccess || cudaGetDeviceProperties(&prop, i) != cudaSuccess)
+            {
+                (void)cudaGetLastError();
+            }
+            else
+            {
+                char bus_id[32] = {};
+                std::snprintf(bus_id, sizeof(bus_id), "%08x:%02x:%02x.0",
+                              static_cast<unsigned>(prop.pciDomainID) & 0xffffffffu,
+                              static_cast<unsigned>(prop.pciBusID),
+                              static_cast<unsigned>(prop.pciDeviceID));
+                bus_ids[static_cast<size_t>(i)] = bus_id;
+            }
+            if (nvml.handle_by_index(static_cast<unsigned>(i), &handles[static_cast<size_t>(i)]) !=
+                NVML_SUCCESS)
+                handles[static_cast<size_t>(i)] = nullptr;
+        }
+        auto link_name = [](nvmlGpuTopologyLevel_t level) -> std::string
+        {
+            switch (level)
+            {
+            case NVML_TOPOLOGY_SINGLE:
+                return "PIX";
+            case NVML_TOPOLOGY_MULTIPLE:
+                return "PXB";
+            case NVML_TOPOLOGY_HOSTBRIDGE:
+                return "PHB";
+            case NVML_TOPOLOGY_NODE:
+                return "NODE";
+            case NVML_TOPOLOGY_SYSTEM:
+                return "SYS";
+            default:
+                return "PCIE";
+            }
+        };
+        for (int i = 0; i < count; ++i)
+        {
+            for (int j = i + 1; j < count; ++j)
+            {
+                if (!handles[static_cast<size_t>(i)] || !handles[static_cast<size_t>(j)])
+                    continue;
+                nlohmann::json link;
+                link["a"] = i;
+                link["b"] = j;
+                int nvlinks = 0;
+                if (nvml.nvlink_state && nvml.nvlink_remote_pci &&
+                    !bus_ids[static_cast<size_t>(j)].empty())
+                {
+                    for (unsigned l = 0; l < NVML_NVLINK_MAX_LINKS; ++l)
+                    {
+                        nvmlEnableState_t state = NVML_FEATURE_DISABLED;
+                        if (nvml.nvlink_state(handles[static_cast<size_t>(i)], l, &state) !=
+                                NVML_SUCCESS ||
+                            state != NVML_FEATURE_ENABLED)
+                            continue;
+                        nvmlPciInfo_t info{};
+                        if (nvml.nvlink_remote_pci(handles[static_cast<size_t>(i)], l, &info) ==
+                                NVML_SUCCESS &&
+                            bus_ids[static_cast<size_t>(j)] == info.busId)
+                            ++nvlinks;
+                    }
+                }
+                if (nvlinks > 0)
+                {
+                    link["type"] = "NV" + std::to_string(nvlinks);
+                    link["nvlink_count"] = nvlinks;
+                }
+                else if (nvml.topo_ancestor)
+                {
+                    nvmlGpuTopologyLevel_t level = NVML_TOPOLOGY_SYSTEM;
+                    if (nvml.topo_ancestor(handles[static_cast<size_t>(i)],
+                                           handles[static_cast<size_t>(j)],
+                                           &level) == NVML_SUCCESS)
+                        link["type"] = link_name(level);
+                    else
+                        link["type"] = "PCIE";
+                }
+                else
+                {
+                    link["type"] = "PCIE";
+                }
+                if (nvml.p2p_status)
+                {
+                    auto p2p_ok = [&](nvmlGpuP2PCapsIndex_t index) -> bool
+                    {
+                        nvmlGpuP2PStatus_t status = NVML_P2P_STATUS_UNKNOWN;
+                        return nvml.p2p_status(handles[static_cast<size_t>(i)],
+                                               handles[static_cast<size_t>(j)], index,
+                                               &status) == NVML_SUCCESS &&
+                               status == NVML_P2P_STATUS_OK;
+                    };
+                    const bool read = p2p_ok(NVML_P2P_CAPS_INDEX_READ);
+                    const bool write = p2p_ok(NVML_P2P_CAPS_INDEX_WRITE);
+                    const bool nvlink_p2p = p2p_ok(NVML_P2P_CAPS_INDEX_NVLINK);
+                    link["p2p_read"] = read;
+                    link["p2p_write"] = write;
+                    link["p2p_nvlink"] = nvlink_p2p;
+                    link["p2p"] = read && write;
+                }
+                out["links"].push_back(std::move(link));
+            }
         }
         return out;
     }
@@ -411,15 +601,22 @@ namespace
             return;
         }
 
-        if (req.path == "/favicon.svg" || req.path == "/logo.svg")
+        if (req.path == "/favicon.png" || req.path == "/logo.png" ||
+            req.path == "/favicon.svg" || req.path == "/logo.svg")
         {
             if (req.method != "GET")
             {
                 w.send_error(405, "method not allowed");
                 return;
             }
-            (void)w.send_content(200, "image/svg+xml; charset=utf-8",
-                                 lajilao::server::logo::svg());
+            const bool favicon = req.path.rfind("/favicon.", 0) == 0;
+            const unsigned char *data = favicon ? lajilao::server::logo::favicon_png()
+                                                : lajilao::server::logo::png();
+            const std::size_t size = favicon ? lajilao::server::logo::favicon_png_size()
+                                             : lajilao::server::logo::png_size();
+            (void)w.send_content(
+                200, "image/png",
+                std::string(reinterpret_cast<const char *>(data), size));
             return;
         }
 
@@ -490,6 +687,7 @@ namespace
             out["inference"] = std::move(inference);
             out["system"] = sysmon.snapshot();
             out["gpus"] = collect_gpu_info();
+            out["gpu_topology"] = collect_gpu_topology();
             w.send_json(200, out.dump());
             return;
         }
@@ -611,30 +809,44 @@ namespace
             {
                 const auto messages = parse_chat_messages(body);
                 const auto tools = parse_tools(body);
-                const int strength = parse_reasoning_effort(body);
-                params.include_reasoning = strength > 0;
+                const int requested_strength = parse_reasoning_effort(body);
+                const ChatTemplateCodec codec = service.chat_template_codec(model_name);
                 params.tools = tools;
-                // Merge the caller's leading system/developer message with the
-                // Muse system prompt and tool definitions, matching the GGUF
-                // chat template (one system block).
-                std::string instructions;
-                size_t first_message = 0;
-                if (!messages.empty() &&
-                    (messages[0].role == "system" || messages[0].role == "developer"))
+                if (codec == ChatTemplateCodec::Qwen4)
                 {
-                    instructions = messages[0].content;
-                    first_message = 1;
+                    const bool explicit_effort =
+                        body.contains("reasoning_effort") &&
+                        !body.at("reasoning_effort").is_null();
+                    const int strength = explicit_effort ? requested_strength : 256;
+                    params.include_reasoning = strength > 0;
+                    prompt_text = render_qwen4_chat_prompt(messages, strength, tools);
                 }
-                std::vector<ChatMessage> prompt_messages;
-                prompt_messages.reserve(messages.size() + 1);
-                ChatMessage system_msg;
-                system_msg.role = "system";
-                system_msg.content = muse_system_prompt(strength, tools, instructions);
-                prompt_messages.push_back(std::move(system_msg));
-                prompt_messages.insert(prompt_messages.end(),
-                                       messages.begin() + static_cast<long>(first_message),
-                                       messages.end());
-                prompt_text = render_chat_prompt(prompt_messages);
+                else
+                {
+                    const int strength = requested_strength;
+                    params.include_reasoning = strength > 0;
+                    // Merge the caller's leading system/developer message with the
+                    // Muse system prompt and tool definitions, matching the GGUF
+                    // chat template (one system block).
+                    std::string instructions;
+                    size_t first_message = 0;
+                    if (!messages.empty() &&
+                        (messages[0].role == "system" || messages[0].role == "developer"))
+                    {
+                        instructions = messages[0].content;
+                        first_message = 1;
+                    }
+                    std::vector<ChatMessage> prompt_messages;
+                    prompt_messages.reserve(messages.size() + 1);
+                    ChatMessage system_msg;
+                    system_msg.role = "system";
+                    system_msg.content = muse_system_prompt(strength, tools, instructions);
+                    prompt_messages.push_back(std::move(system_msg));
+                    prompt_messages.insert(prompt_messages.end(),
+                                           messages.begin() + static_cast<long>(first_message),
+                                           messages.end());
+                    prompt_text = render_chat_prompt(prompt_messages);
+                }
             }
             else
             {
@@ -709,7 +921,14 @@ namespace
                 }
                 if (ev.type == GenerationEvent::Type::Phase)
                 {
-                    monitor.set_phase(monitor_id, ev.phase, ev.prompt_tokens, ev.completion_tokens);
+                    monitor.set_phase(monitor_id, ev.phase, ev.prompt_tokens, ev.completion_tokens,
+                                      ev.prefill_done_tokens);
+                    continue;
+                }
+                if (ev.type == GenerationEvent::Type::PrefillProgress)
+                {
+                    monitor.set_prefill_progress(monitor_id, ev.prefill_done_tokens,
+                                                 ev.prefill_total_tokens, ev.prefill_baseline);
                     continue;
                 }
                 if (ev.type == GenerationEvent::Type::Reasoning)
@@ -807,7 +1026,14 @@ namespace
             }
             if (ev.type == GenerationEvent::Type::Phase)
             {
-                monitor.set_phase(monitor_id, ev.phase, ev.prompt_tokens, ev.completion_tokens);
+                monitor.set_phase(monitor_id, ev.phase, ev.prompt_tokens, ev.completion_tokens,
+                                  ev.prefill_done_tokens);
+                continue;
+            }
+            if (ev.type == GenerationEvent::Type::PrefillProgress)
+            {
+                monitor.set_prefill_progress(monitor_id, ev.prefill_done_tokens,
+                                             ev.prefill_total_tokens, ev.prefill_baseline);
                 continue;
             }
             if (ev.type == GenerationEvent::Type::Done)
@@ -898,6 +1124,9 @@ int main(int argc, char **argv)
         int split = -1;
         int context = 4096;
         std::string dflash_path = default_dflash_path();
+        std::string backend = "qwen4";
+        std::string ple_path = default_ple_path();
+        std::string chat_template_codec = "auto";
         std::string api_key_arg;
         std::string api_key_file_arg;
         for (int i = 1; i < argc; ++i)
@@ -915,6 +1144,12 @@ int main(int argc, char **argv)
                 port = std::stoi(need(arg));
             else if (arg == "--model")
                 legacy_model_path = need(arg);
+            else if (arg == "--backend")
+                backend = need(arg);
+            else if (arg == "--ple")
+                ple_path = need(arg);
+            else if (arg == "--chat-template-codec")
+                chat_template_codec = need(arg);
             else if (arg == "--models")
                 models_path = need(arg);
             else if (arg == "--default-model")
@@ -951,6 +1186,8 @@ int main(int argc, char **argv)
                 throw std::runtime_error("unknown argument: " + arg);
             }
         }
+        if (backend != "qwen4" && backend != "glimmer")
+            throw std::runtime_error("--backend must be qwen4 or glimmer");
         if (port < 0 || port > 65535)
             throw std::runtime_error("--port must be in [0, 65535]");
         if (context <= 0)
@@ -996,7 +1233,8 @@ int main(int argc, char **argv)
         {
             models_config = load_models_config(models_path, legacy_model_path,
                                                default_model_override, devs, split, context,
-                                               dflash_path);
+                                               dflash_path, backend, ple_path,
+                                               chat_template_codec);
         }
         catch (const std::exception &)
         {
@@ -1008,13 +1246,15 @@ int main(int argc, char **argv)
         const long long started_at = now_epoch_seconds();
         lajilao::server::MonitorStore monitor;
         lajilao::server::SystemMonitor sysmon;
+        int bound_port = port;
         lajilao::http::HttpServer server(
             host, static_cast<uint16_t>(port),
             [&](const lajilao::http::HttpRequest &req,
                 lajilao::http::ResponseWriter &w)
-            { handle_request(req, w, service, started_at, monitor, sysmon, host, port,
+            { handle_request(req, w, service, started_at, monitor, sysmon, host, bound_port,
                              api_keys); });
         server.start();
+        bound_port = server.port();
 
         std::signal(SIGINT, handle_signal);
         std::signal(SIGTERM, handle_signal);

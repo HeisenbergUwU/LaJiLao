@@ -1,3 +1,6 @@
+// Dependency: glimmer_dflash.cpp -> glimmer_internal.hpp + glimmer_dflash_io.cpp
+//                               -> src/kernels/glimmer_1_5/glimmer_dflash.cu
+// Called by glimmer_model.cpp when DFlash2 is enabled.
 // 优化版 DFlash2 草稿模型加载与前向实现（GGUF/GGML 兼容）。
 // DFlash2 drafter loading and forward implementation for the optimized model
 // (GGUF/GGML-compatible).

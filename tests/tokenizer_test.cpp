@@ -301,9 +301,7 @@ namespace
     void test_real_model_if_present()
     {
         const char *env_path = std::getenv("LAJILAO_GLIMMER_MODEL");
-        const std::string path = (env_path && env_path[0])
-                                     ? std::string(env_path)
-                                     : std::string("/root/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf");
+        const std::string path = (env_path && env_path[0]) ? std::string(env_path) : std::string();
         if (!file_exists(path.c_str()))
         {
             std::cout << "SKIP real-model tokenizer tests (model not found: " << path << ")\n";

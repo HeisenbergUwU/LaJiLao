@@ -6,6 +6,19 @@ This file is for AI coding agents and human contributors working in the lajilao 
 
 Lajilao is a pure C++/CUDA local LLM inference engine and application suite for **2 × RTX 2080 Ti 22G (Turing, `sm_75`, 22GB VRAM each)**, including an inference runtime, dual-GPU tensor parallelism, an OpenAI-compatible server, and a CLI app.
 
+## Default Startup: Qwen4
+
+- `lajilao` 和 `lajilao-server` **默认启动都走 Qwen4**（默认 `--backend qwen4`）。
+- 模型路径不得硬编码，启动时通过参数或环境变量提供：
+  - `--model <trunk40.gguf>` / `--ple <ple-shard.gguf>`
+  - 或 `LAJILAO_QWEN4_MODEL` / `LAJILAO_QWEN4_PLE`
+- Glimmer 1.5 仅在显式选择时启用：
+  - CLI：`lajilao --backend glimmer ...` 或 `lajilao glimmer ...`
+  - Server：`lajilao-server --backend glimmer ...`，或 models JSON 中写 `"backend": "glimmer"`
+- `lajilao-qwen4` 保留为等价于 `lajilao --backend qwen4` 的独立入口。
+- Qwen4 性能/基准测试的固定入口仍是 `lajilao-qwen4` 或 `lajilao`（默认均为 Qwen4）；
+  `lajilao_qwen4_test` 需要先设置 `LAJILAO_QWEN4_MODEL` / `LAJILAO_QWEN4_PLE`，缺失时 SKIP。
+
 ## Hard Constraints (Violations Are Bugs)
 
 1. **Only `sm_75`-available features are allowed.** Do not introduce instructions/APIs requiring `sm_80+`, such as:
@@ -19,6 +32,32 @@ Lajilao is a pure C++/CUDA local LLM inference engine and application suite for 
 5. **No Python at runtime**: the engine and binaries under `src/` must not depend on a Python interpreter; offline scripts under `tools/` are exempt.
 6. **Bounded host memory**: prefer `mmap` or chunked loading and upload for weights; never copy an entire model into host memory at once.
 7. **Never commit weights, model files, or build artifacts** to the repository.
+
+## Active Goal: Qwen4 Optimization (2026-12-25)
+
+**Primary target**: make the local Qwen4-35B-A3B engine decisively faster than Strata v0.2.42
+on this 2×RTX 2080 Ti 22G (`sm_75`, 280W) host, starting from the measured baseline
+(TP decode ~130 tok/s vs Strata MTP ~136–138 tok/s; long prefill still 10–33× slower).
+
+Directives from the user (must be preserved while iterating):
+
+1. **TP is the main path, and we have NVLink.** Split each layer's computation evenly across
+   both GPUs and overlap them over P2P/NVLink. Eliminate per-layer load imbalance and spin-wait
+   bubbles (the previous expert-ID 128/128 split made MoE work depend on routing; prefer
+   intra-expert width/chunk splitting so both ranks always do equal work). Minimize cross-GPU
+   synchronization points, fences, and small launch bubbles; keep allreduce fused with residual
+   update/RMSNorm/quantization where possible.
+2. **PP (layer-split) must also improve.** It is currently too slow with stalls/bubbles; add
+   graph capture / persistent cross-GPU handoff, remove redundant per-layer kernels and
+   per-token copies, and reuse the same bandwidth/fusion wins. PP remains the fallback when P2P
+   is unavailable (`QWEN4_LAYER_SPLIT=1`), but should not regress and should get faster.
+3. **Iterate in rounds.** Each completed new code version is one iteration round; run the fixed
+   correctness test + benchmark after every round, keep before/after numbers, and do not stop
+   early. Correctness gate: fixed prompt `760,6511,314,9338,369` must keep matching Strata's
+   stable prefix; document any near-tie greedy divergence instead of hiding it.
+4. **Hardware/benchmark discipline** follows the Qwen4 vs Strata Benchmark Procedure below:
+   sm_75 only, 22GB/card, explicit devices, 280W power limit, stop `lajilao-server` only while
+   benchmarking and restore it afterwards, never commit weights/build artifacts/temp files.
 
 ## Coding Conventions
 
@@ -78,6 +117,50 @@ Testing requirements:
 - Prioritize decode-phase hotspots: GEMM, attention, RMSNorm/RoPE, sampling, and kernel launch overhead.
 - On dual GPUs, watch communication share: try fusing or reducing small-message AllReduce syncs; never let the host fallback become the hot path.
 - Prefer fused dequant+GEMM for quantized compute; avoid materializing intermediate FP16 weights, which wastes VRAM and bandwidth.
+
+## Qwen4 vs Strata Benchmark Procedure
+
+Use this flow for any Qwen4/Strata performance or correctness comparison on the 2×2080 Ti host:
+
+1. **Prepare the host**
+   - Check GPU clock/power state and keep both cards at the 280W limit:
+     `nvidia-smi -i 0 -pl 280`, `nvidia-smi -i 1 -pl 280`.
+   - Stop the resident `lajilao-server` before benchmarking (it holds ~25GB VRAM), but remember its
+     exact command/config so it can be restored afterwards. Do not leave the server stopped.
+   - Never use `pkill -f <pattern>` when the pattern also appears in the current shell command: it
+     kills the shell itself. Record server PIDs in `/tmp/*.pid` files and kill by PID.
+2. **Build and run correctness first**
+   - `cmake --build build --target lajilao lajilao-qwen4 lajilao_qwen4_test -j 6`
+   - `LAJILAO_QWEN4_MODEL=<trunk40.gguf> LAJILAO_QWEN4_PLE=<ple-shard.gguf> ./build/bin/lajilao_qwen4_test`
+     must print `PASS` (or explicitly `SKIP` if model/GPUs absent or env paths unset).
+   - Builds must keep `-DCMAKE_CUDA_ARCHITECTURES=75`.
+3. **Measure local Qwen4**
+   - Fixed prompt token ids: `760,6511,314,9338,369` ("The capital of France is").
+   - Run 3 times with `--no-ple-preload --quiet --benchmark`, discard the first (cold) run, record
+     prefill ms, decode tok/s, per-card peak VRAM (`nvidia-smi --query-gpu=memory.used`) and model
+     load time.
+   - Also record longer prompts (e.g. 256/1024 tokens) to expose prefill/context gaps.
+   - Verify repeat-run token output is deterministic (md5 of generated token line).
+4. **Measure Strata (same machine, same model)**
+   - Baselines: `/tmp/strata_q4_2gpu.json` (no MTP sidecar) and `/tmp/strata_q4_2gpu_mtp.json`
+     (`--mtp .../mtp-rt --spec 3 --spec-min-p 0.5`).
+   - Start from `~/strata`:
+     `PYTHONPATH=terminal nohup python3 terminal/serve/server.py --engine strata --config <json> --port <8091|8092> --host 127.0.0.1 > /tmp/<log> 2>&1 & echo $! > /tmp/<pid>`
+   - Wait for `GET /health` to report `"loaded": true` (usually 30–35s), then send
+     `/v1/completions` with `temperature=0`, `top_p=1`, discard one warmup request, record HTTP wall
+     time and the engine log `done: N tokens ... (X tok/s)` for 64/128 tokens. Prefill is measured
+     with `max_tokens=1` (or compare prefill time separately).
+   - Measure peak VRAM while the server is loaded; stop it with `kill -TERM $(cat /tmp/<pid>)`.
+5. **Compare fairly and record honestly**
+   - Report engine decode throughput, end-to-end/HTTP time, prefill, load time, per-card VRAM, and
+     feature gaps (context limit, batched prefill, MTP, server API) in the same table.
+   - Note token divergences explicitly; near-tie greedy tokens can flip from accumulation order.
+   - Keep results in `README.md`/`docs/`; do not commit temp configs, logs, weights or build artifacts.
+6. **Restore the host**
+   - Confirm no Strata/benchmark processes remain and GPUs are free (`nvidia-smi`).
+   - Restart `lajilao-server` with its original model config (this host's Glimmer config:
+     `./build/bin/lajilao-server --backend glimmer --host 127.0.0.1 --port 7999 --models /tmp/opencode/models-long.json`),
+     verify `/health`, and leave the 280W power limit in place. Never leave the server stopped.
 
 ## Workflow for Agents
 

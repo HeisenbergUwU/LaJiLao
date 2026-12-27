@@ -1,6 +1,9 @@
 #pragma once
 
+#include "lajilao/core/tokenizer.hpp"
 #include "lajilao/models/glimmer_1_5/glimmer.hpp"
+#include "lajilao/models/qwen4/qwen4.hpp"
+#include "lajilao/server/chat_template.hpp"
 #include "lajilao/server/job_queue.hpp"
 #include "lajilao/server/model_config.hpp"
 #include "lajilao/server/openai.hpp"
@@ -15,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace lajilao::server
@@ -37,6 +41,7 @@ namespace lajilao::server
         {
             Started,
             Phase,
+            PrefillProgress,
             Reasoning,
             Delta,
             Done,
@@ -47,6 +52,9 @@ namespace lajilao::server
         std::string phase;
         int prompt_tokens = 0;
         int completion_tokens = 0;
+        int prefill_done_tokens = -1;
+        int prefill_total_tokens = 0;
+        bool prefill_baseline = false;
         GenerationOutput output;
         int http_status = 500;
     };
@@ -57,7 +65,9 @@ namespace lajilao::server
     {
     public:
         void start();
-        void set_phase(std::string phase, int prompt_tokens = 0, int completion_tokens = 0);
+        void set_phase(std::string phase, int prompt_tokens = 0, int completion_tokens = 0,
+                       int prefill_done_tokens = -1);
+        void set_prefill_progress(int done_tokens, int total_tokens, bool baseline = false);
         void push_reasoning(std::string delta);
         void push_delta(std::string delta);
         void finish(GenerationOutput output);
@@ -76,6 +86,16 @@ namespace lajilao::server
         std::deque<GenerationEvent> events_;
         bool closed_ = false;
         std::atomic<bool> cancelled_{false};
+    };
+
+    // One resident model. Plain holder: exactly one backend pointer is non-null;
+    // no virtual interface or shared chat abstraction is layered on top.
+    struct ServerModel
+    {
+        std::string backend;
+        std::unique_ptr<models::glimmer_1_5::GlimmerModel> glimmer;
+        std::unique_ptr<models::qwen4::Model> qwen4;
+        std::unique_ptr<Tokenizer> qwen4_tokenizer;
     };
 
     struct ServiceStatus
@@ -97,6 +117,9 @@ namespace lajilao::server
         bool has_model(const std::string &model_name) const;
         const std::vector<ModelSpec> &model_specs() const { return config_.models; }
         const std::string &default_model() const { return config_.default_model; }
+        // Resolves and caches the model's chat-template codec once (feature
+        // detection on the template source, never Jinja interpretation).
+        ChatTemplateCodec chat_template_codec(const std::string &model_name) const;
         ServiceStatus status() const;
 
         // Queues a generation request with raw prompt text. The single worker
@@ -115,9 +138,11 @@ namespace lajilao::server
                      std::string prompt_text, bool chat, GenerationParams params);
 
         ModelsConfig config_;
-        ModelCache<models::glimmer_1_5::GlimmerModel> cache_;
+        ModelCache<ServerModel> cache_;
         SerialJobQueue queue_;
         mutable std::mutex status_mu_;
+        mutable std::mutex chat_template_mu_;
+        mutable std::unordered_map<std::string, ChatTemplateCodec> chat_template_cache_;
         std::string loaded_model_;
         std::atomic<bool> stopping_{false};
         std::mutex handles_mu_;

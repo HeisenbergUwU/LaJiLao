@@ -72,6 +72,12 @@ namespace lajilao::models::glimmer_1_5
     // returning false stops generation after that token.
     using DFlash2TokenCallback = std::function<bool(int32_t)>;
 
+    // 批量 prefill 进度回调：done 为已处理的 prompt token 数（含缓存前缀），
+    // total 为本次传入的 token 总数。
+    // Batch-prefill progress callback: done tokens processed (including cached
+    // prefix), total tokens in the supplied prompt slice.
+    using PrefillProgressCallback = std::function<void(int done, int total)>;
+
     // DFlash2 统计信息。
     // DFlash2 speculative decoding statistics.
     struct DFlash2Stats
@@ -150,7 +156,8 @@ namespace lajilao::models::glimmer_1_5
         // prompt row and advances position by N. If last_logits is non-null, fills it with
         // the softcapped last-row logits.
         int32_t prefill_batch(const int32_t *token_ids, int N,
-                              std::vector<float> *last_logits = nullptr);
+                              std::vector<float> *last_logits = nullptr,
+                              const PrefillProgressCallback &on_progress = {});
 
         // 加载 DFlash2 草稿模型及其 target token_embd/output 表，并启用 tap 采集。
         // drafter_device 默认使用最后一个模型设备（例如 GPU1）。
@@ -173,7 +180,8 @@ namespace lajilao::models::glimmer_1_5
             DFlash2Stats *stats = nullptr,
             const std::vector<int32_t> *stop_tokens = nullptr,
             const DFlash2TokenCallback &on_token = {},
-            int reuse_prefix = 0);
+            int reuse_prefix = 0,
+            const PrefillProgressCallback &on_prefill = {});
 
         void print_memory_usage(std::ostream &os) const;
 

@@ -1,3 +1,5 @@
+// Dependency: implementation of gemm declarations in glimmer_internal.hpp
+// consumed by glimmer_model.cpp and glimmer_dflash.cpp.
 #include "glimmer_internal.hpp"
 
 #include <algorithm>

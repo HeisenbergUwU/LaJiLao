@@ -89,6 +89,7 @@ target_link_libraries(lajilao_core PUBLIC lajilao_model CUDA::cudart)
 # playground/glimmer_1_5_baseline and is not part of the root build.
 lajilao_add_library(lajilao_glimmer
   src/models/glimmer_1_5/glimmer_model.cpp
+  src/models/glimmer_1_5/glimmer_forward_ops.cpp
   src/models/glimmer_1_5/glimmer_dflash.cpp
   src/models/glimmer_1_5/glimmer_dflash_io.cpp
   src/kernels/glimmer_1_5/glimmer_ops.cu
@@ -106,6 +107,40 @@ target_link_libraries(lajilao_glimmer PUBLIC
   lajilao_model
   CUDA::cublas
   CUDA::cudart
+)
+
+# Qwen4-35B-A3B (qwen4exp GGUF) backend for sm_75.
+lajilao_add_library(lajilao_qwen4
+  src/models/qwen4/qwen4_model.cpp
+  src/models/qwen4/qwen4_forward_ops.cpp
+  src/models/qwen4/qwen4_mtp.cpp
+  src/kernels/qwen4/qwen4_hc.cu
+  src/kernels/qwen4/qwen4_norm.cu
+  src/kernels/qwen4/qwen4_quant.cu
+  src/kernels/qwen4/qwen4_gemv.cu
+  src/kernels/qwen4/qwen4_gemm.cu
+  src/kernels/qwen4/qwen4_router.cu
+  src/kernels/qwen4/qwen4_moe.cu
+  src/kernels/qwen4/qwen4_moe_batch.cu
+  src/kernels/qwen4/qwen4_gdn.cu
+  src/kernels/qwen4/qwen4_ple.cu
+  src/kernels/qwen4/qwen4_attention.cu
+  src/kernels/qwen4/qwen4_qsa_indexer.cu
+  src/kernels/qwen4/qwen4_misc.cu
+  src/kernels/qwen4/qwen4_mtp.cu
+)
+target_include_directories(lajilao_qwen4 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(lajilao_qwen4 PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen4"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/qwen4"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/models/glimmer_1_5"
+)
+target_link_libraries(lajilao_qwen4 PUBLIC
+  lajilao_core
+  lajilao_model
+  lajilao_glimmer
+  CUDA::cudart
+  Threads::Threads
 )
 
 # ---------------------------------------------------------------------------
@@ -129,6 +164,12 @@ lajilao_add_library(lajilao_model_config
 target_include_directories(lajilao_model_config PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(lajilao_model_config PUBLIC nlohmann_json::nlohmann_json)
 
+lajilao_add_library(lajilao_chat_template
+  src/server/chat_template.cpp
+)
+target_include_directories(lajilao_chat_template PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(lajilao_chat_template PUBLIC lajilao_model nlohmann_json::nlohmann_json)
+
 # ---------------------------------------------------------------------------
 # Programs
 # ---------------------------------------------------------------------------
@@ -138,9 +179,20 @@ lajilao_add_program(lajilao-gguf
 target_link_libraries(lajilao-gguf PRIVATE lajilao_model)
 
 lajilao_add_program(lajilao
+  src/app/main_cli.cpp
   src/app/glimmer_cli.cpp
+  src/app/qwen4_cli.cpp
 )
-target_link_libraries(lajilao PRIVATE lajilao_glimmer)
+target_link_libraries(lajilao PRIVATE lajilao_qwen4)
+
+lajilao_add_program(lajilao-qwen4
+  src/app/qwen4_main.cpp
+  src/app/qwen4_cli.cpp
+)
+target_include_directories(lajilao-qwen4 PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen4"
+)
+target_link_libraries(lajilao-qwen4 PRIVATE lajilao_qwen4)
 
 lajilao_add_program(lajilao-tokenizer-bench
   tests/tokenizer_bench.cpp
@@ -162,7 +214,24 @@ add_custom_command(
   COMMENT "Embedding web/index.html"
   VERBATIM
 )
-add_custom_target(lajilao_web_assets DEPENDS "${LAJILAO_WEB_HEADER}")
+set(LAJILAO_LOGO_PNG "${CMAKE_CURRENT_SOURCE_DIR}/web/logo.png")
+set(LAJILAO_FAVICON_PNG "${CMAKE_CURRENT_SOURCE_DIR}/web/favicon.png")
+set(LAJILAO_LOGO_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/logo_png.hpp")
+add_custom_command(
+  OUTPUT "${LAJILAO_LOGO_HEADER}"
+  COMMAND "${CMAKE_COMMAND}"
+          "-DLOGO_INPUT=${LAJILAO_LOGO_PNG}"
+          "-DFAVICON_INPUT=${LAJILAO_FAVICON_PNG}"
+          "-DOUTPUT=${LAJILAO_LOGO_HEADER}"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_logo_assets.cmake"
+  DEPENDS
+    "${LAJILAO_LOGO_PNG}"
+    "${LAJILAO_FAVICON_PNG}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_logo_assets.cmake"
+  COMMENT "Embedding logo assets"
+  VERBATIM
+)
+add_custom_target(lajilao_web_assets DEPENDS "${LAJILAO_WEB_HEADER}" "${LAJILAO_LOGO_HEADER}")
 
 lajilao_add_program(lajilao-server
   src/server/main.cpp
@@ -178,10 +247,12 @@ target_include_directories(lajilao-server PRIVATE
   "${CMAKE_CURRENT_BINARY_DIR}/generated"
 )
 target_link_libraries(lajilao-server PRIVATE
+  lajilao_qwen4
   lajilao_glimmer
   lajilao_http
   lajilao_model_config
   lajilao_openai
+  lajilao_chat_template
   Threads::Threads
   ${CMAKE_DL_LIBS}
 )
@@ -219,6 +290,15 @@ if(BUILD_TESTING)
     lajilao_http
   )
 
+  lajilao_add_unit_test(qwen4_test lajilao_qwen4_test tests/qwen4_test.cpp
+    lajilao_qwen4
+  )
+
+  lajilao_add_unit_test(chat_template_test lajilao_chat_template_test
+    tests/chat_template_test.cpp
+    lajilao_chat_template
+  )
+
   lajilao_add_unit_test(server_test lajilao_server_test tests/server_test.cpp
     lajilao_model_config
     lajilao_openai
@@ -227,4 +307,5 @@ if(BUILD_TESTING)
   target_include_directories(lajilao_server_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/server"
   )
+  target_sources(lajilao_server_test PRIVATE src/server/monitor.cpp)
 endif()

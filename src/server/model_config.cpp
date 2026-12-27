@@ -28,6 +28,20 @@ namespace lajilao::server
             return gpus;
         }
 
+        void validate_backend(const std::string &backend, const std::string &where)
+        {
+            if (backend != "qwen4" && backend != "glimmer")
+                throw std::invalid_argument(where + ": backend must be 'qwen4' or 'glimmer'");
+        }
+
+        void validate_chat_template_codec(const std::string &codec, const std::string &where)
+        {
+            if (codec != "auto" && codec != "qwen4" && codec != "glimmer")
+                throw std::invalid_argument(
+                    where +
+                    ": chat_template_codec must be 'auto', 'qwen4' or 'glimmer'");
+        }
+
         void validate_fallbacks(const std::vector<int> &gpus, int context)
         {
             if (gpus.empty() || gpus.size() > 2)
@@ -56,9 +70,14 @@ namespace lajilao::server
                                      const std::vector<int> &fallback_gpus,
                                      int fallback_split, int fallback_context,
                                      const std::string &default_override,
-                                     const std::string &fallback_dflash)
+                                     const std::string &fallback_dflash,
+                                     const std::string &fallback_backend,
+                                     const std::string &fallback_ple,
+                                     const std::string &fallback_chat_template_codec)
     {
         validate_fallbacks(fallback_gpus, fallback_context);
+        validate_backend(fallback_backend, "fallback");
+        validate_chat_template_codec(fallback_chat_template_codec, "fallback");
         if (!root.is_object())
             throw std::invalid_argument("models config must be a JSON object");
         if (!root.contains("models") || !root.at("models").is_object())
@@ -135,6 +154,62 @@ namespace lajilao::server
             {
                 spec.dflash = fallback_dflash;
             }
+            if (entry.contains("backend"))
+            {
+                const auto &value = entry.at("backend");
+                if (!value.is_string())
+                    throw std::invalid_argument("model '" + name + "': 'backend' must be a string");
+                spec.backend = value.get<std::string>();
+                validate_backend(spec.backend, "model '" + name + "'");
+            }
+            else
+            {
+                spec.backend = fallback_backend;
+            }
+            if (entry.contains("ple"))
+            {
+                const auto &value = entry.at("ple");
+                if (value.is_null())
+                    spec.ple.clear();
+                else if (value.is_string())
+                    spec.ple = value.get<std::string>();
+                else
+                    throw std::invalid_argument("model '" + name +
+                                                "': 'ple' must be a string or null");
+            }
+            else
+            {
+                spec.ple = fallback_ple;
+            }
+            if (entry.contains("chat_template_codec"))
+            {
+                const auto &value = entry.at("chat_template_codec");
+                if (!value.is_string())
+                    throw std::invalid_argument(
+                        "model '" + name + "': 'chat_template_codec' must be a string");
+                spec.chat_template_codec = value.get<std::string>();
+                validate_chat_template_codec(spec.chat_template_codec,
+                                             "model '" + name + "'");
+            }
+            else
+            {
+                spec.chat_template_codec = fallback_chat_template_codec;
+            }
+            if (entry.contains("spec"))
+            {
+                if (!is_integer(entry.at("spec")) || entry.at("spec").get<int>() < 1 ||
+                    entry.at("spec").get<int>() > 64)
+                    throw std::invalid_argument(
+                        "model '" + name + "': 'spec' must be an integer in [1, 64]");
+                spec.spec = entry.at("spec").get<int>();
+            }
+            if (entry.contains("lookup"))
+            {
+                if (!entry.at("lookup").is_boolean())
+                    throw std::invalid_argument("model '" + name +
+                                                "': 'lookup' must be a boolean");
+                spec.lookup = entry.at("lookup").get<bool>();
+            }
             config.models.push_back(std::move(spec));
         }
 
@@ -152,11 +227,15 @@ namespace lajilao::server
     }
 
     ModelsConfig single_model_config(const std::string &path, const std::vector<int> &gpus,
-                                     int split, int context, const std::string &dflash)
+                                     int split, int context, const std::string &dflash,
+                                     const std::string &ple, const std::string &backend,
+                                     const std::string &chat_template_codec)
     {
         if (path.empty())
             throw std::invalid_argument("model path must not be empty");
         validate_fallbacks(gpus, context);
+        validate_backend(backend, "single model");
+        validate_chat_template_codec(chat_template_codec, "single model");
         ModelsConfig config;
         ModelSpec spec;
         spec.name = path;
@@ -165,6 +244,9 @@ namespace lajilao::server
         spec.split = split;
         spec.context = context;
         spec.dflash = dflash;
+        spec.ple = ple;
+        spec.backend = backend;
+        spec.chat_template_codec = chat_template_codec;
         config.models.push_back(std::move(spec));
         config.default_model = path;
         return config;

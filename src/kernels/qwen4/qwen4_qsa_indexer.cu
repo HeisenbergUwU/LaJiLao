@@ -1,0 +1,594 @@
+// Qwen4-35B-A3B operator kernels for Turing sm_75.
+#include "qwen4_qsa_device.cuh"
+
+namespace lajilao::models::qwen4::kernels
+{
+    namespace
+    {
+        // ---------------- Long-context QSA indexer ----------------
+        __global__ void qsa_indexer_append_cells_kernel(
+            const float *__restrict__ raw_key, float *__restrict__ tail,
+            float *__restrict__ dead, float *__restrict__ pooled,
+            const float *__restrict__ k_norm, int base_pos, int T, int max_cells)
+        {
+            const int cell = static_cast<int>(blockIdx.x);
+            const int d = static_cast<int>(threadIdx.x);
+            if (d >= 128)
+                return;
+            const int lane = d & 31;
+            const int warp = d >> 5;
+            const int t0 = cell * 4;
+            if (t0 >= T)
+                return;
+            const int b = base_pos / 4 + cell;
+            const int pos0 = base_pos + t0;
+            __shared__ float vals[128];
+            __shared__ float partials[4];
+            float x[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                x[i] = half_bits_to_float(float_to_half_bits(
+                    raw_key[static_cast<size_t>(t0 + i) * 128 + d]));
+            float sum = __fadd_rn(x[0], x[1]);
+            sum = __fadd_rn(sum, x[2]);
+            sum = __fadd_rn(sum, x[3]);
+            const float mean = 0.25f * sum;
+            float ss = warp_sum(mean * mean);
+            if (lane == 0)
+                partials[warp] = ss;
+            __syncthreads();
+            const float total = partials[0] + partials[1] + partials[2] + partials[3];
+            const float scale = rsqrtf(total / 128.0f + 1e-6f);
+            vals[d] = scale * mean * k_norm[d];
+            __syncthreads();
+            const int rope_pos = b * 4;
+            float y = vals[d];
+            if (d < 64)
+            {
+                const int pair = d & 31;
+                const float ang = static_cast<float>(rope_pos) * indexer_inv_freq(pair);
+                const float cs = cosf(ang), sn = sinf(ang);
+                const float a = vals[pair], z = vals[pair + 32];
+                y = (d < 32) ? (a * cs - z * sn) : (a * sn + z * cs);
+            }
+            pooled[static_cast<size_t>(b) * 128 + d] = y;
+            const int ncells = T / 4;
+            if (cell == ncells - 1)
+            {
+                float dead_val;
+                if (base_pos == 0)
+                {
+                    const float in0 = half_bits_to_float(
+                        float_to_half_bits(raw_key[d]));
+                    float ds = __fadd_rn(in0, in0);
+                    ds = __fadd_rn(ds, in0);
+                    ds = __fadd_rn(ds, in0);
+                    const float dm = 0.25f * ds;
+                    float dss = warp_sum(dm * dm);
+                    if (lane == 0)
+                        partials[warp] = dss;
+                    __syncthreads();
+                    const float dt = partials[0] + partials[1] + partials[2] + partials[3];
+                    const float dscale = rsqrtf(dt / 128.0f + 1e-6f);
+                    vals[d] = dscale * dm * k_norm[d];
+                    __syncthreads();
+                    float dy = vals[d];
+                    if (d < 64)
+                    {
+                        const int pair = d & 31;
+                        const float a = vals[pair], z = vals[pair + 32];
+                        dy = (d < 32) ? a : z;
+                    }
+                    dead_val = dy;
+                    dead[d] = dy;
+                }
+                else
+                {
+                    dead_val = dead[d];
+                }
+                pooled[static_cast<size_t>(b + 1) * 128 + d] = dead_val;
+                tail[0 * 128 + d] = x[0];
+                tail[1 * 128 + d] = x[1];
+                tail[2 * 128 + d] = x[2];
+            }
+            (void)pos0;
+            (void)max_cells;
+        }
+
+        __global__ void qsa_indexer_append_batch_kernel(
+            const float *__restrict__ raw_key, float *__restrict__ tail,
+            float *__restrict__ dead, float *__restrict__ pooled,
+            const float *__restrict__ k_norm, int base_pos, int T, int max_cells)
+        {
+            const int d = static_cast<int>(threadIdx.x);
+            if (d >= 128)
+                return;
+            const int lane = d & 31;
+            const int warp = d >> 5;
+            __shared__ float vals[128];
+            __shared__ float partials[4];
+            for (int t = 0; t < T; ++t)
+            {
+                const int pos = base_pos + t;
+                if (pos < 0 || pos >= max_cells)
+                    continue;
+                const int slot = pos & 3;
+                const float incoming =
+                    half_bits_to_float(float_to_half_bits(raw_key[static_cast<size_t>(t) * 128 + d]));
+                if (slot < 3)
+                    tail[slot * 128 + d] = incoming;
+                if (pos == 0 || slot == 3)
+                {
+                    float sum;
+                    if (pos == 0)
+                        sum = incoming;
+                    else
+                        sum = tail[d];
+#pragma unroll
+                    for (int j = 1; j < 4; ++j)
+                    {
+                        const float v = (pos == 0 || j == 3) ? incoming : tail[j * 128 + d];
+                        sum = __fadd_rn(sum, v);
+                    }
+                    const float mean = 0.25f * sum;
+                    float ss = warp_sum(mean * mean);
+                    if (lane == 0)
+                        partials[warp] = ss;
+                    __syncthreads();
+                    const float total = partials[0] + partials[1] + partials[2] + partials[3];
+                    const float scale = rsqrtf(total / 128.0f + 1e-6f);
+                    vals[d] = scale * mean * k_norm[d];
+                    __syncthreads();
+                    const int b = pos / 4;
+                    const int rope_pos = (pos == 0) ? 0 : (b * 4);
+                    float y = vals[d];
+                    if (d < 64)
+                    {
+                        const int pair = d & 31;
+                        const float ang = static_cast<float>(rope_pos) * indexer_inv_freq(pair);
+                        const float cs = cosf(ang), sn = sinf(ang);
+                        const float a = vals[pair], z = vals[pair + 32];
+                        y = (d < 32) ? (a * cs - z * sn) : (a * sn + z * cs);
+                    }
+                    pooled[static_cast<size_t>(b) * 128 + d] = y;
+                    if (pos == 0)
+                        dead[d] = y;
+                    else
+                        pooled[static_cast<size_t>(b + 1) * 128 + d] = dead[d];
+                }
+                if (T > 1)
+                    __syncthreads();
+            }
+        }
+
+        __global__ void qsa_indexer_q_prep_batch_kernel(
+            const float *__restrict__ raw_q, const float *__restrict__ q_norm, int base_pos,
+            float *__restrict__ q_out, int T)
+        {
+            const int h = static_cast<int>(blockIdx.x);
+            const int t = static_cast<int>(blockIdx.y);
+            if (t >= T)
+                return;
+            const int d = static_cast<int>(threadIdx.x);
+            if (d >= 128)
+                return;
+            const int lane = d & 31;
+            const int warp = d >> 5;
+            __shared__ float vals[128];
+            __shared__ float partials[4];
+            const float qv = raw_q[static_cast<size_t>(t) * 512 + h * 128 + d];
+            float ss = warp_sum(qv * qv);
+            if (lane == 0)
+                partials[warp] = ss;
+            __syncthreads();
+            const float total = partials[0] + partials[1] + partials[2] + partials[3];
+            const float inv = rsqrtf(total / 128.0f + 1e-6f);
+            vals[d] = qv * inv * q_norm[d];
+            __syncthreads();
+            float y = vals[d];
+            if (d < 64)
+            {
+                const int pair = d & 31;
+                const float ang = static_cast<float>(base_pos + t) * indexer_inv_freq(pair);
+                const float cs = cosf(ang), sn = sinf(ang);
+                const float a = vals[pair], z = vals[pair + 32];
+                y = (d < 32) ? (a * cs - z * sn) : (a * sn + z * cs);
+            }
+            q_out[static_cast<size_t>(t) * 512 + h * 128 + d] = y;
+        }
+
+        __global__ void qsa_indexer_scores_batch_kernel(
+            const float *__restrict__ pooled, const float *__restrict__ dead,
+            const float *__restrict__ q_idx, int base_pos, int max_blocks,
+            float *__restrict__ scores, int T)
+        {
+            const int t = static_cast<int>(blockIdx.x);
+            if (t >= T)
+                return;
+            const int tid = static_cast<int>(threadIdx.x);
+            const int warp = tid >> 5;
+            const int lane = tid & 31;
+            __shared__ float qs[512];
+            for (int i = tid; i < 512; i += 256)
+                qs[i] = q_idx[static_cast<size_t>(t) * 512 + i];
+            __syncthreads();
+            const int n_kv = base_pos + t + 1;
+            const int n_bid = n_kv / 4;
+            const int nb = n_bid + 1;
+            float *out = scores + static_cast<size_t>(t) * max_blocks;
+            float4 q4[4];
+#pragma unroll
+            for (int h = 0; h < 4; ++h)
+                q4[h] = *reinterpret_cast<const float4 *>(qs + h * 128 + lane * 4);
+            for (int b = warp; b < nb; b += 8)
+            {
+                const float *key = (b == n_bid) ? dead : pooled + static_cast<size_t>(b) * 128;
+                const float4 k4 = *reinterpret_cast<const float4 *>(key + lane * 4);
+                float score = 0.0f;
+#pragma unroll
+                for (int h = 0; h < 4; ++h)
+                {
+                    float d = k4.x * q4[h].x + k4.y * q4[h].y + k4.z * q4[h].z + k4.w * q4[h].w;
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1)
+                        d += __shfl_xor_sync(0xffffffffu, d, off);
+                    score += d > 0.0f ? d : 0.0f;
+                }
+                if (lane == 0)
+                {
+                    if (b == n_bid && (n_kv & 3) != 0)
+                        score += 1e9f;
+                    out[b] = score;
+                }
+            }
+        }
+
+        template <bool Cache>
+        __global__ void qsa_indexer_topk_batch_kernel(
+            const float *__restrict__ scores, int base_pos, int max_blocks, int cap,
+            int32_t *__restrict__ ids, int T)
+        {
+            const int t = static_cast<int>(blockIdx.x);
+            if (t >= T)
+                return;
+            const int tid = static_cast<int>(threadIdx.x);
+            const int64_t n_kv = static_cast<int64_t>(base_pos) + t + 1;
+            const int64_t width = n_kv < kQsaSelectionWidth ? n_kv : kQsaSelectionWidth;
+            int32_t *out = ids + static_cast<size_t>(t) * cap;
+            const float *sc = scores + static_cast<size_t>(t) * max_blocks;
+            if (n_kv <= width)
+            {
+                for (int64_t j = tid; j < n_kv; j += static_cast<int64_t>(blockDim.x))
+                    out[j] = static_cast<int32_t>(j);
+                return;
+            }
+            const int64_t n_bid = n_kv / 4;
+            const int nb = static_cast<int>(n_bid + 1);
+            __shared__ uint32_t s_keys[4096];
+            if constexpr (Cache)
+            {
+                for (int b = tid; b < nb; b += static_cast<int>(blockDim.x))
+                    s_keys[b] = float_order_key(sc[b]);
+                __syncthreads();
+            }
+            auto key_at = [&](int b) -> uint32_t
+            {
+                if constexpr (Cache)
+                    return s_keys[b];
+                else
+                    return float_order_key(sc[b]);
+            };
+            auto weight = [&](int b) -> int
+            { return b < n_bid ? 4 : static_cast<int>(n_kv - n_bid * 4); };
+            __shared__ int hist[256];
+            __shared__ int s_digit, s_above;
+            __shared__ int s_a[512], s_b[512];
+            __shared__ int s_warp[16], s_warp2[16];
+            uint32_t prefix = 0;
+            int above = 0;
+            for (int shift = 24; shift >= 0; shift -= 8)
+            {
+                if (tid < 256)
+                    hist[tid] = 0;
+                __syncthreads();
+                const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+                if (n_bid > 0)
+                {
+                    for (int b0 = 0; b0 < n_bid; b0 += static_cast<int>(blockDim.x))
+                    {
+                        const int b = b0 + tid;
+                        int digit = 1000 + tid;
+                        if (b < n_bid)
+                        {
+                            const uint32_t k = key_at(b);
+                            if ((k & hi_mask) == (prefix & hi_mask))
+                                digit = static_cast<int>((k >> shift) & 255u);
+                        }
+                        const unsigned mask = __match_any_sync(0xffffffffu, digit);
+                        if (digit < 256)
+                        {
+                            const int leader = __ffs(mask) - 1;
+                            if ((tid & 31) == leader)
+                                atomicAdd(&hist[digit], __popc(mask) * 4);
+                        }
+                    }
+                }
+                if (tid == 0)
+                {
+                    const int w = weight(n_bid);
+                    if (w > 0)
+                    {
+                        const uint32_t k = key_at(static_cast<int>(n_bid));
+                        if ((k & hi_mask) == (prefix & hi_mask))
+                            atomicAdd(&hist[(k >> shift) & 255], w);
+                    }
+                }
+                __syncthreads();
+                {
+                    const int warp = tid >> 5;
+                    const int lane = tid & 31;
+                    const int bin = 255 - tid;
+                    int hv = (tid < 256) ? hist[bin] : 0;
+                    const unsigned mask = 0xffffffffu;
+#pragma unroll
+                    for (int off = 1; off < 32; off <<= 1)
+                    {
+                        const int w = __shfl_up_sync(mask, hv, off);
+                        if (lane >= off)
+                            hv += w;
+                    }
+                    if (lane == 31)
+                        s_warp[warp] = hv;
+                    __syncthreads();
+                    if (warp == 0)
+                    {
+                        int wv = (lane < 16) ? s_warp[lane] : 0;
+#pragma unroll
+                        for (int off = 1; off < 16; off <<= 1)
+                        {
+                            const int w = __shfl_up_sync(mask, wv, off);
+                            if (lane >= off)
+                                wv += w;
+                        }
+                        if (lane < 16)
+                            s_warp[lane] = wv;
+                    }
+                    __syncthreads();
+                    const int suffix_incl = hv + ((warp == 0) ? 0 : s_warp[warp - 1]);
+                    const int suffix_greater = suffix_incl - hist[bin];
+                    if (tid < 256 && above + suffix_incl >= static_cast<int>(width) &&
+                        above + suffix_greater < static_cast<int>(width))
+                    {
+                        s_digit = bin;
+                        s_above = above + suffix_greater;
+                    }
+                }
+                __syncthreads();
+                prefix |= static_cast<uint32_t>(s_digit) << shift;
+                above = s_above;
+                __syncthreads();
+            }
+            const uint32_t thr = prefix;
+            const int eq_budget = static_cast<int>(width) - above;
+            const int per = (nb + static_cast<int>(blockDim.x) - 1) / static_cast<int>(blockDim.x);
+            const int b0 = tid * per;
+            const int b1 = min(nb, b0 + per);
+            int gt = 0, eq = 0;
+            for (int b = b0; b < b1; ++b)
+            {
+                const int w = weight(b);
+                if (w == 0)
+                    continue;
+                const uint32_t k = key_at(b);
+                if (k > thr)
+                    gt += w;
+                else if (k == thr)
+                    eq += w;
+            }
+            const int warp = tid >> 5;
+            const int lane = tid & 31;
+            const unsigned mask = 0xffffffffu;
+            int ga = gt, gb = eq;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1)
+            {
+                const int wa = __shfl_up_sync(mask, ga, off);
+                const int wb = __shfl_up_sync(mask, gb, off);
+                if (lane >= off)
+                {
+                    ga += wa;
+                    gb += wb;
+                }
+            }
+            if (lane == 31)
+            {
+                s_warp[warp] = ga;
+                s_warp2[warp] = gb;
+            }
+            __syncthreads();
+            if (warp == 0)
+            {
+                int wa = (lane < 16) ? s_warp[lane] : 0;
+                int wb = (lane < 16) ? s_warp2[lane] : 0;
+#pragma unroll
+                for (int off = 1; off < 16; off <<= 1)
+                {
+                    const int ta = __shfl_up_sync(mask, wa, off);
+                    const int tb = __shfl_up_sync(mask, wb, off);
+                    if (lane >= off)
+                    {
+                        wa += ta;
+                        wb += tb;
+                    }
+                }
+                if (lane < 16)
+                {
+                    s_warp[lane] = wa;
+                    s_warp2[lane] = wb;
+                }
+            }
+            __syncthreads();
+            const int base_a = (warp == 0) ? 0 : s_warp[warp - 1];
+            const int base_b = (warp == 0) ? 0 : s_warp2[warp - 1];
+            s_a[tid] = ga + base_a - gt;
+            s_b[tid] = gb + base_b - eq;
+            __syncthreads();
+            const int eq_before = s_b[tid];
+            int my_eq = eq_budget - eq_before;
+            if (my_eq < 0)
+                my_eq = 0;
+            if (my_eq > eq)
+                my_eq = eq;
+            const int sel = gt + my_eq;
+            int sa = sel;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1)
+            {
+                const int wa = __shfl_up_sync(mask, sa, off);
+                if (lane >= off)
+                    sa += wa;
+            }
+            if (lane == 31)
+                s_warp[warp] = sa;
+            __syncthreads();
+            if (warp == 0)
+            {
+                int wa = (lane < 16) ? s_warp[lane] : 0;
+#pragma unroll
+                for (int off = 1; off < 16; off <<= 1)
+                {
+                    const int ta = __shfl_up_sync(mask, wa, off);
+                    if (lane >= off)
+                        wa += ta;
+                }
+                if (lane < 16)
+                    s_warp[lane] = wa;
+            }
+            __syncthreads();
+            int wpos = sa + ((warp == 0) ? 0 : s_warp[warp - 1]) - sel;
+            int eq_left = my_eq;
+            for (int b = b0; b < b1; ++b)
+            {
+                const int w = weight(b);
+                if (w == 0)
+                    continue;
+                const uint32_t k = key_at(b);
+                if (k > thr)
+                {
+                    for (int c = 0; c < w; ++c)
+                        out[wpos++] = static_cast<int32_t>(b * 4 + c);
+                }
+                else if (k == thr)
+                {
+                    for (int c = 0; c < w && eq_left > 0; ++c, --eq_left)
+                        out[wpos++] = static_cast<int32_t>(b * 4 + c);
+                }
+            }
+        }
+
+        __global__ void qsa_indexer_scores_decode_kernel(
+            const float *__restrict__ pooled, const float *__restrict__ dead,
+            const float *__restrict__ q_idx, int n_kv, int max_blocks,
+            float *__restrict__ scores)
+        {
+            const int tid = static_cast<int>(threadIdx.x);
+            const int warp = tid >> 5;
+            const int lane = tid & 31;
+            __shared__ float qs[512];
+            for (int i = tid; i < 512; i += 256)
+                qs[i] = q_idx[i];
+            __syncthreads();
+            const int n_bid = n_kv / 4;
+            const int nb = n_bid + 1;
+            const int b0 = static_cast<int>(blockIdx.x) * 8;
+            float4 q4[4];
+#pragma unroll
+            for (int h = 0; h < 4; ++h)
+                q4[h] = *reinterpret_cast<const float4 *>(qs + h * 128 + lane * 4);
+            for (int b = b0 + warp; b < b0 + 8 && b < nb; b += 8)
+            {
+                const float *key = (b == n_bid) ? dead : pooled + static_cast<size_t>(b) * 128;
+                const float4 k4 = *reinterpret_cast<const float4 *>(key + lane * 4);
+                float score = 0.0f;
+#pragma unroll
+                for (int h = 0; h < 4; ++h)
+                {
+                    float d = k4.x * q4[h].x + k4.y * q4[h].y + k4.z * q4[h].z + k4.w * q4[h].w;
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1)
+                        d += __shfl_xor_sync(0xffffffffu, d, off);
+                    score += d > 0.0f ? d : 0.0f;
+                }
+                if (lane == 0)
+                {
+                    if (b == n_bid && (n_kv & 3) != 0)
+                        score += 1e9f;
+                    scores[b] = score;
+                }
+            }
+            (void)max_blocks;
+        }
+
+    } // namespace
+
+    void qsa_indexer_append_batch(const float *raw_key, float *tail, float *dead, float *pooled,
+                                  const float *k_norm, int base_pos, int T, int max_cells,
+                                  int device, cudaStream_t stream)
+    {
+        DeviceGuard guard(device, "qsa_indexer_append_batch");
+        if ((base_pos & 3) == 0 && (T & 3) == 0 && base_pos >= 0 &&
+            base_pos + T <= max_cells)
+            qsa_indexer_append_cells_kernel<<<static_cast<unsigned>(T / 4), 128, 0, stream>>>(
+                raw_key, tail, dead, pooled, k_norm, base_pos, T, max_cells);
+        else
+            qsa_indexer_append_batch_kernel<<<1, 128, 0, stream>>>(raw_key, tail, dead, pooled,
+                                                                   k_norm, base_pos, T, max_cells);
+        QWEN4_CHECK(cudaGetLastError(), "qsa_indexer_append_batch launch", device);
+    }
+
+    void qsa_indexer_q_prep_batch(const float *raw_q, const float *q_norm, int base_pos,
+                                  float *q_out, int T, int device, cudaStream_t stream)
+    {
+        DeviceGuard guard(device, "qsa_indexer_q_prep_batch");
+        qsa_indexer_q_prep_batch_kernel<<<dim3(4, T), 128, 0, stream>>>(raw_q, q_norm, base_pos,
+                                                                        q_out, T);
+        QWEN4_CHECK(cudaGetLastError(), "qsa_indexer_q_prep_batch launch", device);
+    }
+
+    void qsa_indexer_scores_batch(const float *pooled, const float *dead, const float *q_idx,
+                                  int base_pos, int max_blocks, float *scores, int T, int device,
+                                  cudaStream_t stream)
+    {
+        DeviceGuard guard(device, "qsa_indexer_scores_batch");
+        qsa_indexer_scores_batch_kernel<<<T, 256, 0, stream>>>(
+            pooled, dead, q_idx, base_pos, max_blocks, scores, T);
+        QWEN4_CHECK(cudaGetLastError(), "qsa_indexer_scores_batch launch", device);
+    }
+
+    void qsa_indexer_topk_batch(const float *scores, int base_pos, int max_blocks, int cap,
+                                int32_t *ids, int T, int device, cudaStream_t stream)
+    {
+        DeviceGuard guard(device, "qsa_indexer_topk_batch");
+        const int max_nb = (base_pos + T) / 4 + 2;
+        if (max_nb <= 4096)
+            qsa_indexer_topk_batch_kernel<true><<<T, 512, 0, stream>>>(
+                scores, base_pos, max_blocks, cap, ids, T);
+        else
+            qsa_indexer_topk_batch_kernel<false><<<T, 512, 0, stream>>>(
+                scores, base_pos, max_blocks, cap, ids, T);
+        QWEN4_CHECK(cudaGetLastError(), "qsa_indexer_topk_batch launch", device);
+    }
+
+    void qsa_indexer_scores_decode(const float *pooled, const float *dead, const float *q_idx,
+                                   int n_kv, int max_blocks, float *scores, int device,
+                                   cudaStream_t stream)
+    {
+        DeviceGuard guard(device, "qsa_indexer_scores_decode");
+        const int nb = n_kv / 4 + 1;
+        const unsigned grid = static_cast<unsigned>((nb + 7) / 8);
+        qsa_indexer_scores_decode_kernel<<<grid, 256, 0, stream>>>(pooled, dead, q_idx, n_kv,
+                                                                    max_blocks, scores);
+        QWEN4_CHECK(cudaGetLastError(), "qsa_indexer_scores_decode launch", device);
+    }
+
+} // namespace lajilao::models::qwen4::kernels

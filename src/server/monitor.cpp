@@ -91,20 +91,40 @@ namespace lajilao::server
     }
 
     void MonitorStore::set_phase(const std::string &id, const std::string &phase,
-                                 int prompt_tokens, int completion_tokens)
+                                 int prompt_tokens, int completion_tokens,
+                                 int prefill_done_tokens)
     {
         std::lock_guard<std::mutex> lock(mu_);
         Record *rec = find_locked(id);
         if (!rec)
             return;
+        const double now = mono_now();
         if (!phase.empty())
         {
             rec->phase = phase;
             if (rec->state != "completed" && rec->state != "error")
                 rec->state = phase;
         }
+        if (phase == "prefill" && rec->prefill_start_mono < 0.0)
+        {
+            rec->prefill_start_mono = now;
+            rec->prefill_start_done_tokens =
+                prefill_done_tokens >= 0 ? prefill_done_tokens : 0;
+            rec->prefill_done_tokens = rec->prefill_start_done_tokens;
+            if (prompt_tokens > 0)
+                rec->prefill_total_tokens = prompt_tokens;
+        }
+        else if (phase == "decode" && rec->prefill_start_mono > 0.0 &&
+                 rec->prefill_end_mono < 0.0)
+        {
+            rec->prefill_end_mono = now;
+            if (rec->prefill_total_tokens <= 0 && prompt_tokens > 0)
+                rec->prefill_total_tokens = prompt_tokens;
+            if (rec->prefill_done_tokens < rec->prefill_total_tokens)
+                rec->prefill_done_tokens = rec->prefill_total_tokens;
+        }
         if (phase == "decode" && rec->first_token_at_mono < 0.0)
-            rec->first_token_at_mono = mono_now();
+            rec->first_token_at_mono = now;
         if (!rec->usage.is_object())
             rec->usage = nlohmann::json::object();
         if (prompt_tokens > 0)
@@ -114,6 +134,31 @@ namespace lajilao::server
         if (rec->usage.contains("prompt_tokens") && rec->usage.contains("completion_tokens"))
             rec->usage["total_tokens"] = rec->usage["prompt_tokens"].get<int64_t>() +
                                          rec->usage["completion_tokens"].get<int64_t>();
+    }
+
+    void MonitorStore::set_prefill_progress(const std::string &id, int done_tokens,
+                                            int total_tokens, bool baseline)
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        Record *rec = find_locked(id);
+        if (!rec)
+            return;
+        const double now = mono_now();
+        if (total_tokens > 0)
+            rec->prefill_total_tokens = total_tokens;
+        if (baseline || rec->prefill_start_mono < 0.0)
+        {
+            rec->prefill_start_mono = now;
+            rec->prefill_start_done_tokens = std::max(0, done_tokens);
+            rec->prefill_done_tokens = rec->prefill_start_done_tokens;
+            if (rec->prefill_total_tokens <= 0)
+                rec->prefill_total_tokens = std::max(0, total_tokens);
+            return;
+        }
+        rec->prefill_done_tokens = std::max(rec->prefill_done_tokens, done_tokens);
+        if (rec->prefill_total_tokens > 0)
+            rec->prefill_done_tokens =
+                std::min(rec->prefill_done_tokens, rec->prefill_total_tokens);
     }
 
     void MonitorStore::mark_first_token(const std::string &id)
@@ -173,6 +218,13 @@ namespace lajilao::server
         if (!rec)
             return;
         rec->finished_at_mono = mono_now();
+        if (rec->prefill_start_mono > 0.0 && rec->prefill_end_mono < 0.0)
+        {
+            rec->prefill_end_mono = rec->finished_at_mono;
+            if (error.empty() && rec->prefill_total_tokens > 0 &&
+                rec->prefill_done_tokens < rec->prefill_total_tokens)
+                rec->prefill_done_tokens = rec->prefill_total_tokens;
+        }
         rec->http_status = http_status;
         rec->state = error.empty() ? "completed" : "error";
         if (!finish_reason.empty())
@@ -207,6 +259,33 @@ namespace lajilao::server
             json["queue_s"] = std::max(0.0, r.queued_at_mono - r.start_mono);
         if (r.first_token_at_mono > 0.0)
             json["first_token_s"] = std::max(0.0, r.first_token_at_mono - r.start_mono);
+        if (r.prefill_start_mono > 0.0)
+        {
+            const bool finished = r.prefill_end_mono > 0.0;
+            const double prefill_end = finished ? r.prefill_end_mono : now_mono;
+            const double prefill_elapsed =
+                std::max(0.0, prefill_end - r.prefill_start_mono);
+            int total = r.prefill_total_tokens;
+            if (total <= 0 && r.usage.is_object() && r.usage.contains("prompt_tokens") &&
+                r.usage["prompt_tokens"].is_number())
+                total = r.usage["prompt_tokens"].get<int>();
+            int done = r.prefill_done_tokens;
+            if (finished && r.state == "completed" && total > 0 && done < total)
+                done = total;
+            const double work = std::max(0, done - r.prefill_start_done_tokens);
+            json["prefill_elapsed_s"] = prefill_elapsed;
+            json["prefill_done_tokens"] = done;
+            json["prefill_total_tokens"] = total;
+            json["prefill_tokens"] = work;
+            if (prefill_elapsed > 1e-9 && work > 0.0)
+            {
+                json["prefill_speed_tps"] = work / prefill_elapsed;
+                if (finished)
+                    json["prefill_tps"] = work / prefill_elapsed;
+            }
+            if (finished)
+                json["prefill_s"] = prefill_elapsed;
+        }
         json["finish_reason"] = r.finish_reason;
         json["usage"] = r.usage;
         json["output_length"] = r.output.size();
@@ -253,6 +332,7 @@ namespace lajilao::server
         uint64_t prompt_tokens = 0, completion_tokens = 0;
         double total_wall = 0.0, total_ttft = 0.0;
         double decode_tokens = 0.0, decode_ms = 0.0;
+        double prefill_tokens = 0.0, prefill_ms = 0.0;
         uint64_t wall_n = 0, ttft_n = 0;
         for (const auto &rec : records_)
         {
@@ -289,6 +369,25 @@ namespace lajilao::server
                 const double wall = std::max(0.0, end - rec.start_mono);
                 total_wall += wall;
                 ++wall_n;
+                if (rec.state == "completed" && rec.prefill_start_mono > 0.0 &&
+                    rec.prefill_end_mono > rec.prefill_start_mono)
+                {
+                    int total = rec.prefill_total_tokens;
+                    if (total <= 0 && rec.usage.is_object() &&
+                        rec.usage.contains("prompt_tokens") &&
+                        rec.usage["prompt_tokens"].is_number())
+                        total = rec.usage["prompt_tokens"].get<int>();
+                    int done = rec.prefill_done_tokens;
+                    if (total > 0 && done < total)
+                        done = total;
+                    const double work =
+                        static_cast<double>(std::max(0, done - rec.prefill_start_done_tokens));
+                    if (work > 0.0)
+                    {
+                        prefill_tokens += work;
+                        prefill_ms += (rec.prefill_end_mono - rec.prefill_start_mono) * 1000.0;
+                    }
+                }
                 if (rec.first_token_at_mono > 0.0)
                 {
                     const double ttft = std::max(0.0, rec.first_token_at_mono - rec.start_mono);
@@ -326,6 +425,8 @@ namespace lajilao::server
         out["average_wall_s"] = wall_n ? total_wall / static_cast<double>(wall_n) : 0.0;
         out["average_ttft_s"] = ttft_n ? total_ttft / static_cast<double>(ttft_n) : 0.0;
         out["average_decode_tps"] = decode_ms > 0.0 ? decode_tokens / (decode_ms / 1000.0) : 0.0;
+        out["average_prefill_tps"] = prefill_ms > 0.0 ? prefill_tokens / (prefill_ms / 1000.0)
+                                                      : 0.0;
         return out;
     }
 
@@ -343,6 +444,12 @@ namespace lajilao::server
         out["elapsed_s"] = 0.0;
         out["first_token_s"] = nullptr;
         out["speed_tps"] = nullptr;
+        out["prefill_elapsed_s"] = 0.0;
+        out["prefill_done_tokens"] = 0;
+        out["prefill_total_tokens"] = 0;
+        out["prefill_tokens"] = 0;
+        out["prefill_speed_tps"] = nullptr;
+        out["prefill_finished"] = false;
         for (const auto &rec : records_)
         {
             const bool is_active =
@@ -361,6 +468,28 @@ namespace lajilao::server
                 out["completion_tokens"] = rec.usage.value("completion_tokens", 0);
             }
             out["elapsed_s"] = elapsed;
+            if (rec.prefill_start_mono > 0.0)
+            {
+                const bool prefill_finished = rec.prefill_end_mono > 0.0;
+                const double prefill_end = prefill_finished ? rec.prefill_end_mono : now;
+                const double prefill_elapsed =
+                    std::max(0.0, prefill_end - rec.prefill_start_mono);
+                int total = rec.prefill_total_tokens;
+                if (total <= 0 && rec.usage.is_object())
+                    total = rec.usage.value("prompt_tokens", 0);
+                int done = rec.prefill_done_tokens;
+                if (prefill_finished && total > 0 && done < total)
+                    done = total;
+                const double work =
+                    static_cast<double>(std::max(0, done - rec.prefill_start_done_tokens));
+                out["prefill_elapsed_s"] = prefill_elapsed;
+                out["prefill_done_tokens"] = done;
+                out["prefill_total_tokens"] = total;
+                out["prefill_tokens"] = static_cast<int>(work);
+                out["prefill_finished"] = prefill_finished;
+                if (prefill_elapsed > 1e-9 && work > 0.0)
+                    out["prefill_speed_tps"] = work / prefill_elapsed;
+            }
             if (rec.first_token_at_mono > 0.0)
             {
                 const double ttft = std::max(0.0, rec.first_token_at_mono - rec.start_mono);

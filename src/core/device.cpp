@@ -124,10 +124,10 @@ namespace lajilao
 
     void GraphExec::end_capture(cudaStream_t stream, int device)
     {
-        device_ = device;
-        Device(device).set_current();
         cudaGraph_t graph = nullptr;
         LAJILAO_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        device_ = device;
+        Device(device).set_current();
         graph_ = graph;
         cudaGraphExec_t exec = nullptr;
         LAJILAO_CUDA_CHECK(cudaGraphInstantiate(&exec, graph_, 0));

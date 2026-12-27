@@ -1,4 +1,5 @@
 #include "model_cache.hpp"
+#include "monitor.hpp"
 
 #include "lajilao/server/job_queue.hpp"
 #include "lajilao/server/model_config.hpp"
@@ -193,6 +194,9 @@ namespace
             CHECK(main->split == 12);
             CHECK(main->context == 8192);
             CHECK(main->dflash == "/models/main-dflash.gguf");
+            CHECK(main->backend == "qwen4");
+            CHECK(main->ple.empty());
+            CHECK(main->chat_template_codec == "auto");
         }
         const auto *small = cfg.find("small");
         CHECK(small != nullptr);
@@ -202,8 +206,31 @@ namespace
             CHECK(small->split == -1);
             CHECK(small->context == 2048);
             CHECK(small->dflash.empty());
+            CHECK(small->backend == "qwen4");
+            CHECK(small->ple.empty());
+            CHECK(small->chat_template_codec == "auto");
         }
+        const auto cfg_backend = parse_models_config(
+            ordered_json::parse(R"({"models":{
+                "q":{"path":"/q.gguf","ple":"/q-ple.gguf","backend":"qwen4"},
+                "g":{"path":"/g.gguf","backend":"glimmer","ple":null}}})"),
+            {0, 1}, -1, 4096);
+        CHECK(cfg_backend.find("q")->backend == "qwen4");
+        CHECK(cfg_backend.find("q")->ple == "/q-ple.gguf");
+        CHECK(cfg_backend.find("g")->backend == "glimmer");
+        CHECK(cfg_backend.find("g")->ple.empty());
         CHECK(cfg.find("missing") == nullptr);
+
+        // Chat-template codec setting is validated and inherited like backend.
+        const auto cfg_codec = parse_models_config(
+            ordered_json::parse(R"({"models":{
+                "a":{"path":"/a.gguf","chat_template_codec":"qwen4"},
+                "b":{"path":"/b.gguf","chat_template_codec":"auto"},
+                "c":{"path":"/c.gguf"}}})"),
+            {0, 1}, -1, 4096, {}, {}, "glimmer", {}, "glimmer");
+        CHECK(cfg_codec.find("a")->chat_template_codec == "qwen4");
+        CHECK(cfg_codec.find("b")->chat_template_codec == "auto");
+        CHECK(cfg_codec.find("c")->chat_template_codec == "glimmer");
 
         // Omitted dflash inherits the fallback; explicit null/empty disables it.
         const auto cfg_fallback = parse_models_config(
@@ -258,7 +285,15 @@ namespace
         bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"context", true}}}}}});
         bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"context", -8}}}}}});
         bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"dflash", 1}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"backend", "other"}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"backend", 1}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"ple", 1}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"chat_template_codec", "other"}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"chat_template_codec", 1}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"chat_template_codec", ""}}}}}});
         bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}}}}, {"default_model", ""}}});
+        CHECK(throws_invalid_argument(
+            [&]() { (void)parse_models_config(ordered_json::parse(R"({"models":{"m":{"path":"/m.gguf"}}})"), {0, 1}, -1, 4096, {}, {}, "qwen4", {}, "other"); }));
     }
 
     void test_single_model_config()
@@ -272,10 +307,29 @@ namespace
         CHECK(cfg.models[0].split == -1);
         CHECK(cfg.models[0].context == 4096);
         CHECK(cfg.models[0].dflash.empty());
+        CHECK(cfg.models[0].backend == "qwen4");
+        CHECK(cfg.models[0].ple.empty());
+        CHECK(cfg.models[0].chat_template_codec == "auto");
 
         const auto cfg_dflash = lajilao::server::single_model_config(
             "/tmp/m.gguf", {0, 1}, -1, 4096, "/tmp/dflash.gguf");
         CHECK(cfg_dflash.models[0].dflash == "/tmp/dflash.gguf");
+
+        const auto cfg_qwen4 = lajilao::server::single_model_config(
+            "/tmp/m.gguf", {0, 1}, -1, 4096, {}, "/tmp/ple.gguf");
+        CHECK(cfg_qwen4.models[0].ple == "/tmp/ple.gguf");
+        CHECK(cfg_qwen4.models[0].backend == "qwen4");
+        const auto cfg_glimmer = lajilao::server::single_model_config(
+            "/tmp/m.gguf", {0, 1}, -1, 4096, {}, {}, "glimmer");
+        CHECK(cfg_glimmer.models[0].backend == "glimmer");
+        CHECK(cfg_glimmer.models[0].chat_template_codec == "auto");
+        const auto cfg_codec = lajilao::server::single_model_config(
+            "/tmp/m.gguf", {0, 1}, -1, 4096, {}, {}, "qwen4", "qwen4");
+        CHECK(cfg_codec.models[0].chat_template_codec == "qwen4");
+        CHECK(throws_invalid_argument([&]() {
+            (void)lajilao::server::single_model_config(
+                "/tmp/m.gguf", {0, 1}, -1, 4096, {}, {}, "qwen4", "bogus");
+        }));
     }
 
     struct FakeModel
@@ -295,9 +349,9 @@ namespace
         using lajilao::server::ModelCache;
         using lajilao::server::ModelSpec;
         const std::vector<ModelSpec> specs = {
-            {"A", "/a.gguf", {0, 1}, -1, 4096, {}},
-            {"B", "/b.gguf", {0, 1}, -1, 2048, {}},
-            {"bad", "/bad.gguf", {0, 1}, -1, 4096, {}},
+            {"A", "/a.gguf", {0, 1}, -1, 4096, {}, {}, "qwen4", "auto"},
+            {"B", "/b.gguf", {0, 1}, -1, 2048, {}, {}, "qwen4", "auto"},
+            {"bad", "/bad.gguf", {0, 1}, -1, 4096, {}, {}, "qwen4", "auto"},
         };
         std::vector<std::string> events;
         ModelCache<FakeModel> cache(
@@ -603,6 +657,126 @@ namespace
         CHECK(plain.tool_calls.empty());
     }
 
+    void test_qwen4_chat_template_and_parser()
+    {
+        using namespace lajilao::server;
+        const ChatMessage user{"user", "What is the weather in Paris?", "", {}, "", ""};
+        CHECK(render_qwen4_chat_prompt({user}, 256) ==
+              "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
+              "<|im_start|>user\nWhat is the weather in Paris?<|im_end|>\n"
+              "<|im_start|>assistant\n<think>");
+        CHECK(render_qwen4_chat_prompt({user}, 0) ==
+              "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+              "<|im_start|>user\nWhat is the weather in Paris?<|im_end|>\n"
+              "<|im_start|>assistant\n<think></think>");
+        CHECK(render_qwen4_chat_prompt({user}, 32).find(
+                  "Reasoning effort is set to high.") != std::string::npos);
+
+        std::vector<ToolDefinition> tools;
+        ToolDefinition bash;
+        bash.name = "bash";
+        bash.description = "Run shell";
+        bash.parameters = {{"type", "object"},
+                           {"properties", {{"command", {{"type", "string"}}},
+                                           {"limit", {{"type", "integer"}}}}}};
+        tools.push_back(bash);
+        const std::string tp = render_qwen4_chat_prompt({user}, 256, tools);
+        CHECK(tp.find("# Tools") != std::string::npos);
+        CHECK(tp.find("<tools>\n{\"type\": \"function\"") != std::string::npos);
+        CHECK(tp.find("<function={function-name}>") != std::string::npos);
+
+        ChatMessage assistant;
+        assistant.role = "assistant";
+        assistant.reasoning_content = "need shell";
+        assistant.content = "checking";
+        assistant.tool_calls.push_back(ToolCall{"call_1", "bash", "{\"command\":\"ls -la\"}"});
+        ChatMessage tool_msg;
+        tool_msg.role = "tool";
+        tool_msg.content = "a.txt";
+        ChatMessage user2{"user", "next", "", {}, "", ""};
+        const std::string hp = render_qwen4_chat_prompt({user, assistant, tool_msg, user2}, 8);
+        CHECK(hp.find("Reasoning effort is set to low.") != std::string::npos);
+        CHECK(hp.find("<|im_start|>assistant\n<think>need shell</think>checking"
+                      "<tool_call>\n<function=bash>\n<parameter=command>\nls -la\n"
+                      "</parameter>\n</function>\n</tool_call><|im_end|>\n"
+                      "<|im_start|>tool\na.txt\n<|im_end|>\n") != std::string::npos);
+
+        ChatOutput out = parse_qwen4_chat_output(
+            "<think>plan</think>answer\n"
+            "<tool_call>\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n"
+            "<parameter=limit>\n5\n</parameter>\n</function>\n</tool_call>",
+            tools, true);
+        CHECK(out.reasoning == "plan");
+        CHECK(out.content == "answer\n");
+        CHECK(out.tool_calls.size() == 1);
+        CHECK(out.tool_calls[0].name == "bash");
+        const auto args = nlohmann::json::parse(out.tool_calls[0].arguments);
+        CHECK(args.at("command") == "ls -la");
+        CHECK(args.at("limit") == 5);
+
+        ChatOutput partial = parse_qwen4_chat_output("<think>still thinking", tools, true);
+        CHECK(partial.reasoning == "still thinking");
+        CHECK(partial.content.empty());
+        CHECK(partial.tool_calls.empty());
+        ChatOutput mid = parse_qwen4_chat_output(
+            "<think>done</think>visible<tool_call>\n<function=bash>\n", tools, true);
+        CHECK(mid.reasoning == "done");
+        CHECK(mid.content == "visible");
+        CHECK(mid.tool_calls.empty());
+        ChatOutput off = parse_qwen4_chat_output("visible answer", tools, false);
+        CHECK(off.reasoning.empty());
+        CHECK(off.content == "visible answer");
+    }
+
+    void test_monitor_prefill_progress()
+    {
+        using namespace lajilao::server;
+        MonitorStore monitor;
+        const std::string id = monitor.begin("POST", "/v1/completions", "qwen4", false, "hi",
+                                             "{}");
+        monitor.mark_started(id);
+        // 20 of 100 prompt tokens came from the prefix KV cache.
+        monitor.set_phase(id, "prefill", 100, 0, 20);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        monitor.set_prefill_progress(id, 60, 100);
+        const auto live = monitor.current_inference();
+        CHECK(live["active"] == true);
+        CHECK(live["phase"] == "prefill");
+        CHECK(live["prefill_done_tokens"] == 60);
+        CHECK(live["prefill_total_tokens"] == 100);
+        CHECK(live["prefill_tokens"] == 40);
+        CHECK(live["prefill_speed_tps"].is_number());
+        CHECK(live["prefill_finished"] == false);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        monitor.set_phase(id, "decode", 100, 1);
+        const auto record = monitor.get(id);
+        CHECK(record["prefill_s"].is_number());
+        CHECK(record["prefill_tps"].is_number());
+        CHECK(record["prefill_done_tokens"] == 100);
+        CHECK(record["prefill_tokens"] == 80);
+
+        // Baseline progress (DFlash2 path discovers its reusable prefix internally).
+        const std::string id2 = monitor.begin("POST", "/v1/completions", "glimmer", false,
+                                              "hi", "{}");
+        monitor.mark_started(id2);
+        monitor.set_phase(id2, "prefill", 100, 0);
+        monitor.set_prefill_progress(id2, 30, 100, true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        monitor.set_prefill_progress(id2, 70, 100);
+        const auto live2 = monitor.current_inference();
+        CHECK(live2["prefill_done_tokens"] == 70);
+        CHECK(live2["prefill_tokens"] == 40);
+        CHECK(live2["prefill_total_tokens"] == 100);
+        monitor.set_phase(id2, "decode", 100, 0);
+        monitor.finish(id2, 200,
+                       nlohmann::json{{"prompt_tokens", 100}, {"completion_tokens", 0}},
+                       "stop", "", "", "");
+        const auto summary = monitor.summary();
+        CHECK(summary["average_prefill_tps"].is_number());
+        CHECK(summary["average_prefill_tps"].get<double>() > 0.0);
+    }
+
     void test_parse_params()
     {
         nlohmann::json body = {
@@ -684,6 +858,8 @@ int main()
     test_tools_prompt_and_render();
     test_parse_chat_messages_tool_history();
     test_parse_chat_output_tools();
+    test_qwen4_chat_template_and_parser();
+    test_monitor_prefill_progress();
     test_parse_params();
     std::cout << (g_failures == 0 ? "OK" : "FAILED") << " (" << g_checks << " checks, "
               << g_failures << " failures)\n";

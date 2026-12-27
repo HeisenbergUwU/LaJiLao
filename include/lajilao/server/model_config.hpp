@@ -16,6 +16,17 @@ namespace lajilao::server
         int context = 4096;
         // Optional DFlash2 draft GGUF. Empty disables speculative decoding.
         std::string dflash;
+        // Qwen4 PLE shard path (required when backend is "qwen4").
+        std::string ple;
+        // "qwen4" (default) or "glimmer".
+        std::string backend = "qwen4";
+        // "auto" (detect from the model's chat template), or an explicit
+        // "qwen4" / "glimmer" codec override.
+        std::string chat_template_codec = "auto";
+        // Qwen4 speculative decode options: spec=-1 keeps backend default (7);
+        // lookup=false disables suffix-lookup drafting.
+        int spec = -1;
+        bool lookup = true;
     };
 
     struct ModelsConfig
@@ -31,16 +42,25 @@ namespace lajilao::server
     //     "split": -1, "context": 4096, "dflash": "/path/to/draft.gguf"}}}
     // Omitted optional fields inherit the fallback values. `default_override`, when
     // non-empty, takes precedence over the file's default_model. An omitted `dflash`
-    // inherits fallback_dflash; null or "" explicitly disables DFlash2.
+    // inherits fallback_dflash; null or "" explicitly disables DFlash2. An omitted
+    // `backend` inherits fallback_backend (default "qwen4"); an omitted `ple`
+    // inherits fallback_ple. An omitted `chat_template_codec` inherits
+    // fallback_chat_template_codec (default "auto").
     ModelsConfig parse_models_config(const nlohmann::ordered_json &root,
                                      const std::vector<int> &fallback_gpus,
                                      int fallback_split, int fallback_context,
                                      const std::string &default_override = {},
-                                     const std::string &fallback_dflash = {});
+                                     const std::string &fallback_dflash = {},
+                                     const std::string &fallback_backend = "qwen4",
+                                     const std::string &fallback_ple = {},
+                                     const std::string &fallback_chat_template_codec = "auto");
 
     // Legacy single-model mode: the model is named by its path and is the default.
     ModelsConfig single_model_config(const std::string &path, const std::vector<int> &gpus,
                                      int split, int context,
-                                     const std::string &dflash = {});
+                                     const std::string &dflash = {},
+                                     const std::string &ple = {},
+                                     const std::string &backend = "qwen4",
+                                     const std::string &chat_template_codec = "auto");
 
 } // namespace lajilao::server

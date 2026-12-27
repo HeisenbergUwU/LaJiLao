@@ -4,14 +4,16 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Lajilao · Monitor</title>
-    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="icon" href="/favicon.png" type="image/png" />
     <script>
       try {
+        const saved = localStorage.getItem("lajilao.theme");
         document.documentElement.dataset.theme =
-          localStorage.getItem("lajilao.theme") ||
-          (matchMedia("(prefers-color-scheme: dark)").matches
-            ? "dark"
-            : "light");
+          saved === "light" || saved === "dark"
+            ? saved
+            : matchMedia("(prefers-color-scheme: dark)").matches
+              ? "dark"
+              : "light";
       } catch {}
     </script>
     <style>
@@ -41,6 +43,9 @@
         --px-mem: #22c55e;
         --px-disk: #3b82f6;
         --px-gpu: #a855f7;
+        --px-gpu-idle: #22c55e;
+        --px-gpu-warn: #eab308;
+        --px-gpu-hot: #ef4444;
         --px-outline: #1e293b;
         --px-cpu-off: #fed7aa;
         --px-mem-off: #bbf7d0;
@@ -71,6 +76,9 @@
         --px-mem-off: #14361f;
         --px-disk-off: #172b4d;
         --px-gpu-off: #34204d;
+        --px-gpu-idle: #4ade80;
+        --px-gpu-warn: #facc15;
+        --px-gpu-hot: #f87171;
         --px-hot: #fb7185;
         --px-shadow: rgba(0, 0, 0, 0.5);
         color-scheme: dark;
@@ -1198,6 +1206,38 @@
         max-height: 320px;
         overflow: auto;
       }
+      .tool-calls {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        margin: 7px 0 9px;
+      }
+      .tool-call {
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        background: var(--surface-2);
+        overflow: hidden;
+      }
+      .tool-call summary {
+        cursor: pointer;
+        user-select: none;
+        padding: 6px 9px;
+        font: 11px var(--mono);
+        color: var(--ink-soft);
+      }
+      .tool-call pre {
+        margin: 0;
+        padding: 8px 10px;
+        border-top: 1px solid var(--line-soft);
+        font: 11px/1.5 var(--mono);
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        max-height: 240px;
+        overflow: auto;
+      }
+      .msg__body:empty:not(.streaming) {
+        display: none;
+      }
       .about-row pre {
         margin: 0;
         padding: 9px 10px;
@@ -1209,12 +1249,255 @@
         overflow-wrap: anywhere;
         max-width: 760px;
       }
+      /* === Monitor status: minimal sections + warm minimalist icons === */
+      :root {
+        --mon-icon-ink: #5b4a42;
+        --mon-icon-idle: #22c55e;
+        --mon-icon-warn: #eab308;
+        --mon-icon-hot: #ef4444;
+      }
+      [data-theme="dark"] {
+        --mon-icon-ink: #d8c6bb;
+        --mon-icon-idle: #4ade80;
+        --mon-icon-warn: #facc15;
+        --mon-icon-hot: #f87171;
+      }
+      .monitor-section {
+        margin-top: 12px;
+      }
+      .monitor-section.hardware {
+        margin-top: 18px;
+      }
+      .metric-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 1px;
+        background: var(--line);
+        border-bottom: 1px solid var(--line);
+      }
+      .metric-grid.sched {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+      }
+      .metric-grid .metric {
+        min-width: 0;
+        padding: 13px 15px;
+        background: var(--bg);
+      }
+      .metric-grid .metric.wide {
+        grid-column: span 2;
+      }
+      .monitor-section #gpu-panel {
+        border-top: 1px solid var(--line);
+      }
+      .mon-icon {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 82px;
+        margin: 8px 0 4px;
+        color: var(--mon-icon-ink);
+      }
+      .mon-icon svg {
+        width: 68px;
+        height: 68px;
+        display: block;
+        overflow: visible;
+      }
+      .core-dots {
+        display: grid;
+        grid-template-columns: repeat(var(--cols, 16), 9px);
+        gap: 4px;
+        justify-content: center;
+        margin: 2px 0 8px;
+      }
+      .core-dot {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: var(--line);
+        transition:
+          background 0.2s,
+          box-shadow 0.2s;
+      }
+      .core-dot[data-level="idle"] {
+        background: var(--mon-icon-idle);
+        box-shadow: 0 0 5px var(--mon-icon-idle);
+      }
+      .core-dot[data-level="warn"] {
+        background: var(--mon-icon-warn);
+        box-shadow: 0 0 5px var(--mon-icon-warn);
+      }
+      .core-dot[data-level="hot"] {
+        background: var(--mon-icon-hot);
+        box-shadow: 0 0 7px var(--mon-icon-hot);
+      }
+      .mem-meter {
+        height: 10px;
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        background: var(--surface-2);
+        overflow: hidden;
+        margin: 5px 0 9px;
+      }
+      .mem-meter > i {
+        display: block;
+        height: 100%;
+        width: 0;
+        border-radius: 999px;
+        background: var(--mon-icon-idle);
+        transition:
+          width 0.25s,
+          background 0.25s;
+      }
+      .mem-meter > i[data-level="idle"] {
+        background: var(--mon-icon-idle);
+      }
+      .mem-meter > i[data-level="warn"] {
+        background: var(--mon-icon-warn);
+      }
+      .mem-meter > i[data-level="hot"] {
+        background: var(--mon-icon-hot);
+      }
+      .mem-meter > i[data-level="off"] {
+        background: var(--line);
+      }
+      .gpu .mon-icon {
+        min-height: 124px;
+        margin: 10px 0 8px;
+      }
+      .mon-icon svg.mi-gpu {
+        width: 184px;
+        height: 112px;
+        max-width: 100%;
+      }
+      .gpu-topo {
+        border-top: 1px solid var(--line);
+        padding: 13px 15px 14px;
+      }
+      .topo-fabric {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(112px, auto) minmax(0, 1fr);
+        align-items: center;
+        gap: 12px;
+      }
+      .topo-fabric.single {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .topo-node {
+        min-width: 0;
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        padding: 8px 10px;
+        background: var(--surface-2);
+      }
+      .topo-node-title {
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 12px;
+        font-weight: 600;
+      }
+      .topo-node-name {
+        margin-top: 2px;
+        font-size: 11px;
+        color: var(--ink-muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .topo-node-meta {
+        margin-top: 3px;
+        font: 10px var(--mono);
+        color: var(--ink-muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .topo-link {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 4px;
+        text-align: center;
+        min-width: 0;
+      }
+      .topo-link::before {
+        content: "";
+        position: absolute;
+        z-index: 0;
+        left: -8px;
+        right: -8px;
+        top: 10px;
+        height: 1px;
+        background: var(--line);
+      }
+      .topo-link-badge {
+        position: relative;
+        z-index: 1;
+        padding: 2px 9px;
+        border: 1px solid var(--ink);
+        border-radius: 999px;
+        background: var(--bg);
+        color: var(--ink);
+        font: 600 11px/1.4 var(--mono);
+      }
+      .topo-link-badge.nv {
+        border-color: var(--mon-icon-idle);
+        color: var(--mon-icon-idle);
+      }
+      .topo-link-sub {
+        position: relative;
+        z-index: 1;
+        padding: 0 4px;
+        background: var(--bg);
+        font-size: 10px;
+        color: var(--ink-muted);
+        line-height: 1.35;
+      }
+      .topo-root {
+        display: flex;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+        margin-top: 10px;
+        padding-top: 9px;
+        border-top: 1px dashed var(--line);
+        font: 10px var(--mono);
+        color: var(--ink-muted);
+      }
+      @media (max-width: 900px) {
+        .metric-grid,
+        .metric-grid.sched {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .metric-grid .metric.wide {
+          grid-column: span 2;
+        }
+      }
+      @media (max-width: 640px) {
+        .topo-fabric {
+          grid-template-columns: 1fr;
+        }
+        .topo-link::before {
+          display: none;
+        }
+      }
+      @media (max-width: 640px) {
+        .metric-grid,
+        .metric-grid.sched {
+          grid-template-columns: 1fr;
+        }
+        .metric-grid .metric.wide {
+          grid-column: auto;
+        }
+      }
     </style>
   </head>
   <body>
     <header class="topbar">
       <div class="brand" id="brand-btn" title="lajilao">
-        <img src="/logo.svg" alt="" width="18" height="18" />lajilao
+        <img src="/logo.png" alt="" width="22" height="22" />lajilao
       </div>
       <nav class="tabs" role="tablist" data-i18n-aria-label="nav_views" aria-label="视图">
         <button class="st-tab" role="tab" data-tab="chat" aria-selected="true" data-i18n="tab_chat">对话</button>
@@ -1277,64 +1560,9 @@
             </div>
           </div>
           <div id="monitor-error" class="notice" role="status" hidden></div>
-          <div class="cards">
-            <div class="card">
-              <div class="label" data-i18n="ai_state">AI 推理状态</div>
-              <div id="inference-phase" class="value">idle</div>
-              <div id="inference-detail" class="small" data-i18n="no_active_requests">没有活跃请求</div>
-            </div>
-            <div class="card">
-              <div class="label" data-i18n="live_speed">实时推理速度</div>
-              <div id="live-speed" class="value">—</div>
-              <div id="live-speed-meta" class="small" data-i18n="live_idle_meta">空闲时显示平均 decode</div>
-            </div>
-            <div class="card">
-              <div class="label" data-i18n="model_state">模型状态</div>
-              <div id="model-state" class="value">
-                <span class="dot"></span><span id="loaded-text" data-i18n="connecting">连接中…</span>
-              </div>
-              <div id="model-name" class="model">/api/status</div>
-            </div>
-            <div class="card">
-              <div class="label" data-i18n="queue_active">队列 / 活跃</div>
-              <div id="queue-text" class="value">—</div>
-              <div id="active-text" class="small" data-i18n="waiting_state">等待状态</div>
-            </div>
-            <div class="card">
-              <div class="label" data-i18n="total_requests">累计请求</div>
-              <div id="total-requests" class="value">—</div>
-              <div id="retained-text" class="small" data-i18n="retained_100">保留最近 100 条</div>
-            </div>
-            <div class="card">
-              <div class="label" data-i18n="total_tokens">累计 tokens</div>
-              <div id="total-tokens" class="value">—</div>
-              <div id="token-split" class="small" data-i18n="prompt_completion">prompt / completion</div>
-            </div>
-            <div class="card">
-              <div class="label" data-i18n="avg_ttft">平均首 token</div>
-              <div id="avg-ttft" class="value">—</div>
-              <div id="avg-wall" class="small" data-i18n="avg_total_placeholder">平均总耗时 —</div>
-            </div>
-            <div class="card">
-              <div class="label" data-i18n="avg_decode">平均 decode</div>
-              <div id="avg-speed" class="value">—</div>
-              <div class="small" data-i18n="avg_decode_hint">首 token 之后估算</div>
-            </div>
-            <div class="card">
-              <div class="label" data-i18n="uptime">运行时间</div>
-              <div id="uptime" class="value">—</div>
-              <div id="server-addr" class="small">—</div>
-            </div>
-            <div class="card">
-              <div class="label" data-i18n="success_error">成功 / 错误</div>
-              <div id="result-counts" class="value">—</div>
-              <div id="finish-info" class="small" data-i18n="retained_stats">保留记录统计</div>
-            </div>
-          </div>
-
-          <section class="panel" id="system-panel" style="margin-top: 12px">
+          <section class="panel monitor-section hardware" id="system-panel">
             <div class="panel-bar">
-              <h2 data-i18n="system">系统</h2>
+              <h2 data-i18n="sec_hardware">硬件设备</h2>
               <span class="small" id="host-meta"></span>
             </div>
             <div class="sys-grid" id="system-grid">
@@ -1342,37 +1570,70 @@
                 <div class="sys-head">
                   <span>CPU</span><b id="cpu-percent">—</b>
                 </div>
-                <div class="px-art" id="cpu-art" data-icon="cpu"></div>
+                <div class="mon-icon" id="cpu-art" data-icon="cpu"></div>
+                <div class="core-dots" id="cpu-cores" aria-label="CPU cores"></div>
                 <div class="small" id="cpu-meta">—</div>
               </div>
               <div class="sys-item">
                 <div class="sys-head">
                   <span data-i18n="memory">内存</span><b id="mem-percent">—</b>
                 </div>
-                <div class="px-art" id="mem-art" data-icon="mem"></div>
+                <div class="mon-icon" id="mem-art" data-icon="mem"></div>
+                <div class="mem-meter" id="mem-meter"><i id="mem-meter-fill"></i></div>
                 <div class="small" id="mem-meta">—</div>
               </div>
               <div class="sys-item">
                 <div class="sys-head">
                   <span data-i18n="disk_root">硬盘 /</span><b id="disk-percent">—</b>
                 </div>
-                <div class="px-art" id="disk-art" data-icon="disk"></div>
+                <div class="mon-icon" id="disk-art" data-icon="disk"></div>
                 <div class="small" id="disk-meta">—</div>
               </div>
               <div class="sys-item">
                 <div class="sys-head">
-                  <span data-i18n="load">负载</span><b id="load-avg">—</b>
+                  <span>PCIE</span><b id="pcie-summary">—</b>
                 </div>
-                <div class="small" id="load-meta">—</div>
-                <div class="small" id="kernel-meta"></div>
+                <div class="mon-icon" id="pcie-art" data-icon="pcie"></div>
+                <div class="small" id="pcie-meta">—</div>
+                <div class="small" id="pcie-bus">—</div>
               </div>
+            </div>
+            <div id="gpu-panel">
+              <div class="panel-bar">
+                <h2>GPU</h2>
+                <span class="small" id="gpu-note"></span>
+              </div>
+              <div class="gpu-grid" id="gpu-grid"></div>
+              <div class="gpu-topo" id="gpu-topo" hidden></div>
             </div>
           </section>
 
-          <section class="panel" style="margin-top: 12px">
+          <section class="panel monitor-section" id="schedule-panel">
             <div class="panel-bar">
-              <h2 data-i18n="state_machine">状态机</h2>
+              <h2 data-i18n="sec_scheduler">调度状态</h2>
               <span class="small" id="state-note"></span>
+            </div>
+            <div class="metric-grid sched">
+              <div class="metric">
+                <div class="label" data-i18n="ai_state">AI 推理状态</div>
+                <div id="inference-phase" class="value">idle</div>
+                <div id="inference-detail" class="small" data-i18n="no_active_requests">没有活跃请求</div>
+              </div>
+              <div class="metric">
+                <div class="label" data-i18n="live_speed">实时推理速度</div>
+                <div id="live-speed" class="value">—</div>
+                <div id="live-speed-meta" class="small" data-i18n="live_idle_meta">空闲时显示平均 decode</div>
+              </div>
+              <div class="metric">
+                <div class="label" data-i18n="live_prefill">实时 prefill 速度</div>
+                <div id="live-prefill" class="value">—</div>
+                <div id="live-prefill-meta" class="small" data-i18n="live_prefill_idle">空闲时显示平均 prefill</div>
+              </div>
+              <div class="metric">
+                <div class="label" data-i18n="queue_active">队列 / 活跃</div>
+                <div id="queue-text" class="value">—</div>
+                <div id="active-text" class="small" data-i18n="waiting_state">等待状态</div>
+              </div>
             </div>
             <div class="state-machine">
               <div class="state-current">
@@ -1385,18 +1646,52 @@
             </div>
           </section>
 
-          <section class="panel" id="gpu-panel" style="margin-top: 12px">
+          <section class="panel monitor-section" id="model-panel">
             <div class="panel-bar">
-              <h2>GPU</h2>
-              <span class="small" id="gpu-note"></span>
+              <h2 data-i18n="sec_models">模型监控</h2>
+              <span class="small" id="model-count"></span>
             </div>
-            <div class="gpu-grid" id="gpu-grid"></div>
-          </section>
-
-          <section class="panel" style="margin-top: 12px">
+            <div class="metric-grid">
+              <div class="metric wide">
+                <div class="label" data-i18n="model_state">模型状态</div>
+                <div id="model-state" class="value">
+                  <span class="dot"></span><span id="loaded-text" data-i18n="connecting">连接中…</span>
+                </div>
+                <div id="model-name" class="model">/api/status</div>
+              </div>
+              <div class="metric">
+                <div class="label" data-i18n="uptime">运行时间</div>
+                <div id="uptime" class="value">—</div>
+                <div id="server-addr" class="small">—</div>
+              </div>
+              <div class="metric">
+                <div class="label" data-i18n="total_requests">累计请求</div>
+                <div id="total-requests" class="value">—</div>
+                <div id="retained-text" class="small" data-i18n="retained_100">保留最近 100 条</div>
+              </div>
+              <div class="metric">
+                <div class="label" data-i18n="total_tokens">累计 tokens</div>
+                <div id="total-tokens" class="value">—</div>
+                <div id="token-split" class="small" data-i18n="prompt_completion">prompt / completion</div>
+              </div>
+              <div class="metric">
+                <div class="label" data-i18n="avg_ttft">平均首 token</div>
+                <div id="avg-ttft" class="value">—</div>
+                <div id="avg-wall" class="small" data-i18n="avg_total_placeholder">平均总耗时 —</div>
+              </div>
+              <div class="metric">
+                <div class="label" data-i18n="avg_decode">平均 decode</div>
+                <div id="avg-speed" class="value">—</div>
+                <div class="small" data-i18n="avg_decode_hint">首 token 之后估算</div>
+              </div>
+              <div class="metric">
+                <div class="label" data-i18n="success_error">成功 / 错误</div>
+                <div id="result-counts" class="value">—</div>
+                <div id="finish-info" class="small" data-i18n="retained_stats">保留记录统计</div>
+              </div>
+            </div>
             <div class="panel-bar">
               <h2 data-i18n="configured_models">已配置模型</h2>
-              <span class="small" id="model-count"></span>
             </div>
             <div style="overflow: auto">
               <table class="models-table">
@@ -1452,6 +1747,7 @@
                     <div class="fact"><span>Prompt tokens</span><b id="detail-prompt">—</b></div>
                     <div class="fact"><span>Completion tokens</span><b id="detail-tokens">—</b></div>
                     <div class="fact"><span data-i18n="decode_speed">Decode 速度</span><b id="detail-speed">—</b></div>
+                    <div class="fact"><span data-i18n="prefill_speed">Prefill 速度</span><b id="detail-prefill">—</b></div>
                     <div class="fact"><span data-i18n="label_model">模型</span><b id="detail-model">—</b></div>
                     <div class="fact"><span>HTTP</span><b id="detail-http">—</b></div>
                     <div class="fact"><span data-i18n="response_format">响应格式</span><b id="detail-format">—</b></div>
@@ -1487,7 +1783,7 @@
           <div class="chat-head">
             <div>
               <h1 data-i18n="chat_title">对话</h1>
-              <p id="chat-sub">Muse-Glimmer 1.5 · 双卡 tensor parallel · DFlash2</p>
+              <p id="chat-sub" class="small" hidden></p>
             </div>
             <div class="chat-actions">
               <button id="new-chat" type="button" data-i18n="new_chat">新对话</button>
@@ -1517,7 +1813,7 @@
           <div class="about-sections">
             <div class="about-row">
               <h2 data-i18n="api_base_title">基础地址</h2>
-              <p data-i18n-html="api_base_html">OpenAI 兼容前缀：<code>/v1</code> · 默认监听 <code>http://127.0.0.1:7999</code> · 支持流式 SSE 与非流式 JSON。</p>
+              <p data-i18n-html="api_base_html">OpenAI 兼容前缀：<code>/v1</code> · 当前地址 <code id="api-base-url"></code> · 支持流式 SSE 与非流式 JSON。</p>
             </div>
             <div class="about-row">
               <h2 data-i18n="api_endpoints_title">接口列表</h2>
@@ -1576,6 +1872,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           model: localStorage.getItem("lajilao.model") || "",
           health: null,
           serverStatus: null,
+          statusAt: 0,
           summary: {},
           records: [],
           selected: null,
@@ -1611,13 +1908,22 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           auth_note:
             "保存在 sessionStorage，仅当前标签页使用；请求通过 Authorization: Bearer 发送。",
           monitor_title: "监控",
-          monitor_sub: "模型、显存、引擎状态与每一次 API 请求。",
+          monitor_sub: "硬件设备、调度状态、模型监控与每一次 API 请求。",
+          sec_hardware: "硬件设备",
+          sec_scheduler: "调度状态",
+          sec_models: "模型监控",
+          gpu_topo_root: "PCIe 根桥 / CPU",
           refresh: "刷新",
           clear_selection_title: "只清空当前页面选择的请求详情",
           clear_selection: "取消选择",
           ai_state: "AI 推理状态",
           live_speed: "实时推理速度",
           live_idle_meta: "空闲时显示平均 decode",
+          live_prefill: "实时 prefill 速度",
+          live_prefill_idle: "空闲时显示平均 prefill",
+          prefill_progress: "{time} · prefill {done}/{total} tokens",
+          prefill_waiting: "等待 prefill",
+          prefill_speed: "Prefill 速度",
           model_state: "模型状态",
           queue_active: "队列 / 活跃",
           waiting_state: "等待状态",
@@ -1674,6 +1980,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           monitor_foot:
             "请求记录保存在服务端内存（最近 100 条），刷新页面不丢失，重启 lajilao-server 后清空。",
           chat_title: "对话",
+          chat_model_weights: "模型权重：{name}",
           new_chat: "新对话",
           message_placeholder: "输入消息…（Enter 发送，Shift+Enter 换行）",
           message_aria: "消息",
@@ -1683,7 +1990,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           api_sub: "OpenAI 兼容 API 与监控接口。",
           api_base_title: "基础地址",
           api_base_html:
-            "OpenAI 兼容前缀：<code>/v1</code> · 默认监听 <code>http://127.0.0.1:7999</code> · 支持流式 SSE 与非流式 JSON。",
+            "OpenAI 兼容前缀：<code>/v1</code> · 当前地址 <code id=\"api-base-url\"></code> · 支持流式 SSE 与非流式 JSON。",
           api_endpoints_title: "接口列表",
           api_col_method: "方法",
           api_col_path: "路径",
@@ -1751,6 +2058,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           note_error: "错误信息。",
           user_label: "你",
           thinking: "思考过程",
+          tool_call_summary: "工具调用：{name}",
           thinking_in_progress: "思考过程 · 思考中…",
           no_models_available:
             "还没有可用模型，请确认 lajilao-server 已启动。",
@@ -1758,7 +2066,6 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           server_returned_error: "服务端返回错误",
           generation_stopped: "已停止生成",
           loaded_suffix: " · 已加载",
-          chat_sub: "{model} · 双卡 tensor parallel · DFlash2",
           clipboard_unavailable: "剪贴板不可用，请手动选择文本复制。",
           need_api_key: "需要 API Key",
           api_key_saved: "API Key 已保存，正在重新连接…",
@@ -1790,7 +2097,11 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           auth_note:
             "Stored in sessionStorage for this tab only; requests are sent with Authorization: Bearer.",
           monitor_title: "Monitor",
-          monitor_sub: "Model, VRAM, engine state, and every API request.",
+          monitor_sub: "Hardware, scheduler state, model telemetry, and every API request.",
+          sec_hardware: "Hardware",
+          sec_scheduler: "Scheduler",
+          sec_models: "Model telemetry",
+          gpu_topo_root: "PCIe root / CPU",
           refresh: "Refresh",
           clear_selection_title:
             "Clear only the selected request detail on this page",
@@ -1798,6 +2109,11 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           ai_state: "Inference state",
           live_speed: "Live decode speed",
           live_idle_meta: "Shows average decode while idle",
+          live_prefill: "Live prefill speed",
+          live_prefill_idle: "Shows average prefill while idle",
+          prefill_progress: "{time} · prefill {done}/{total} tokens",
+          prefill_waiting: "Waiting for prefill",
+          prefill_speed: "Prefill speed",
           model_state: "Model state",
           queue_active: "Queue / active",
           waiting_state: "Waiting for state",
@@ -1854,6 +2170,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           monitor_foot:
             "Request records are kept in server memory (last 100); refreshing keeps them, restarting lajilao-server clears them.",
           chat_title: "Chat",
+          chat_model_weights: "Model weights: {name}",
           new_chat: "New chat",
           message_placeholder:
             "Type a message… (Enter to send, Shift+Enter for newline)",
@@ -1864,7 +2181,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           api_sub: "OpenAI-compatible API and monitoring endpoints.",
           api_base_title: "Base URL",
           api_base_html:
-            "OpenAI-compatible prefix: <code>/v1</code> · default listen <code>http://127.0.0.1:7999</code> · supports streaming SSE and non-streaming JSON.",
+            "OpenAI-compatible prefix: <code>/v1</code> · current address <code id=\"api-base-url\"></code> · supports streaming SSE and non-streaming JSON.",
           api_endpoints_title: "Endpoints",
           api_col_method: "Method",
           api_col_path: "Path",
@@ -1932,6 +2249,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           note_error: "Error message.",
           user_label: "You",
           thinking: "Thinking",
+          tool_call_summary: "Tool call: {name}",
           thinking_in_progress: "Thinking · in progress…",
           no_models_available:
             "No models available; check that lajilao-server is running.",
@@ -1939,7 +2257,6 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           server_returned_error: "Server returned an error",
           generation_stopped: "Generation stopped",
           loaded_suffix: " · loaded",
-          chat_sub: "{model} · dual-GPU tensor parallel · DFlash2",
           clipboard_unavailable:
             "Clipboard unavailable; select and copy the text manually.",
           need_api_key: "API key required",
@@ -1964,7 +2281,24 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
       function renderChatSub() {
         const el = $("chat-sub");
         if (!el) return;
-        el.textContent = tr("chat_sub", { model: state.model || "Muse-Glimmer 1.5" });
+        const st = state.serverStatus || {};
+        const loadedId = st.loaded_model || state.model || "";
+        const models = Array.isArray(st.models) ? st.models : [];
+        const info =
+          models.find((m) => m.id === loadedId) ||
+          models.find((m) => m.loaded) ||
+          null;
+        const path = info && info.path ? String(info.path) : "";
+        const name = path ? path.split(/[\\/]/).pop() : loadedId;
+        if (!name) {
+          el.hidden = true;
+          el.textContent = "";
+          el.title = "";
+          return;
+        }
+        el.hidden = false;
+        el.textContent = tr("chat_model_weights", { name });
+        el.title = path || name;
       }
       function applyLanguage() {
         document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
@@ -2093,7 +2427,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
         const n = $("view-" + e);
         (n && n.classList.add("active"),
           e === "monitor" && pollMonitor(),
-          e === "chat" && (scrollMessages(), $("input").focus()));
+          e === "chat" && (pollMonitor(), scrollMessages(), $("input").focus()));
       }
       function showMonitorError(e) {
         const n = $("monitor-error");
@@ -2108,6 +2442,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           if (!e.ok) throw new Error("status HTTP " + e.status);
           if (!n.ok) throw new Error("requests HTTP " + n.status);
           state.serverStatus = await e.json();
+          state.statusAt = performance.now();
           const t = await n.json();
           ((state.summary = t.summary || {}),
             (state.records = Array.isArray(t.requests) ? t.requests : []),
@@ -2178,7 +2513,8 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           text(
             "server-addr",
             `${e.host || "127.0.0.1"}:${e.port || ""} · uptime`,
-          ));
+          ),
+          renderChatSub());
       }
       function renderInference() {
         const e = state.serverStatus || {},
@@ -2221,6 +2557,69 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
                 speed((state.summary || {}).average_decode_tps),
               ),
               text("live-speed-meta", tr("idle_avg_decode")));
+        const preTps =
+            typeof n.prefill_speed_tps == "number" && isFinite(n.prefill_speed_tps)
+              ? n.prefill_speed_tps
+              : null,
+          preDone = Number(n.prefill_done_tokens) || 0,
+          preTotal = Number(n.prefill_total_tokens || n.prompt_tokens) || 0,
+          preElapsed = typeof n.prefill_elapsed_s == "number" ? n.prefill_elapsed_s : 0;
+        if (s && phase === "prefill") {
+          text("live-prefill", speed(preTps));
+          text(
+            "live-prefill-meta",
+            tr("prefill_progress", {
+              done: numFmt(preDone),
+              total: numFmt(preTotal),
+              time: seconds(preElapsed),
+            }),
+          );
+        } else if (s && preTps != null) {
+          text("live-prefill", speed(preTps));
+          text(
+            "live-prefill-meta",
+            tr("prefill_progress", {
+              done: numFmt(preDone),
+              total: numFmt(preTotal),
+              time: seconds(preElapsed),
+            }),
+          );
+        } else if (s) {
+          text("live-prefill", "\u2014");
+          text("live-prefill-meta", tr("prefill_waiting"));
+        } else {
+          text(
+            "live-prefill",
+            speed((state.summary || {}).average_prefill_tps),
+          );
+          text("live-prefill-meta", tr("live_prefill_idle"));
+        }
+      }
+      function tickLivePrefill() {
+        if (state.tab !== "monitor") return;
+        const st = state.serverStatus || {},
+          n = st.inference || {},
+          phase = n.phase || st.engine_state || "idle";
+        if (!n.active || phase !== "prefill") return;
+        const preTps =
+            typeof n.prefill_speed_tps == "number" && isFinite(n.prefill_speed_tps)
+              ? n.prefill_speed_tps
+              : null,
+          work = Number(n.prefill_tokens) || 0;
+        if (preTps == null || work <= 0) return;
+        const elapsed =
+          (Number(n.prefill_elapsed_s) || 0) +
+          Math.max(0, (performance.now() - (state.statusAt || 0)) / 1000);
+        if (elapsed <= 0) return;
+        text("live-prefill", speed(work / elapsed));
+        text(
+          "live-prefill-meta",
+          tr("prefill_progress", {
+            done: numFmt(Number(n.prefill_done_tokens) || 0),
+            total: numFmt(Number(n.prefill_total_tokens || n.prompt_tokens) || 0),
+            time: seconds(elapsed),
+          }),
+        );
       }
       function renderMonitorSummary() {
         const e = state.summary || {};
@@ -2268,189 +2667,58 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
             ? (e / 1024).toFixed(1) + " GiB"
             : e.toFixed(0) + " MiB";
       }
-      const PX_MAPS = {
-        cpu: [
-          "....X......X....",
-          "....X......X....",
-          "..############..",
-          "..#..........#..",
-          "X.#.AA.AA.AA.#.X",
-          "X.#.AA.AA.AA.#.X",
-          "X.#.AA.AA.AA.#.X",
-          "..#..........#..",
-          "X.#.AA.AA.AA.#.X",
-          "X.#.AA.AA.AA.#.X",
-          "X.#.AA.AA.AA.#.X",
-          "..#..........#..",
-          "..############..",
-          "....X......X....",
-          "....X......X....",
-        ],
-        mem: [
-          ".##############.",
-          "#..............#",
-          "#.XX.XX.XX.XX..#",
-          "#..............#",
-          "#.BBBBBBBBBBBB.#",
-          "#..............#",
-          "################",
-          ".#.#.#.#.#.#.#.#",
-        ],
-        disk: [
-          ".....######.....",
-          "...##......##...",
-          "..#..RRRRRR..#..",
-          ".#..R......R..#.",
-          ".#..R......R..#.",
-          ".#..R......R..#.",
-          ".#..R......R..#.",
-          "..#..RRRRRR..#..",
-          "...##......##...",
-          ".....######.....",
-        ],
-        gpu: [
-          ".##############.",
-          "#..............#",
-          "#....AAAAAA....#",
-          "#...AA....AA...#",
-          "#...A..HH..A...#",
-          "#...A..HH..A...#",
-          "#...AA....AA...#",
-          "#....AAAAAA....#",
-          "#.BBBBBBBBBBBB.#",
-          "################",
-          ".#.#.#.#.#.#.#.#",
-        ],
-      };
-      const PX_DISK_HEAD = [
-        [6, 4],
-        [7, 4],
-        [8, 4],
-        [9, 4],
-        [9, 5],
-        [9, 6],
-        [8, 6],
-        [7, 6],
-        [6, 6],
-        [6, 5],
-      ];
+      function clampPct(e) {
+        const n = Number(e);
+        return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : 0;
+      }
       const pixelIcons = new Map();
       const pixelReduceMotion = !!(
         window.matchMedia &&
         window.matchMedia("(prefers-reduced-motion: reduce)").matches
       );
-      function clampPct(e) {
-        const n = Number(e);
-        return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : 0;
-      }
+      const MON_ICON_SVG = {
+        cpu: `<svg class="mi-svg" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="15" y="15" width="34" height="34" rx="8"/><rect x="25" y="25" width="14" height="14" rx="3" fill="currentColor" stroke="none"/><path d="M23 8v7M32 8v7M41 8v7M23 49v7M32 49v7M41 49v7M8 23h7M8 32h7M8 41h7M49 23h7M49 32h7M49 41h7"/></svg>`,
+        mem: `<svg class="mi-svg" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="18" width="50" height="28" rx="7"/><path d="M17 18v-6M27 18v-6M37 18v-6M47 18v-6"/><path d="M17 46v6M25 46v6M33 46v6M41 46v6M49 46v6"/><path d="M17 28h10M27 36h20"/></svg>`,
+        disk: `<svg class="mi-svg" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="10" y="9" width="44" height="46" rx="9"/><circle cx="32" cy="29" r="11"/><circle cx="32" cy="29" r="3.5" fill="currentColor" stroke="none"/><path d="M41 40l7 8"/></svg>`,
+        gpu: `<svg class="mi-svg mi-gpu" viewBox="0 0 184 112" fill="none" stroke="currentColor" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="10" width="11" height="88" rx="3"/><rect x="15" y="18" width="160" height="76" rx="11"/><path d="M34 34h46M34 44h46M34 54h46M34 64h32" stroke-width="3" opacity=".45"/><path d="M58 18V9h26v9"/><path d="M36 94v10h44V94"/><circle cx="132" cy="56" r="33"/><g class="mi-fan"><path class="mi-blade" d="M132 56C126.5 49 127.5 32 135 24.5C140.5 32 139.5 48 132 56Z" transform="rotate(0 132 56)" fill="currentColor" stroke="none"/><path class="mi-blade" d="M132 56C126.5 49 127.5 32 135 24.5C140.5 32 139.5 48 132 56Z" transform="rotate(30 132 56)" fill="currentColor" stroke="none"/><path class="mi-blade" d="M132 56C126.5 49 127.5 32 135 24.5C140.5 32 139.5 48 132 56Z" transform="rotate(60 132 56)" fill="currentColor" stroke="none"/><path class="mi-blade" d="M132 56C126.5 49 127.5 32 135 24.5C140.5 32 139.5 48 132 56Z" transform="rotate(90 132 56)" fill="currentColor" stroke="none"/><path class="mi-blade" d="M132 56C126.5 49 127.5 32 135 24.5C140.5 32 139.5 48 132 56Z" transform="rotate(120 132 56)" fill="currentColor" stroke="none"/><path class="mi-blade" d="M132 56C126.5 49 127.5 32 135 24.5C140.5 32 139.5 48 132 56Z" transform="rotate(150 132 56)" fill="currentColor" stroke="none"/><path class="mi-blade" d="M132 56C126.5 49 127.5 32 135 24.5C140.5 32 139.5 48 132 56Z" transform="rotate(180 132 56)" fill="currentColor" stroke="none"/><path class="mi-blade" d="M132 56C126.5 49 127.5 32 135 24.5C140.5 32 139.5 48 132 56Z" transform="rotate(210 132 56)" fill="currentColor" stroke="none"/><path class="mi-blade" d="M132 56C126.5 49 127.5 32 135 24.5C140.5 32 139.5 48 132 56Z" transform="rotate(240 132 56)" fill="currentColor" stroke="none"/><path class="mi-blade" d="M132 56C126.5 49 127.5 32 135 24.5C140.5 32 139.5 48 132 56Z" transform="rotate(270 132 56)" fill="currentColor" stroke="none"/><path class="mi-blade" d="M132 56C126.5 49 127.5 32 135 24.5C140.5 32 139.5 48 132 56Z" transform="rotate(300 132 56)" fill="currentColor" stroke="none"/><path class="mi-blade" d="M132 56C126.5 49 127.5 32 135 24.5C140.5 32 139.5 48 132 56Z" transform="rotate(330 132 56)" fill="currentColor" stroke="none"/></g><circle class="mi-hub" cx="132" cy="56" r="7.5" fill="currentColor" stroke="none"/></svg>`,
+        pcie: `<svg class="mi-svg" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="20" width="19" height="24" rx="5"/><rect x="40" y="20" width="19" height="24" rx="5"/><path d="M24 32h16M34 25l7 7-7 7"/></svg>`,
+      };
       function mountPixelIcon(key, icon, host) {
-        const rows = PX_MAPS[icon] || [];
-        const cols = rows.length ? rows[0].length : 0;
-        const cell = 5;
-        const ns = "http://www.w3.org/2000/svg";
-        const svg = document.createElementNS(ns, "svg");
-        svg.setAttribute("class", "px-svg");
-        svg.setAttribute("viewBox", `0 0 ${cols * cell} ${rows.length * cell}`);
-        svg.setAttribute("width", cols * cell);
-        svg.setAttribute("height", rows.length * cell);
-        svg.setAttribute("aria-hidden", "true");
-        const dyn = { A: [], B: [], H: [], R: [], X: [] };
-        const accentVar = `var(--px-${icon})`;
-        const offVar = `var(--px-${icon}-off)`;
-        for (let r = 0; r < rows.length; r++) {
-          for (let c = 0; c < cols; c++) {
-            const ch = rows[r][c];
-            if (ch === ".") continue;
-            const rect = document.createElementNS(ns, "rect");
-            rect.setAttribute("x", c * cell);
-            rect.setAttribute("y", r * cell);
-            rect.setAttribute("width", cell);
-            rect.setAttribute("height", cell);
-            if (ch === "#") {
-              rect.setAttribute("fill", "var(--px-outline)");
-            } else if (ch === "X" || ch === "H") {
-              rect.setAttribute("fill", "var(--px-outline)");
-              rect.setAttribute("opacity", "0.6");
-            } else {
-              rect.setAttribute("fill", offVar);
-            }
-            svg.appendChild(rect);
-            if (dyn[ch]) dyn[ch].push({ el: rect, c, r });
-          }
-        }
-        let head = null;
-        if (icon === "disk") {
-          head = document.createElementNS(ns, "rect");
-          head.setAttribute("width", cell);
-          head.setAttribute("height", cell);
-          head.setAttribute("fill", "var(--px-outline)");
-          head.setAttribute("x", PX_DISK_HEAD[0][0] * cell);
-          head.setAttribute("y", PX_DISK_HEAD[0][1] * cell);
-          svg.appendChild(head);
-        }
-        host.replaceChildren(svg);
+        host.innerHTML = MON_ICON_SVG[icon] || "";
+        const svg = host.querySelector("svg");
+        const fan = svg ? svg.querySelector(".mi-fan") : null;
+        const blades = svg ? [...svg.querySelectorAll(".mi-blade")] : [];
+        const hub = svg ? svg.querySelector(".mi-hub") : null;
+        const fanCx = icon === "gpu" ? 132 : 32;
+        const fanCy = icon === "gpu" ? 56 : 32;
         return {
           key,
           icon,
           host,
           svg,
+          fan,
+          blades,
+          hub,
           set(value, aux, tSec) {
+            if (icon !== "gpu" || !svg) return;
             const v = clampPct(value);
+            const color =
+              v >= 85
+                ? "var(--mon-icon-hot)"
+                : v < 20
+                  ? "var(--mon-icon-idle)"
+                  : "var(--mon-icon-warn)";
+            const speed = v < 20 ? 36 : 110 + v * 7;
             const t = Number.isFinite(tSec) ? tSec : 0;
-            if (icon === "cpu") {
-              const litBlocks = Math.ceil((v / 100) * 6);
-              const flicker = Math.floor(t * 9) % 3 === 1;
-              for (const item of dyn.A) {
-                const block = (item.r < 7 ? 0 : 3) + Math.floor((item.c - 4) / 3);
-                let lit = block < litBlocks;
-                if (lit && block === litBlocks - 1 && flicker) lit = false;
-                item.el.setAttribute("fill", lit ? accentVar : offVar);
-              }
-            } else if (icon === "mem") {
-              const litCells = Math.round((v / 100) * 12);
-              dyn.B.forEach((item, i) =>
-                item.el.setAttribute("fill", i < litCells ? accentVar : offVar),
+            const angle = (t * speed) % 360;
+            if (fan)
+              fan.setAttribute(
+                "transform",
+                `rotate(${angle.toFixed(1)} ${fanCx} ${fanCy})`,
               );
-              const chipOn = v > 35 && Math.floor(t * 2) % 2 === 0;
-              dyn.X.forEach((item) => {
-                if (item.r === 2) {
-                  item.el.setAttribute("opacity", chipOn ? "0.6" : "0.25");
-                }
-              });
-            } else if (icon === "disk") {
-              const litCells = Math.round((v / 100) * 20);
-              dyn.R.forEach((item, i) =>
-                item.el.setAttribute("fill", i < litCells ? accentVar : offVar),
-              );
-              const step = Math.floor(t * 4) % PX_DISK_HEAD.length;
-              const pos = PX_DISK_HEAD[step];
-              head.setAttribute("x", pos[0] * cell);
-              head.setAttribute("y", pos[1] * cell);
-              head.setAttribute(
-                "fill",
-                step % 3 === 0 ? "var(--px-hot)" : "var(--px-outline)",
-              );
-            } else if (icon === "gpu") {
-              const phase = Math.floor(t * (2 + v / 14));
-              for (const item of dyn.A) {
-                const ang = Math.atan2(item.r - 5, item.c - 8.5);
-                const sector = Math.floor(((ang + Math.PI) / (Math.PI * 2)) * 8);
-                const lit = (sector + phase) % 2 === 0 && v > 2;
-                item.el.setAttribute("fill", lit ? accentVar : offVar);
-              }
-              dyn.H.forEach((item) => {
-                item.el.setAttribute("opacity", v > 2 ? "0.6" : "0.25");
-              });
-              const vram = aux == null ? 0 : clampPct(aux);
-              const litCells = Math.round((vram / 100) * 12);
-              dyn.B.forEach((item, i) => {
-                const lit = i < litCells;
-                item.el.setAttribute(
-                  "fill",
-                  lit ? (vram > 85 ? "var(--px-hot)" : accentVar) : offVar,
-                );
-              });
-            }
+            for (const blade of blades) blade.setAttribute("fill", color);
+            if (hub) hub.setAttribute("fill", color);
+            svg.dataset.fanColor = color;
           },
         };
       }
@@ -2465,49 +2733,37 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
         return mounted;
       }
       function updatePixelIcons(nowMs) {
-        const e = (state.serverStatus && state.serverStatus.system) || {};
-        const cpu = e.cpu || {};
-        const mem = e.memory || {};
-        const disk = e.disk || {};
-        const vals = {
-          cpu: clampPct(cpu.percent),
-          mem:
-            mem.total_mb != null && Number(mem.total_mb) > 0
-              ? clampPct(mem.percent)
-              : 0,
-          disk:
-            disk.total_mb != null && Number(disk.total_mb) > 0
-              ? clampPct(disk.percent)
-              : 0,
-        };
         const tSec = pixelReduceMotion ? 0 : (Number(nowMs) || 0) / 1000;
         pixelIcons.forEach((item) => {
-          if (!(item.icon in vals)) return;
-          item.set(vals[item.icon], null, tSec);
-        });
-        const gpus = (state.serverStatus && state.serverStatus.gpus) || [];
-        for (const gpu of gpus) {
-          const item = pixelIcons.get("gpu:" + gpu.id);
-          if (!item || item.icon !== "gpu") continue;
+          if (item.icon !== "gpu") return;
+          const gpu = ((state.serverStatus && state.serverStatus.gpus) || []).find(
+            (g) => "gpu:" + g.id === item.key,
+          );
           const util =
+            gpu &&
             typeof gpu.utilization_percent === "number" &&
             Number.isFinite(gpu.utilization_percent)
               ? clampPct(gpu.utilization_percent)
               : 0;
-          const total = Number(gpu.total_mb);
-          const used = Number(gpu.used_mb);
-          const vram =
-            Number.isFinite(total) && total > 0 && Number.isFinite(used)
-              ? clampPct((used / total) * 100)
-              : 0;
-          item.set(util, vram, tSec);
-        }
+          item.set(util, null, tSec);
+        });
       }
       function pixelTick(now) {
         if (!document.hidden) updatePixelIcons(now);
         requestAnimationFrame(pixelTick);
       }
       if (!pixelReduceMotion) requestAnimationFrame(pixelTick);
+      function gpuPcieText(g) {
+        const gen = typeof g.pcie_gen === "number" ? "G" + g.pcie_gen : "G?";
+        const width =
+          typeof g.pcie_width === "number" ? "x" + g.pcie_width : "x?";
+        return gen + " " + width;
+      }
+      function gpuBusShort(g) {
+        const bus = String(g.pci_bus_id || "");
+        const parts = bus.split(":");
+        return parts.length >= 2 ? parts.slice(-2).join(":") : bus || "—";
+      }
       function renderSystem() {
         const e = (state.serverStatus && state.serverStatus.system) || {},
           n = e.cpu || {},
@@ -2523,7 +2779,43 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
             "cpu-meta",
             `${n.cores || "?"} cores · load ${Number(n.load1 || 0).toFixed(2)} / ${Number(n.load5 || 0).toFixed(2)} / ${Number(n.load15 || 0).toFixed(2)}${n.model ? " · " + n.model : ""}`,
           ));
+        const coreHost = $("cpu-cores");
+        if (coreHost) {
+          const per = Array.isArray(n.per_core_percent) ? n.per_core_percent : [];
+          const count = per.length || (Number(n.cores) || 0);
+          if (coreHost.dataset.count !== String(count)) {
+            coreHost.replaceChildren();
+            const cols =
+              count <= 8 ? Math.max(1, count) : count <= 16 ? 8 : 16;
+            coreHost.style.setProperty("--cols", String(cols));
+            for (let i = 0; i < count; i++) {
+              const dot = document.createElement("i");
+              dot.className = "core-dot";
+              coreHost.append(dot);
+            }
+            coreHost.dataset.count = String(count);
+          }
+          [...coreHost.children].forEach((dot, i) => {
+            const raw = Number(per[i]);
+            const ok = Number.isFinite(raw);
+            const v = ok ? clampPct(raw) : 0;
+            dot.dataset.level = v >= 85 ? "hot" : v >= 20 ? "warn" : "idle";
+            dot.title = `CPU ${i} · ${ok ? raw.toFixed(1) + "%" : "—"}`;
+          });
+        }
         const u = clampPct(t_mem.percent);
+        const memFill = $("mem-meter-fill");
+        if (memFill) {
+          const hasMem = t_mem.total_mb != null && Number(t_mem.total_mb) > 0;
+          memFill.style.width = (hasMem ? u : 0).toFixed(1) + "%";
+          memFill.dataset.level = !hasMem
+            ? "off"
+            : u >= 85
+              ? "hot"
+              : u >= 55
+                ? "warn"
+                : "idle";
+        }
         (text(
           "mem-percent",
           t_mem.total_mb != null ? u.toFixed(1) + "%" : "—",
@@ -2544,21 +2836,39 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
             a.total_mb != null
               ? `${fmtMiB(a.used_mb)} / ${fmtMiB(a.total_mb)} · ${tr("free_mb", { x: fmtMiB(a.free_mb) })}`
               : "—",
-          ),
+          ));
+        const gpus = (state.serverStatus && state.serverStatus.gpus) || [];
+        if (!gpus.length) {
+          text("pcie-summary", "—");
+          text("pcie-meta", "—");
+          text("pcie-bus", "—");
+        } else {
           text(
-            "load-avg",
-            n.load1 != null ? Number(n.load1).toFixed(2) : "—",
-          ),
+            "pcie-summary",
+            gpus
+              .map((g) =>
+                typeof g.pcie_width === "number" ? "x" + g.pcie_width : "—",
+              )
+              .join(" / "),
+          );
           text(
-            "load-meta",
-            n.cores
-              ? tr("logical_cores_sampling", { n: n.cores })
-              : "—",
-          ),
-          text("kernel-meta", e.kernel || ""));
+            "pcie-meta",
+            gpus.map((g) => `GPU${g.id} ${gpuPcieText(g)}`).join(" · "),
+          );
+          text("pcie-bus", gpus.map((g) => gpuBusShort(g)).join(" · "));
+          const pcieMeta = $("pcie-meta");
+          if (pcieMeta)
+            pcieMeta.title = gpus
+              .map(
+                (g) =>
+                  `GPU${g.id} ${g.name || ""} · bus ${g.pci_bus_id || "—"} · current G${g.pcie_gen ?? "?"} x${g.pcie_width ?? "?"} · max G${g.pcie_gen_max ?? "?"} x${g.pcie_width_max ?? "?"}`,
+              )
+              .join("\n");
+        }
         registerPixelIcon("sys:cpu", "cpu", $("cpu-art"));
         registerPixelIcon("sys:mem", "mem", $("mem-art"));
         registerPixelIcon("sys:disk", "disk", $("disk-art"));
+        registerPixelIcon("sys:pcie", "pcie", $("pcie-art"));
         updatePixelIcons(performance.now());
       }
       function renderStateMachine() {
@@ -2588,6 +2898,108 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
             }),
           ));
       }
+      function renderGpuTopo(gpus) {
+        const host = $("gpu-topo");
+        if (!host) return;
+        if (!gpus || !gpus.length) {
+          host.hidden = true;
+          host.dataset.stamp = "";
+          host.replaceChildren();
+          return;
+        }
+        const topology =
+          (state.serverStatus && state.serverStatus.gpu_topology) || {};
+        const links = Array.isArray(topology.links) ? topology.links : [];
+        const stamp = JSON.stringify([
+          state.lang,
+          gpus.map((g) => [
+            g.id,
+            g.name,
+            g.pci_bus_id,
+            g.pcie_gen,
+            g.pcie_width,
+            g.utilization_percent,
+          ]),
+          links,
+        ]);
+        if (host.dataset.stamp === stamp) return;
+        host.dataset.stamp = stamp;
+        host.hidden = false;
+        host.replaceChildren();
+        const fabric = document.createElement("div");
+        fabric.className = "topo-fabric";
+        const makeNode = (g) => {
+          const node = document.createElement("div");
+          node.className = "topo-node";
+          const title = document.createElement("div");
+          title.className = "topo-node-title";
+          const id = document.createElement("span");
+          id.textContent = "GPU " + g.id;
+          const utilEl = document.createElement("span");
+          const util =
+            typeof g.utilization_percent === "number" &&
+            Number.isFinite(g.utilization_percent)
+              ? clampPct(g.utilization_percent).toFixed(0) + "%"
+              : "—";
+          utilEl.textContent = util;
+          title.append(id, utilEl);
+          const name = document.createElement("div");
+          name.className = "topo-node-name";
+          name.textContent = g.name || "GPU";
+          const meta = document.createElement("div");
+          meta.className = "topo-node-meta";
+          meta.textContent = `${gpuPcieText(g)} · ${gpuBusShort(g)}`;
+          meta.title = `bus ${g.pci_bus_id || "—"} · max G${g.pcie_gen_max ?? "?"} x${g.pcie_width_max ?? "?"}`;
+          node.append(title, name, meta);
+          return node;
+        };
+        const makeLink = (a, b) => {
+          const link = links.find(
+            (l) => (l.a === a && l.b === b) || (l.a === b && l.b === a),
+          );
+          const wrap = document.createElement("div");
+          wrap.className = "topo-link";
+          const badge = document.createElement("span");
+          const type = link && link.type ? String(link.type) : "PCIE";
+          badge.className =
+            "topo-link-badge" + (type.startsWith("NV") ? " nv" : "");
+          badge.textContent = type;
+          const sub = document.createElement("span");
+          sub.className = "topo-link-sub";
+          if (link) {
+            const details = [];
+            if (link.nvlink_count) details.push(`${link.nvlink_count}× NVLink`);
+            details.push(link.p2p ? "P2P ✓" : "P2P —");
+            sub.textContent = details.join(" · ");
+            wrap.title = `read ${link.p2p_read ? "✓" : "—"} · write ${link.p2p_write ? "✓" : "—"} · NVLink ${link.p2p_nvlink ? "✓" : "—"}`;
+          } else {
+            sub.textContent = "TOPO unavailable";
+          }
+          wrap.append(badge, sub);
+          return wrap;
+        };
+        if (gpus.length >= 2) {
+          fabric.append(
+            makeNode(gpus[0]),
+            makeLink(gpus[0].id, gpus[1].id),
+            makeNode(gpus[1]),
+          );
+        } else {
+          fabric.classList.add("single");
+          fabric.append(makeNode(gpus[0]));
+        }
+        host.append(fabric);
+        const root = document.createElement("div");
+        root.className = "topo-root";
+        const left = document.createElement("span");
+        left.textContent = tr("gpu_topo_root");
+        const right = document.createElement("span");
+        right.textContent = gpus
+          .map((g) => `GPU${g.id} ${gpuPcieText(g)}`)
+          .join(" · ");
+        root.append(left, right);
+        host.append(root);
+      }
       function renderGpu() {
         const e = (state.serverStatus && state.serverStatus.gpus) || [],
           n = $("gpu-grid");
@@ -2595,6 +3007,12 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           text("gpu-note", tr("no_cuda_gpu"));
           if (n) {
             n.dataset.stamp = "";
+          }
+          const topo = $("gpu-topo");
+          if (topo) {
+            topo.hidden = true;
+            topo.dataset.stamp = "";
+            topo.replaceChildren();
           }
           for (const key of [...pixelIcons.keys()]) {
             if (key.startsWith("gpu:")) pixelIcons.delete(key);
@@ -2629,10 +3047,10 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
             meta.className = "gpu-meta";
             meta.dataset.gpuMeta = "";
             const art = document.createElement("div");
-            art.className = "px-art";
+            art.className = "mon-icon";
             art.dataset.icon = "gpu";
             art.dataset.key = "gpu-" + a.id;
-            card.append(head, meta, art);
+            card.append(head, art, meta);
             n.append(card);
           }
         }
@@ -2670,6 +3088,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
             card.querySelector('[data-icon="gpu"]'),
           );
         }
+        renderGpuTopo(e);
         updatePixelIcons(performance.now());
       }
       function renderModels() {
@@ -2891,7 +3310,14 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
             ? e.usage.completion_tokens /
               Math.max(1e-6, e.wallclock_s - e.first_token_s)
             : null;
+        const pf =
+          typeof e.prefill_tps == "number"
+            ? e.prefill_tps
+            : typeof e.prefill_speed_tps == "number"
+              ? e.prefill_speed_tps
+              : null;
         (text("detail-speed", speed(a)),
+          text("detail-prefill", speed(pf)),
           text("detail-model", e.model || "\u2014"),
           text("detail-http", e.http_status || "\u2014"),
           text(
@@ -2948,17 +3374,67 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           );
         } catch {}
       }
+      function fillToolCalls(box, list) {
+        if (!box) return;
+        box.replaceChildren();
+        if (!Array.isArray(list) || !list.length) {
+          box.hidden = true;
+          return;
+        }
+        box.hidden = false;
+        for (const call of list) {
+          const fn = call && call.function ? call.function : {};
+          const name = fn.name || (call && call.name) || "";
+          const details = document.createElement("details");
+          details.className = "tool-call";
+          const summary = document.createElement("summary");
+          summary.textContent = tr("tool_call_summary", { name: name || "?" });
+          details.append(summary);
+          let args = fn.arguments != null ? fn.arguments : call && call.arguments;
+          if (typeof args === "string") {
+            try {
+              args = JSON.parse(args);
+            } catch {}
+          }
+          if (typeof args !== "string") {
+            try {
+              args = JSON.stringify(args, null, 2);
+            } catch {
+              args = String(args);
+            }
+          }
+          if (args) {
+            const pre = document.createElement("pre");
+            pre.textContent = args;
+            details.append(pre);
+          }
+          box.append(details);
+        }
+      }
+      function toolCallsElement(list) {
+        const box = document.createElement("div");
+        box.className = "tool-calls";
+        fillToolCalls(box, list);
+        return box;
+      }
       function loadChat() {
         try {
           const e = localStorage.getItem("lajilao.chat"),
             n = e ? JSON.parse(e) : [];
           Array.isArray(n) &&
-            (state.messages = n.filter(
-              (t) =>
-                t &&
-                (t.role === "user" || t.role === "assistant") &&
-                typeof t.content == "string",
-            ));
+            (state.messages = n
+              .filter(
+                (t) =>
+                  t &&
+                  (t.role === "user" || t.role === "assistant") &&
+                  (typeof t.content === "string" || Array.isArray(t.tool_calls)),
+              )
+              .map((t) => ({
+                ...t,
+                content: typeof t.content === "string" ? t.content : "",
+                reasoning: typeof t.reasoning === "string" ? t.reasoning : "",
+                tool_calls: Array.isArray(t.tool_calls) ? t.tool_calls : [],
+              })));
         } catch {
           state.messages = [];
         }
@@ -2997,6 +3473,8 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
             o.append(l),
             (o.open = !1));
         }
+        const tc =
+          e.role === "assistant" ? toolCallsElement(e.tool_calls || []) : null;
         const i = document.createElement("div");
         return (
           (i.className = "msg__body" + (e.streaming ? " streaming" : "")),
@@ -3007,6 +3485,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
               : (i.textContent = e.content),
           a.append(s),
           o && a.append(o),
+          tc && a.append(tc),
           a.append(i),
           t.append(a),
           t
@@ -3032,10 +3511,12 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           const u = a.querySelector("summary");
           u &&
             (u.textContent =
-              e.streaming && !e.content
+              e.streaming && !e.content && !(e.tool_calls && e.tool_calls.length)
                 ? tr("thinking_in_progress")
                 : tr("thinking"));
         }
+        const tc = document.querySelector(n + " .tool-calls");
+        tc && fillToolCalls(tc, e.tool_calls || []);
         (t &&
           (e.error
             ? (t.classList.add("msg__error"), (t.textContent = e.error))
@@ -3060,7 +3541,12 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           effort = currentReasoningEffort(),
           i = state.messages
             .filter((c) => !c.error && c.content && c.content.trim())
-            .map((c) => ({ role: c.role, content: c.content }));
+            .map((c) => {
+              const msg = { role: c.role, content: c.content };
+              if (c.role === "assistant" && c.reasoning)
+                msg.reasoning_content = c.reasoning;
+              return msg;
+            });
         (i.push({ role: "user", content: n }),
           (e.value = ""),
           state.messages.push({ role: "user", content: n }));
@@ -3068,6 +3554,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           role: "assistant",
           content: "",
           reasoning: "",
+          tool_calls: [],
           streaming: !0,
           meta: { model: t },
         };
@@ -3082,6 +3569,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
         let d = null,
           m = null,
           h = "";
+        const tcs = [];
         try {
           const c = await apiFetch("/v1/chat/completions", {
             method: "POST",
@@ -3151,6 +3639,42 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
                 (h += S),
                 (r.content = h),
                 updateLastAssistant());
+              if (Array.isArray(x.tool_calls) && x.tool_calls.length) {
+                for (let j = 0; j < x.tool_calls.length; j++) {
+                  const td = x.tool_calls[j];
+                  if (!td || typeof td !== "object") continue;
+                  const idx = Number.isInteger(td.index) ? td.index : j;
+                  let slot = tcs.find((q) => q.index === idx);
+                  if (!slot) {
+                    slot = {
+                      index: idx,
+                      id: "",
+                      type: td.type || "function",
+                      function: { name: "", arguments: "" },
+                    };
+                    tcs.push(slot);
+                  }
+                  if (typeof td.id === "string" && td.id) slot.id = td.id;
+                  if (td.type) slot.type = td.type;
+                  const fn = td.function || {};
+                  if (typeof fn.name === "string" && fn.name)
+                    slot.function.name += fn.name;
+                  if (typeof fn.arguments === "string")
+                    slot.function.arguments += fn.arguments;
+                }
+                r.tool_calls = tcs
+                  .slice()
+                  .sort((a, b) => a.index - b.index)
+                  .map((q) => ({
+                    id: q.id,
+                    type: q.type,
+                    function: {
+                      name: q.function.name,
+                      arguments: q.function.arguments,
+                    },
+                  }));
+                updateLastAssistant();
+              }
             }
           }
           const _ = performance.now() - p;
@@ -3265,8 +3789,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
             try {
               localStorage.setItem("lajilao.model", state.model);
             } catch {}
-            renderChatSub();
-          }));
+              }));
         function e(t) {
           (($("settings-pop").hidden = !t),
             $("settings-btn").setAttribute("aria-expanded", String(t)));
@@ -3348,6 +3871,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           setInterval(() => {
             state.tab === "monitor" && pollMonitor();
           }, 1500),
+          setInterval(tickLivePrefill, 250),
           setInterval(() => {
             state.tab === "chat" && pollMonitor();
           }, 4e3));
@@ -3405,6 +3929,8 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
         );
       }
       function renderApiExample() {
+        const baseUrl = $("api-base-url");
+        if (baseUrl) baseUrl.textContent = location.origin;
         const el = $("api-example");
         if (!el) return;
         const key = state.apiKey || "YOUR_API_KEY";

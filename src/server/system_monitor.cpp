@@ -12,13 +12,12 @@ namespace lajilao::server
 {
     namespace
     {
-        bool read_cpu_jiffies(uint64_t &total, uint64_t &idle)
+        bool parse_cpu_jiffies(const std::string &line, uint64_t &total, uint64_t &idle)
         {
-            std::ifstream f("/proc/stat");
-            std::string line;
-            if (!f || !std::getline(f, line) || line.rfind("cpu ", 0) != 0)
+            const size_t first_digit = line.find_first_of("0123456789");
+            if (first_digit == std::string::npos)
                 return false;
-            std::istringstream in(line.substr(4));
+            std::istringstream in(line.substr(first_digit));
             uint64_t vals[8] = {};
             for (uint64_t &v : vals)
                 if (!(in >> v))
@@ -28,6 +27,56 @@ namespace lajilao::server
                 total += v;
             idle = vals[3] + vals[4]; // idle + iowait
             return total > 0;
+        }
+
+        bool read_cpu_stats(uint64_t &total, uint64_t &idle,
+                            std::vector<uint64_t> &core_total,
+                            std::vector<uint64_t> &core_idle)
+        {
+            std::ifstream f("/proc/stat");
+            if (!f)
+                return false;
+            bool have_total = false;
+            std::string line;
+            while (std::getline(f, line))
+            {
+                if (line.rfind("cpu", 0) != 0)
+                    break;
+                if (line.size() > 3 && line[3] >= '0' && line[3] <= '9')
+                {
+                    const size_t sp = line.find(' ', 3);
+                    if (sp == std::string::npos)
+                        continue;
+                    int index = 0;
+                    try
+                    {
+                        index = std::stoi(line.substr(3, sp - 3));
+                    }
+                    catch (...)
+                    {
+                        continue;
+                    }
+                    if (index < 0 || index > 4096)
+                        continue;
+                    uint64_t ct = 0, ci = 0;
+                    if (!parse_cpu_jiffies(line, ct, ci))
+                        continue;
+                    const size_t need = static_cast<size_t>(index) + 1;
+                    if (core_total.size() < need)
+                    {
+                        core_total.resize(need, 0);
+                        core_idle.resize(need, 0);
+                    }
+                    core_total[static_cast<size_t>(index)] = ct;
+                    core_idle[static_cast<size_t>(index)] = ci;
+                }
+                else if (line.rfind("cpu ", 0) == 0 && !have_total)
+                {
+                    if (parse_cpu_jiffies(line, total, idle))
+                        have_total = true;
+                }
+            }
+            return have_total;
         }
 
         std::string read_cpu_model()
@@ -120,10 +169,13 @@ namespace lajilao::server
     SystemMonitor::SystemMonitor()
     {
         uint64_t total = 0, idle = 0;
-        if (read_cpu_jiffies(total, idle))
+        std::vector<uint64_t> core_total, core_idle;
+        if (read_cpu_stats(total, idle, core_total, core_idle))
         {
             prev_total_ = total;
             prev_idle_ = idle;
+            prev_core_total_ = std::move(core_total);
+            prev_core_idle_ = std::move(core_idle);
             has_prev_ = true;
         }
     }
@@ -143,8 +195,9 @@ namespace lajilao::server
         cpu["load15"] = load15;
 
         uint64_t total = 0, idle = 0;
+        std::vector<uint64_t> core_total, core_idle;
         double cpu_percent = 0.0;
-        if (read_cpu_jiffies(total, idle))
+        if (read_cpu_stats(total, idle, core_total, core_idle))
         {
             if (has_prev_ && total > prev_total_)
             {
@@ -154,6 +207,23 @@ namespace lajilao::server
             }
             prev_total_ = total;
             prev_idle_ = idle;
+            nlohmann::json per_core = nlohmann::json::array();
+            for (size_t i = 0; i < core_total.size(); ++i)
+            {
+                double core_percent = 0.0;
+                if (i < prev_core_total_.size() &&
+                    core_total[i] > prev_core_total_[i] &&
+                    core_idle[i] >= prev_core_idle_[i])
+                {
+                    const double dtotal = static_cast<double>(core_total[i] - prev_core_total_[i]);
+                    const double didle = static_cast<double>(core_idle[i] - prev_core_idle_[i]);
+                    core_percent = std::clamp(100.0 * (1.0 - didle / dtotal), 0.0, 100.0);
+                }
+                per_core.push_back(core_percent);
+            }
+            cpu["per_core_percent"] = std::move(per_core);
+            prev_core_total_ = std::move(core_total);
+            prev_core_idle_ = std::move(core_idle);
             has_prev_ = true;
         }
         cpu["percent"] = cpu_percent;

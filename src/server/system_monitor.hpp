@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <vector>
 
 namespace lajilao::server
 {
@@ -19,6 +20,8 @@ namespace lajilao::server
         std::mutex mu_;
         uint64_t prev_total_ = 0;
         uint64_t prev_idle_ = 0;
+        std::vector<uint64_t> prev_core_total_;
+        std::vector<uint64_t> prev_core_idle_;
         bool has_prev_ = false;
     };
 

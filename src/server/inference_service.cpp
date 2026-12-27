@@ -33,13 +33,31 @@ namespace lajilao::server
         cv_.notify_one();
     }
 
-    void GenerationHandle::set_phase(std::string phase, int prompt_tokens, int completion_tokens)
+    void GenerationHandle::set_phase(std::string phase, int prompt_tokens, int completion_tokens,
+                                     int prefill_done_tokens)
     {
         GenerationEvent ev;
         ev.type = GenerationEvent::Type::Phase;
         ev.phase = std::move(phase);
         ev.prompt_tokens = prompt_tokens;
         ev.completion_tokens = completion_tokens;
+        ev.prefill_done_tokens = prefill_done_tokens;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (closed_)
+                return;
+            events_.push_back(std::move(ev));
+        }
+        cv_.notify_one();
+    }
+
+    void GenerationHandle::set_prefill_progress(int done_tokens, int total_tokens, bool baseline)
+    {
+        GenerationEvent ev;
+        ev.type = GenerationEvent::Type::PrefillProgress;
+        ev.prefill_done_tokens = done_tokens;
+        ev.prefill_total_tokens = total_tokens;
+        ev.prefill_baseline = baseline;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (closed_)
@@ -119,35 +137,72 @@ namespace lajilao::server
         return true;
     }
 
+    namespace
+    {
+        std::unique_ptr<ServerModel> make_server_model(const ModelSpec &spec)
+        {
+            if (spec.gpus.empty() || spec.gpus.size() > 2)
+                throw std::invalid_argument("model '" + spec.name +
+                                            "': gpus must contain one or two device ids");
+            if (spec.backend != "qwen4" && spec.backend != "glimmer")
+                throw std::invalid_argument("model '" + spec.name +
+                                            "': backend must be 'qwen4' or 'glimmer'");
+            auto model = std::make_unique<ServerModel>();
+            model->backend = spec.backend;
+            if (spec.backend == "qwen4")
+            {
+                if (spec.ple.empty())
+                    throw std::invalid_argument(
+                        "model '" + spec.name +
+                        "': Qwen4 requires a PLE shard path (--ple, models JSON 'ple', or "
+                        "LAJILAO_QWEN4_PLE)");
+                models::qwen4::Options options;
+                options.model_path = spec.path;
+                options.ple_path = spec.ple;
+                options.num_gpus = static_cast<int>(spec.gpus.size());
+                options.device0 = spec.gpus[0];
+                if (spec.gpus.size() == 2)
+                    options.device1 = spec.gpus[1];
+                options.tensor_parallel = spec.gpus.size() == 2;
+                options.split_layer = spec.split;
+                options.context = spec.context;
+                if (spec.spec > 0)
+                    options.spec = spec.spec;
+                options.lookup = spec.lookup;
+                model->qwen4 = std::make_unique<models::qwen4::Model>(options);
+                model->qwen4_tokenizer =
+                    std::make_unique<Tokenizer>(Tokenizer::from_gguf_file(spec.path));
+                return model;
+            }
+
+            models::glimmer_1_5::GlimmerOptions options;
+            options.model_path = spec.path;
+            options.num_gpus = static_cast<int>(spec.gpus.size());
+            options.device0 = spec.gpus[0];
+            if (spec.gpus.size() == 2)
+                options.device1 = spec.gpus[1];
+            options.split_layer = spec.split;
+            options.max_context = spec.context;
+            model->glimmer = std::make_unique<models::glimmer_1_5::GlimmerModel>(options);
+            if (!spec.dflash.empty())
+                model->glimmer->enable_dflash(spec.dflash, -1, spec.path);
+            return model;
+        }
+    } // namespace
+
     InferenceService::InferenceService(const ModelsConfig &config)
-        : config_(config),
-          cache_(config.models,
-                 [](const ModelSpec &spec) -> std::unique_ptr<
-                                               models::glimmer_1_5::GlimmerModel>
-                 {
-                     if (spec.gpus.empty() || spec.gpus.size() > 2)
-                         throw std::invalid_argument("model '" + spec.name +
-                                                     "': gpus must contain one or two device ids");
-                     models::glimmer_1_5::GlimmerOptions options;
-                     options.model_path = spec.path;
-                     options.num_gpus = static_cast<int>(spec.gpus.size());
-                     options.device0 = spec.gpus[0];
-                     if (spec.gpus.size() == 2)
-                         options.device1 = spec.gpus[1];
-                     options.split_layer = spec.split;
-                     options.max_context = spec.context;
-                     auto model =
-                         std::make_unique<models::glimmer_1_5::GlimmerModel>(options);
-                     if (!spec.dflash.empty())
-                         model->enable_dflash(spec.dflash, -1, spec.path);
-                     return model;
-                 })
+        : config_(config), cache_(config.models, make_server_model)
     {
         if (config_.models.empty())
             throw std::invalid_argument("InferenceService: models must not be empty");
         if (config_.find(config_.default_model) == nullptr)
             throw std::invalid_argument("InferenceService: unknown default model '" +
                                         config_.default_model + "'");
+
+        // Resolve the default model's chat template before loading weights so
+        // unsupported/mismatched templates fail fast at startup. Other models
+        // are resolved lazily once on their first chat request and cached.
+        (void)chat_template_codec(config_.default_model);
 
         // Load the default model at startup so configuration and VRAM errors
         // surface immediately. No worker/HTTP threads exist yet.
@@ -165,6 +220,22 @@ namespace lajilao::server
     bool InferenceService::has_model(const std::string &model_name) const
     {
         return config_.find(model_name) != nullptr;
+    }
+
+    ChatTemplateCodec InferenceService::chat_template_codec(const std::string &model_name) const
+    {
+        const ModelSpec *spec = config_.find(model_name);
+        if (spec == nullptr)
+            throw std::invalid_argument("unknown model '" + model_name + "'");
+        std::lock_guard<std::mutex> lock(chat_template_mu_);
+        const auto cached = chat_template_cache_.find(model_name);
+        if (cached != chat_template_cache_.end())
+            return cached->second;
+        const ResolvedChatTemplate resolved =
+            resolve_chat_template(spec->path, spec->chat_template_codec, spec->name);
+        require_chat_template_for_backend(resolved.codec, spec->backend, spec->name);
+        chat_template_cache_.emplace(model_name, resolved.codec);
+        return resolved.codec;
     }
 
     ServiceStatus InferenceService::status() const
@@ -302,7 +373,9 @@ namespace lajilao::server
             }
 
             auto *model = cache_.get();
-            const Tokenizer &tok = model->tokenizer();
+            const bool is_qwen4 = model->backend == "qwen4";
+            const Tokenizer &tok =
+                is_qwen4 ? *model->qwen4_tokenizer : model->glimmer->tokenizer();
             const int max_context = cache_.spec(model_name).context;
             std::vector<int32_t> prompt;
             try
@@ -336,9 +409,9 @@ namespace lajilao::server
                 return;
             }
 
-            const int32_t eos1 = model->config().eos_id;
-            const int32_t eos2 = tok.eos_id();
-            const int32_t eot = tok.eot_id();
+            const int32_t eos1 = is_qwen4 ? tok.eos_id() : model->glimmer->config().eos_id;
+            const int32_t eos2 = is_qwen4 ? tok.pad_id() : tok.eos_id();
+            const int32_t eot = is_qwen4 ? -1 : tok.eot_id();
             const bool greedy = params.temperature <= 0.0f;
             const float top_p = params.top_p > 0.0f ? params.top_p : 1.0f;
             const uint64_t seed =
@@ -390,6 +463,14 @@ namespace lajilao::server
                 }
             };
 
+            auto parse_output = [&](const std::string &text) -> ChatOutput
+            {
+                if (is_qwen4)
+                    return parse_qwen4_chat_output(text, params.tools,
+                                                   params.include_reasoning);
+                return parse_chat_output(text, params.tools);
+            };
+
             auto process_token = [&](int32_t token) -> bool
             {
                 if (is_stop_token(token, eos1, eos2, eot))
@@ -402,13 +483,12 @@ namespace lajilao::server
                 raw += tok.decode(one, false);
                 plain += tok.decode(one, true);
                 ++completion_tokens;
-                handle->set_phase("decode", prompt_tokens, completion_tokens);
+                if (completion_tokens == 1 || (completion_tokens & 31) == 0)
+                    handle->set_phase("decode", prompt_tokens, completion_tokens);
 
                 if (chat)
                 {
-                    // Route Muse channels: self -> reasoning, user/commentary
-                    // -> content, function recipient -> tool_calls.
-                    ChatOutput parsed = parse_chat_output(raw, params.tools);
+                    ChatOutput parsed = parse_output(raw);
                     reasoning = params.include_reasoning ? std::move(parsed.reasoning)
                                                          : std::string();
                     content_text = std::move(parsed.content);
@@ -451,7 +531,75 @@ namespace lajilao::server
                 return true;
             };
 
-            if (greedy && model->dflash_enabled())
+            if (is_qwen4)
+            {
+                // Dependency: ServerModel.qwen4 (+ tokenizer) -> prefill -> forwarded token
+                // loop. Greedy uses last_argmax(); sampling reuses copy_last_logits().
+                if (handle->cancelled())
+                {
+                    finish_reason = "cancelled";
+                }
+                else
+                {
+                    auto &qwen4 = *model->qwen4;
+                    const int reused = qwen4.prepare_prefix(prompt);
+                    cached_tokens = reused;
+                    handle->set_phase("prefill", prompt_tokens, completion_tokens, reused);
+                    if (reused < static_cast<int>(prompt.size()))
+                    {
+                        std::vector<int32_t> suffix(prompt.begin() + reused, prompt.end());
+                        const auto on_progress = [handle, reused, prompt_tokens](int done,
+                                                                                 int) {
+                            handle->set_prefill_progress(reused + done, prompt_tokens);
+                        };
+                        qwen4.prefill(suffix, true, on_progress);
+                    }
+                    else
+                    {
+                        handle->set_prefill_progress(prompt_tokens, prompt_tokens);
+                    }
+                    auto next_token = [&]() -> int32_t
+                    {
+                        if (greedy)
+                            return qwen4.last_argmax();
+                        return qwen4.sample_last(params.temperature, top_p, rng());
+                    };
+                    if (greedy && qwen4.can_spec_decode())
+                    {
+                        auto on_token = [&](int32_t token) -> bool
+                        {
+                            if (handle->cancelled())
+                            {
+                                finish_reason = "cancelled";
+                                return false;
+                            }
+                            if (!process_token(token))
+                                return false;
+                            return completion_tokens < params.max_tokens;
+                        };
+                        qwen4.decode_spec_stream(params.max_tokens + 1, on_token);
+                    }
+                    else
+                    {
+                        int32_t token = next_token();
+                        for (int generated = 0; generated < params.max_tokens; ++generated)
+                        {
+                            if (handle->cancelled())
+                            {
+                                finish_reason = "cancelled";
+                                break;
+                            }
+                            if (!process_token(token))
+                                break;
+                            if (generated + 1 >= params.max_tokens)
+                                break;
+                            qwen4.forward_token(token, true);
+                            token = next_token();
+                        }
+                    }
+                }
+            }
+            else if (greedy && model->glimmer->dflash_enabled())
             {
                 // DFlash2 performs batched/pipelined prefill plus speculative verification
                 // internally and invokes the callback as target tokens are committed.
@@ -472,10 +620,21 @@ namespace lajilao::server
                     };
                     models::glimmer_1_5::DFlash2Stats dflash_stats;
                     handle->set_phase("prefill", prompt_tokens, completion_tokens);
-                    const int prefix_hint = model->reusable_prefix_length(prompt);
-                    (void)model->generate_greedy_dflash2(prompt, params.max_tokens,
+                    const int prefix_hint = model->glimmer->reusable_prefix_length(prompt);
+                    bool first_prefill_progress = true;
+                    auto on_prefill = [&](int done, int total)
+                    {
+                        if (first_prefill_progress)
+                        {
+                            first_prefill_progress = false;
+                            handle->set_prefill_progress(done, total, true);
+                        }
+                        else
+                            handle->set_prefill_progress(done, total);
+                    };
+                    (void)model->glimmer->generate_greedy_dflash2(prompt, params.max_tokens,
                                                          &dflash_stats, nullptr, on_token,
-                                                         prefix_hint);
+                                                         prefix_hint, on_prefill);
                     cached_tokens = dflash_stats.prefix_reused;
                     if (const char *log = std::getenv("LAJILAO_LOG_DFLASH_STATS");
                         log && log[0] != '\0' && log[0] != '0')
@@ -508,13 +667,17 @@ namespace lajilao::server
                 }
                 else
                 {
-                    const int prefix = model->reusable_prefix_length(prompt);
-                    model->set_position(prefix);
+                    const int prefix = model->glimmer->reusable_prefix_length(prompt);
+                    model->glimmer->set_position(prefix);
                     cached_tokens = prefix;
-                    handle->set_phase("prefill", prompt_tokens, completion_tokens);
-                    int32_t token = model->prefill_batch(
+                    handle->set_phase("prefill", prompt_tokens, completion_tokens, prefix);
+                    const auto on_progress = [handle, prefix, prompt_tokens](int done, int)
+                    {
+                        handle->set_prefill_progress(prefix + done, prompt_tokens);
+                    };
+                    int32_t token = model->glimmer->prefill_batch(
                         prompt.data() + prefix,
-                        static_cast<int>(prompt.size()) - prefix);
+                        static_cast<int>(prompt.size()) - prefix, nullptr, on_progress);
                     for (int generated = 0; generated < params.max_tokens; ++generated)
                     {
                         if (handle->cancelled())
@@ -523,7 +686,7 @@ namespace lajilao::server
                             break;
                         }
                         if (generated > 0)
-                            token = model->forward_token(token, nullptr);
+                            token = model->glimmer->forward_token(token, nullptr);
                         if (!process_token(token))
                             break;
                     }
@@ -537,14 +700,18 @@ namespace lajilao::server
                 }
                 else
                 {
-                    const int prefix = model->reusable_prefix_length(prompt);
-                    model->set_position(prefix);
+                    const int prefix = model->glimmer->reusable_prefix_length(prompt);
+                    model->glimmer->set_position(prefix);
                     cached_tokens = prefix;
-                    handle->set_phase("prefill", prompt_tokens, completion_tokens);
+                    handle->set_phase("prefill", prompt_tokens, completion_tokens, prefix);
+                    const auto on_progress = [handle, prefix, prompt_tokens](int done, int)
+                    {
+                        handle->set_prefill_progress(prefix + done, prompt_tokens);
+                    };
                     std::vector<float> logits;
-                    (void)model->prefill_batch(
+                    (void)model->glimmer->prefill_batch(
                         prompt.data() + prefix,
-                        static_cast<int>(prompt.size()) - prefix, &logits);
+                        static_cast<int>(prompt.size()) - prefix, &logits, on_progress);
                     int32_t token = sample_token(logits, params.temperature, top_p, rng);
                     for (int generated = 0; generated < params.max_tokens; ++generated)
                     {
@@ -554,7 +721,7 @@ namespace lajilao::server
                             break;
                         }
                         if (generated > 0)
-                            token = model->forward_token_sampled(token, params.temperature, top_p,
+                            token = model->glimmer->forward_token_sampled(token, params.temperature, top_p,
                                                                  rng());
                         if (!process_token(token))
                             break;
@@ -565,7 +732,7 @@ namespace lajilao::server
             // Flush any remaining visible text (held-back stop prefixes / UTF-8 tail).
             if (chat)
             {
-                ChatOutput parsed = parse_chat_output(raw, params.tools);
+                ChatOutput parsed = parse_output(raw);
                 reasoning = params.include_reasoning ? std::move(parsed.reasoning)
                                                      : std::string();
                 content_text = std::move(parsed.content);

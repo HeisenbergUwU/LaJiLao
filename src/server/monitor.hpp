@@ -19,7 +19,9 @@ namespace lajilao::server
                           std::string request_json);
         void mark_started(const std::string &id);
         void set_phase(const std::string &id, const std::string &phase, int prompt_tokens,
-                       int completion_tokens);
+                       int completion_tokens, int prefill_done_tokens = -1);
+        void set_prefill_progress(const std::string &id, int done_tokens, int total_tokens,
+                                  bool baseline = false);
         void mark_first_token(const std::string &id);
         void append_reasoning(const std::string &id, const std::string &delta);
         void append_output(const std::string &id, const std::string &delta);
@@ -48,6 +50,11 @@ namespace lajilao::server
             double queued_at_mono = -1.0;
             double first_token_at_mono = -1.0;
             double finished_at_mono = -1.0;
+            double prefill_start_mono = -1.0;
+            double prefill_end_mono = -1.0;
+            int prefill_start_done_tokens = 0;
+            int prefill_done_tokens = 0;
+            int prefill_total_tokens = 0;
             std::string input;
             std::string reasoning;
             std::string output;

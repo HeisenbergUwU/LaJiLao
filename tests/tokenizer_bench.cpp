@@ -34,7 +34,7 @@ int main(int argc, char **argv)
                 path = env;
     }
     if (path.empty())
-        path = "/root/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf";
+        path.clear();
     if (!file_exists(path.c_str()))
     {
         std::cout << "SKIP tokenizer benchmark (model not found: " << path << ")\n";

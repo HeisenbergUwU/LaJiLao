@@ -1,9 +1,18 @@
+// Muse-Glimmer 1.5 main model: load, forward, KV cache, sampling glue.
+// Dependency graph:
+//   glimmer_model.cpp -> glimmer_internal.hpp (shared state/declarations)
+//                     -> src/kernels/glimmer_1_5/glimmer_gemm.cu / glimmer_attention.cu / glimmer_ops.cu
+//                     -> glimmer_dflash.cpp (optional DFlash2 speculative decoding)
+//                     -> glimmer_dflash_io.cpp (draft GGUF parsing)
+// Server/CLI call this through lajilao/models/glimmer_1_5/glimmer.hpp.
 #include "lajilao/models/glimmer_1_5/glimmer.hpp"
 
 #include "lajilao/core/device.hpp"
 #include "lajilao/core/mmap_file.hpp"
 #include "lajilao/core/tokenizer.hpp"
 #include "glimmer_internal.hpp"
+#include "glimmer_forward_ops.hpp"
+#include "glimmer_workspace.hpp"
 
 // 优化版 Glimmer 1.5 模型实现：权重加载、双卡流水线、批量 prefill 与 DFlash2 调度。
 // Optimized Glimmer 1.5 implementation: weight loading, dual-GPU pipeline, batched
@@ -112,73 +121,6 @@ namespace lajilao::models::glimmer_1_5
             }
         }
 
-        struct GpuMatrix
-        {
-            DeviceBuffer buf;
-            uint32_t qtype = 0;
-            int k = 0;
-            int n = 0;
-            int device = 0;
-        };
-
-        struct GpuVec
-        {
-            DeviceBuffer buf;
-            int len = 0;
-            int device = 0;
-        };
-
-        struct LayerWeights
-        {
-            int device = 0;
-            GpuMatrix wq, wk, wv, wgate, wo;
-            GpuMatrix wffn_gate, wffn_up, wffn_down;
-            GpuVec attn_norm, post_attn_norm, ffn_norm, post_ffw_norm;
-            GpuVec q_norm, k_norm;
-            DeviceBuffer cache_k, cache_v;
-            DeviceBuffer cache_k_scale, cache_v_scale;
-            int cache_cap = 0; // positions allocated for this layer (ring cap for SWA)
-        };
-
-        // Per-context buffers for the batch (T > 1) path. Kept separate from the
-        // single-token buffers so the decode path is unchanged.
-        struct BatchContext
-        {
-            DeviceBuffer res, x_norm, branch;
-            DeviceBuffer q, k, v, gate, attn_out;
-            DeviceBuffer ffn_gate, ffn_up;
-            DeviceBuffer q8_buf;
-            DeviceBuffer q8_packed;
-            DeviceBuffer logits;
-            DeviceBuffer argmax;
-            DeviceBuffer attn_split;
-        };
-
-        struct DeviceContext
-        {
-            int device = -1;
-            int index = 0;
-            std::unique_ptr<Stream> stream;
-            std::unique_ptr<Event> boundary_event;
-            std::unique_ptr<Event> xfer_event;
-            cublasHandle_t cublas = nullptr;
-            DeviceBuffer res, x_norm, branch;
-            DeviceBuffer q, k, v, gate, attn_out;
-            DeviceBuffer ffn_gate, ffn_up;
-            DeviceBuffer q8_buf;
-            DeviceBuffer logits;
-            DeviceBuffer argmax;
-            DeviceBuffer pos_dev;
-            DeviceBuffer token_dev;
-            DeviceBuffer out_val;
-            DeviceBuffer out_idx;
-            DeviceBuffer out_peer_val;
-            DeviceBuffer out_peer_idx;
-            GraphExec graph;
-            BatchContext batch;
-            std::optional<DeviceBuffer> tap_local;
-            int tap_local_count = 0;
-        };
 
     } // namespace
 
@@ -879,41 +821,8 @@ namespace lajilao::models::glimmer_1_5
 
         void set_device(const DeviceContext &c) const { LAJILAO_CUDA_CHECK(cudaSetDevice(c.device)); }
 
-        void project_q8(DeviceContext &c, const GpuMatrix &w, const void *x_q8, float *y)
-        {
-            cudaStream_t stream = c.stream->get();
-            q4k_dp4a::gemv_q4k_q8_1(w.buf.data(), x_q8, y, w.k, w.n, 1, c.device, stream);
-        }
 
-        void project_q8_multi(DeviceContext &c, const void *x_q8,
-                              const GpuMatrix *const *w, float *const *y, int nseg)
-        {
-            q4k_dp4a::GemvT1Segment segs[4];
-            for (int i = 0; i < nseg; ++i)
-            {
-                segs[i].weights = w[i]->buf.data();
-                segs[i].y = y[i];
-                segs[i].K = w[i]->k;
-                segs[i].N = w[i]->n;
-            }
-            q4k_dp4a::gemv_q4k_q8_1_multi_t1(segs, nseg, x_q8, c.device,
-                                            c.stream->get());
-        }
 
-        void project_q8_batch_multi(DeviceContext &c, int T, const void *x_q8,
-                                    const GpuMatrix *const *w, float *const *y, int nseg)
-        {
-            tc_gemm::GemmQ4KSegment segs[4];
-            for (int i = 0; i < nseg; ++i)
-            {
-                segs[i].weights = w[i]->buf.data();
-                segs[i].y = y[i];
-                segs[i].K = w[i]->k;
-                segs[i].N = w[i]->n;
-            }
-            tc_gemm::gemm_q4k_q8_1_multi(segs, nseg, x_q8, T, c.device,
-                                         c.stream->get());
-        }
 
         void run_embedding(DeviceContext &d, int token_id, bool dyn)
         {
@@ -956,6 +865,8 @@ namespace lajilao::models::glimmer_1_5
                                                  cudaMemcpyDeviceToDevice, c.stream->get()));
         }
 
+        // PP decode one layer. Dependency: norm -> QKV/attention -> out ->
+        // residual+pre-norm -> FFN -> residual+post-norm (stages in glimmer_forward_ops.cpp).
         void run_layer(DeviceContext &c, int layer_idx, int pos, bool dyn)
         {
             LayerWeights &lw = layers[static_cast<size_t>(layer_idx)];
@@ -968,99 +879,20 @@ namespace lajilao::models::glimmer_1_5
 
             capture_tap(c, layer_idx, c.res.as<float>(), 1);
             auto *q8 = static_cast<fused_ops::block_q8_1 *>(c.q8_buf.data());
-            fused_ops::rmsnorm_q8_1(c.res.as<float>(), lw.attn_norm.buf.as<float>(), q8,
-                                    H, cfg.rms_eps, stream);
-            {
-                const GpuMatrix *ws[4] = {&lw.wq, &lw.wk, &lw.wv, &lw.wgate};
-                float *ys[4] = {c.q.as<float>(), c.k.as<float>(), c.v.as<float>(),
-                                c.gate.as<float>()};
-                project_q8_multi(c, q8, ws, ys, 4);
-            }
-            if (dyn)
-            {
-                if (kv_int8)
-                    glimmer_kernels::qk_norm_rope_kv_int8_dyn(
-                        c.q.as<float>(), c.k.as<float>(), c.v.as<float>(),
-                        lw.q_norm.buf.as<float>(), lw.k_norm.buf.as<float>(),
-                        lw.cache_k.as<int8_t>(), lw.cache_v.as<int8_t>(),
-                        lw.cache_k_scale.as<float>(), lw.cache_v_scale.as<float>(),
-                        c.pos_dev.as<int32_t>(), cfg.n_head, cfg.n_kv, cfg.head_dim,
-                        cfg.rms_eps, cfg.rope_base, sliding, stream, ring_cap);
-                else
-                    glimmer_kernels::qk_norm_rope_kv_dyn(
-                        c.q.as<float>(), c.k.as<float>(), c.v.as<float>(),
-                        lw.q_norm.buf.as<float>(), lw.k_norm.buf.as<float>(),
-                        lw.cache_k.data(), lw.cache_v.data(), c.pos_dev.as<int32_t>(),
-                        cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base,
-                        sliding, stream, ring_cap);
-            }
-            else
-            {
-                if (kv_int8)
-                    batch_ops::qk_norm_rope_kv_batch_int8_on_device(
-                        c.q.as<float>(), c.k.as<float>(), c.v.as<float>(),
-                        lw.q_norm.buf.as<float>(), lw.k_norm.buf.as<float>(),
-                        lw.cache_k.as<int8_t>(), lw.cache_v.as<int8_t>(),
-                        lw.cache_k_scale.as<float>(), lw.cache_v_scale.as<float>(), pos, 1,
-                        cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base,
-                        sliding, c.device, stream, ring_cap);
-                else
-                    batch_ops::qk_norm_rope_kv_batch_on_device(
-                        c.q.as<float>(), c.k.as<float>(), c.v.as<float>(),
-                        lw.q_norm.buf.as<float>(), lw.k_norm.buf.as<float>(),
-                        lw.cache_k.data(), lw.cache_v.data(), pos, 1,
-                        cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base,
-                        sliding, c.device, stream, ring_cap);
-            }
-            const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
-            if (dyn)
-            {
-                if (kv_int8)
-                    glimmer_kernels::gqa_attention_int8_dyn(
-                        c.q.as<float>(), lw.cache_k.as<int8_t>(), lw.cache_v.as<int8_t>(),
-                        lw.cache_k_scale.as<float>(), lw.cache_v_scale.as<float>(),
-                        c.attn_out.as<float>(), c.pos_dev.as<int32_t>(), cfg.n_head,
-                        cfg.n_kv, cfg.head_dim, sliding ? cfg.sliding_window : 0,
-                        attn_scale, stream, ring_cap);
-                else
-                    glimmer_kernels::gqa_attention_dyn(
-                        c.q.as<float>(), lw.cache_k.data(), lw.cache_v.data(),
-                        c.attn_out.as<float>(), c.pos_dev.as<int32_t>(), cfg.n_head,
-                        cfg.n_kv, cfg.head_dim, sliding ? cfg.sliding_window : 0,
-                        attn_scale, stream, ring_cap);
-            }
-            else
-            {
-                if (kv_int8)
-                    batch_ops::gqa_attention_batch_int8_on_device(
-                        c.q.as<float>(), lw.cache_k.as<int8_t>(), lw.cache_v.as<int8_t>(),
-                        lw.cache_k_scale.as<float>(), lw.cache_v_scale.as<float>(),
-                        c.attn_out.as<float>(), pos, 1, cfg.n_head, cfg.n_kv,
-                        cfg.head_dim, sliding ? cfg.sliding_window : 0, attn_scale,
-                        c.device, stream, c.batch.attn_split.as<float>(), ring_cap);
-                else
-                    batch_ops::gqa_attention_batch_on_device(
-                        c.q.as<float>(), lw.cache_k.data(), lw.cache_v.data(),
-                        c.attn_out.as<float>(), pos, 1, cfg.n_head, cfg.n_kv,
-                        cfg.head_dim, sliding ? cfg.sliding_window : 0, attn_scale,
-                        c.device, stream, c.batch.attn_split.as<float>(), ring_cap);
-            }
-            fused_ops::attn_gate_q8_1(c.attn_out.as<float>(), c.gate.as<float>(), q8, q_dim, stream);
-            project_q8(c, lw.wo, q8, c.branch.as<float>());
+            fused_ops::rmsnorm_q8_1(c.res.as<float>(), lw.attn_norm.buf.as<float>(), q8, H,
+                                    cfg.rms_eps, stream);
+            forward_ops::decode_attention_qkv(c, lw, cfg, pos, dyn, sliding, ring_cap, kv_int8,
+                                              cfg.n_head, cfg.n_kv);
+            forward_ops::decode_attention_out(c, lw, q_dim, c.branch.as<float>());
             fused_ops::residual_postnorm_pre_norm(
-                c.res.as<float>(), c.branch.as<float>(),
-                lw.post_attn_norm.buf.as<float>(), lw.ffn_norm.buf.as<float>(),
-                c.res.as<float>(), c.x_norm.as<float>(), H, cfg.post_norm_eps, cfg.rms_eps, stream);
+                c.res.as<float>(), c.branch.as<float>(), lw.post_attn_norm.buf.as<float>(),
+                lw.ffn_norm.buf.as<float>(), c.res.as<float>(), c.x_norm.as<float>(), H,
+                cfg.post_norm_eps, cfg.rms_eps, stream);
             fused_ops::quantize_q8_1(c.x_norm.as<float>(), q8, H, stream);
-            {
-                const GpuMatrix *ws[2] = {&lw.wffn_gate, &lw.wffn_up};
-                float *ys[2] = {c.ffn_gate.as<float>(), c.ffn_up.as<float>()};
-                project_q8_multi(c, q8, ws, ys, 2);
-            }
-            fused_ops::swiglu_q8_1(c.ffn_gate.as<float>(), c.ffn_up.as<float>(), q8, cfg.n_ff, stream);
-            project_q8(c, lw.wffn_down, q8, c.branch.as<float>());
+            forward_ops::decode_ffn(c, lw, cfg, cfg.n_ff, c.branch.as<float>());
             glimmer_kernels::residual_postnorm(c.res.as<float>(), c.branch.as<float>(),
-                                       lw.post_ffw_norm.buf.as<float>(), H, cfg.post_norm_eps, stream);
+                                               lw.post_ffw_norm.buf.as<float>(), H,
+                                               cfg.post_norm_eps, stream);
         }
 
         void run_output(DeviceContext &last, int pos, bool dyn)
@@ -1070,7 +902,7 @@ namespace lajilao::models::glimmer_1_5
             auto *q8 = static_cast<fused_ops::block_q8_1 *>(last.q8_buf.data());
             fused_ops::rmsnorm_q8_1(last.res.as<float>(), output_norm->buf.as<float>(), q8,
                                     cfg.n_embd, cfg.rms_eps, stream);
-            project_q8(last, *output_weight, q8, last.logits.as<float>());
+            forward_ops::project_q8(last, *output_weight, q8, last.logits.as<float>());
             fused_ops::softcap_scale_argmax(last.logits.as<float>(), last.logits.as<float>(),
                                             cfg.vocab_size, cfg.logit_scale, cfg.logit_softcap,
                                             last.argmax.as<int32_t>(), stream);
@@ -1167,7 +999,7 @@ namespace lajilao::models::glimmer_1_5
                 const GpuMatrix &w = ci == 0 ? *output_weight0 : *output_weight;
                 fused_ops::rmsnorm_q8_1(c.res.as<float>(), norm.buf.as<float>(), q8, H,
                                         cfg.rms_eps, stream);
-                project_q8(c, w, q8, c.logits.as<float>());
+                forward_ops::project_q8(c, w, q8, c.logits.as<float>());
                 fused_ops::softcap_scale_argmax_val(
                     c.logits.as<float>(), c.logits.as<float>(), w.n, cfg.logit_scale,
                     cfg.logit_softcap, c.out_val.as<float>(), c.out_idx.as<int32_t>(), stream);
@@ -1194,7 +1026,7 @@ namespace lajilao::models::glimmer_1_5
                 batch_fused_ops::rmsnorm_q8_1_batch(c.batch.res.as<float>(),
                                                     norm.buf.as<float>(), q8, T, H,
                                                     cfg.rms_eps, stream);
-                project_q8_batch(c, w, q8, logits, T);
+                forward_ops::project_q8_batch(c, w, q8, logits, T);
                 batch_fused_ops::softcap_scale_argmax_batch_val(
                     logits, logits, T, w.n, cfg.logit_scale, cfg.logit_softcap,
                     c.out_val.as<float>(), c.out_idx.as<int32_t>(), stream);
@@ -1317,12 +1149,6 @@ namespace lajilao::models::glimmer_1_5
             }
         }
 
-        void project_q8_batch(DeviceContext &c, const GpuMatrix &w, const void *x_q8, float *y,
-                              int T)
-        {
-            tc_gemm::gemm_q4k_q8_1(w.buf.data(), x_q8, y, w.k, w.n, T, c.device,
-                                   c.stream->get());
-        }
 
         void run_embedding_batch(DeviceContext &d, const int32_t *token_ids, int T)
         {
@@ -1343,6 +1169,7 @@ namespace lajilao::models::glimmer_1_5
             }
         }
 
+        // PP batched-prefill one layer. Same stage order as run_layer, with batched kernels.
         void run_layer_batch(DeviceContext &c, int layer_idx, int pos0, int T,
                              int tap_slot = 0)
         {
@@ -1351,7 +1178,6 @@ namespace lajilao::models::glimmer_1_5
             cudaStream_t stream = c.stream->get();
             const int H = cfg.n_embd;
             const int q_dim = cfg.n_head * cfg.head_dim;
-            const int FF = cfg.n_ff;
             const bool sliding = cfg.sw_pattern[static_cast<size_t>(layer_idx)] != 0;
             const int ring_cap = ring_cap_for(lw, max_context);
 
@@ -1359,104 +1185,18 @@ namespace lajilao::models::glimmer_1_5
             auto *q8 = static_cast<fused_ops::block_q8_1 *>(c.batch.q8_buf.data());
             float *res = c.batch.res.as<float>();
             float *branch = c.batch.branch.as<float>();
-            float *x_norm = c.batch.x_norm.as<float>();
-            float *q = c.batch.q.as<float>();
-            float *k = c.batch.k.as<float>();
-            float *v = c.batch.v.as<float>();
-            float *gate = c.batch.gate.as<float>();
-            float *attn_out = c.batch.attn_out.as<float>();
-            float *ffn_gate = c.batch.ffn_gate.as<float>();
-            float *ffn_up = c.batch.ffn_up.as<float>();
-
             const bool reuse_packed = prepack_reuse && T >= 17;
-            auto prepack_act = [&](int K)
-            {
-                if (reuse_packed)
-                    tc_gemm::prepack_q8_1_mmq(q8, c.batch.q8_packed.data(), K, T,
-                                              c.device, stream);
-            };
-            auto project_act = [&](const GpuMatrix &w, float *y)
-            {
-                if (reuse_packed)
-                    tc_gemm::gemm_q4k_q8_1_packed(w.buf.data(), c.batch.q8_packed.data(),
-                                                  y, w.k, w.n, T, c.device, stream);
-                else
-                    project_q8_batch(c, w, q8, y, T);
-            };
-
             batch_fused_ops::rmsnorm_q8_1_batch(res, lw.attn_norm.buf.as<float>(), q8, T, H,
                                                 cfg.rms_eps, stream);
-            if (reuse_packed)
-            {
-                prepack_act(H);
-                project_act(lw.wq, q);
-                project_act(lw.wk, k);
-                project_act(lw.wv, v);
-                project_act(lw.wgate, gate);
-            }
-            else
-            {
-                const GpuMatrix *ws[4] = {&lw.wq, &lw.wk, &lw.wv, &lw.wgate};
-                float *ys[4] = {q, k, v, gate};
-                project_q8_batch_multi(c, T, q8, ws, ys, 4);
-            }
-
-            const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
-            if (kv_int8)
-            {
-                batch_ops::qk_norm_rope_kv_batch_int8_on_device(
-                    q, k, v, lw.q_norm.buf.as<float>(), lw.k_norm.buf.as<float>(),
-                    lw.cache_k.as<int8_t>(), lw.cache_v.as<int8_t>(),
-                    lw.cache_k_scale.as<float>(), lw.cache_v_scale.as<float>(), pos0, T,
-                    cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base,
-                    sliding, c.device, stream, ring_cap);
-                batch_ops::gqa_attention_batch_int8_on_device(
-                    q, lw.cache_k.as<int8_t>(), lw.cache_v.as<int8_t>(),
-                    lw.cache_k_scale.as<float>(), lw.cache_v_scale.as<float>(), attn_out,
-                    pos0, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                    sliding ? cfg.sliding_window : 0, attn_scale, c.device, stream,
-                    c.batch.attn_split.as<float>(), ring_cap);
-            }
-            else
-            {
-                batch_ops::qk_norm_rope_kv_batch_on_device(
-                    q, k, v, lw.q_norm.buf.as<float>(), lw.k_norm.buf.as<float>(),
-                    lw.cache_k.data(), lw.cache_v.data(), pos0, T,
-                    cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base,
-                    sliding, c.device, stream, ring_cap);
-                batch_ops::gqa_attention_batch_on_device(
-                    q, lw.cache_k.data(), lw.cache_v.data(), attn_out, pos0, T,
-                    cfg.n_head, cfg.n_kv, cfg.head_dim,
-                    sliding ? cfg.sliding_window : 0, attn_scale, c.device, stream,
-                    c.batch.attn_split.as<float>(), ring_cap);
-            }
-
-            batch_fused_ops::attn_gate_q8_1_batch(attn_out, gate, q8, T, q_dim, stream);
-            prepack_act(q_dim);
-            project_act(lw.wo, branch);
-
-            (void)x_norm;
+            forward_ops::batch_attention_qkv(c, lw, cfg, pos0, T, sliding, ring_cap, kv_int8,
+                                             cfg.n_head, cfg.n_kv, reuse_packed);
+            forward_ops::batch_attention_out(c, lw, T, q_dim, reuse_packed, branch);
             batch_fused_ops::residual_postnorm_pre_norm_q8_1_batch(
-                res, branch, lw.post_attn_norm.buf.as<float>(), lw.ffn_norm.buf.as<float>(),
-                res, q8, T, H, cfg.post_norm_eps, cfg.rms_eps, stream);
-            prepack_act(H);
-            if (reuse_packed)
-            {
-                project_act(lw.wffn_gate, ffn_gate);
-                project_act(lw.wffn_up, ffn_up);
-            }
-            else
-            {
-                const GpuMatrix *ws[2] = {&lw.wffn_gate, &lw.wffn_up};
-                float *ys[2] = {ffn_gate, ffn_up};
-                project_q8_batch_multi(c, T, q8, ws, ys, 2);
-            }
-
-            batch_fused_ops::swiglu_q8_1_batch(ffn_gate, ffn_up, q8, T, FF, stream);
-            prepack_act(FF);
-            project_act(lw.wffn_down, branch);
-            batch_fused_ops::residual_postnorm_batch(branch, lw.post_ffw_norm.buf.as<float>(),
-                                                     res, T, H, cfg.post_norm_eps, stream);
+                res, branch, lw.post_attn_norm.buf.as<float>(), lw.ffn_norm.buf.as<float>(), res,
+                q8, T, H, cfg.post_norm_eps, cfg.rms_eps, stream);
+            forward_ops::batch_ffn(c, lw, cfg, T, cfg.n_ff, reuse_packed, branch);
+            batch_fused_ops::residual_postnorm_batch(branch, lw.post_ffw_norm.buf.as<float>(), res,
+                                                     T, H, cfg.post_norm_eps, stream);
         }
 
         struct TpAllReduce
@@ -1568,6 +1308,8 @@ namespace lajilao::models::glimmer_1_5
                 c.stream->get());
         }
 
+        // TP decode one layer (both ranks). Phase 1: attn QKV/out on each rank ->
+        // allreduce; phase 2: resid+pre-norm+FFN -> allreduce -> post-norm.
         void run_layer_tp_pair(int layer_idx, int pos)
         {
             DeviceContext &c0 = *ctx[0];
@@ -1579,7 +1321,6 @@ namespace lajilao::models::glimmer_1_5
             const int local_head = cfg.n_head / 2;
             const int local_kv = cfg.n_kv / 2;
             const bool sliding = cfg.sw_pattern[static_cast<size_t>(layer_idx)] != 0;
-            const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
 
             auto attn_stage = [&](DeviceContext &c, int ci)
             {
@@ -1592,45 +1333,10 @@ namespace lajilao::models::glimmer_1_5
                 auto *q8 = static_cast<fused_ops::block_q8_1 *>(c.q8_buf.data());
                 fused_ops::rmsnorm_q8_1(c.res.as<float>(), lw.attn_norm.buf.as<float>(), q8, H,
                                         cfg.rms_eps, stream);
-                {
-                    const GpuMatrix *ws[4] = {&lw.wq, &lw.wk, &lw.wv, &lw.wgate};
-                    float *ys[4] = {c.q.as<float>(), c.k.as<float>(), c.v.as<float>(),
-                                    c.gate.as<float>()};
-                    project_q8_multi(c, q8, ws, ys, 4);
-                }
-                if (kv_int8)
-                {
-                    batch_ops::qk_norm_rope_kv_batch_int8_on_device(
-                        c.q.as<float>(), c.k.as<float>(), c.v.as<float>(),
-                        lw.q_norm.buf.as<float>(), lw.k_norm.buf.as<float>(),
-                        lw.cache_k.as<int8_t>(), lw.cache_v.as<int8_t>(),
-                        lw.cache_k_scale.as<float>(), lw.cache_v_scale.as<float>(), pos, 1,
-                        local_head, local_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base,
-                        sliding, c.device, stream, ring_cap);
-                    batch_ops::gqa_attention_batch_int8_on_device(
-                        c.q.as<float>(), lw.cache_k.as<int8_t>(), lw.cache_v.as<int8_t>(),
-                        lw.cache_k_scale.as<float>(), lw.cache_v_scale.as<float>(),
-                        c.attn_out.as<float>(), pos, 1, local_head, local_kv, cfg.head_dim,
-                        sliding ? cfg.sliding_window : 0, attn_scale, c.device, stream,
-                        c.batch.attn_split.as<float>(), ring_cap);
-                }
-                else
-                {
-                    batch_ops::qk_norm_rope_kv_batch_on_device(
-                        c.q.as<float>(), c.k.as<float>(), c.v.as<float>(),
-                        lw.q_norm.buf.as<float>(), lw.k_norm.buf.as<float>(),
-                        lw.cache_k.data(), lw.cache_v.data(), pos, 1, local_head, local_kv,
-                        cfg.head_dim, cfg.rms_eps, cfg.rope_base, sliding, c.device, stream,
-                        ring_cap);
-                    batch_ops::gqa_attention_batch_on_device(
-                        c.q.as<float>(), lw.cache_k.data(), lw.cache_v.data(),
-                        c.attn_out.as<float>(), pos, 1, local_head, local_kv, cfg.head_dim,
-                        sliding ? cfg.sliding_window : 0, attn_scale, c.device, stream,
-                        c.batch.attn_split.as<float>(), ring_cap);
-                }
-                fused_ops::attn_gate_q8_1(c.attn_out.as<float>(), c.gate.as<float>(), q8, q_local,
-                                          stream);
-                project_q8(c, lw.wo, q8, c.branch.as<float>());
+                // TP decode uses the explicit-pos batch_ops path (no pos_dev graph input).
+                forward_ops::decode_attention_qkv(c, lw, cfg, pos, false, sliding, ring_cap,
+                                                  kv_int8, local_head, local_kv);
+                forward_ops::decode_attention_out(c, lw, q_local, c.branch.as<float>());
             };
             attn_stage(c0, 0);
             attn_stage(c1, 1);
@@ -1649,14 +1355,7 @@ namespace lajilao::models::glimmer_1_5
                     lw.post_attn_norm.buf.as<float>(), lw.ffn_norm.buf.as<float>(),
                     c.res.as<float>(), q8, H, cfg.post_norm_eps, cfg.rms_eps, stream);
                 tp_allreduce_release_one(ar_attn, ci);
-                {
-                    const GpuMatrix *ws[2] = {&lw.wffn_gate, &lw.wffn_up};
-                    float *ys[2] = {c.ffn_gate.as<float>(), c.ffn_up.as<float>()};
-                    project_q8_multi(c, q8, ws, ys, 2);
-                }
-                fused_ops::swiglu_q8_1(c.ffn_gate.as<float>(), c.ffn_up.as<float>(), q8,
-                                       ff_local, stream);
-                project_q8(c, lw.wffn_down, q8, c.x_norm.as<float>());
+                forward_ops::decode_ffn(c, lw, cfg, ff_local, c.x_norm.as<float>());
             };
             ffn_stage(c0, 0);
             ffn_stage(c1, 1);
@@ -1677,6 +1376,7 @@ namespace lajilao::models::glimmer_1_5
             }
         }
 
+        // TP batched-prefill one layer (both ranks). Same phases as run_layer_tp_pair.
         void run_layer_batch_tp_pair(int layer_idx, int pos0, int T, int tap_slot = 0)
         {
             DeviceContext &c0 = *ctx[0];
@@ -1688,7 +1388,7 @@ namespace lajilao::models::glimmer_1_5
             const int local_head = cfg.n_head / 2;
             const int local_kv = cfg.n_kv / 2;
             const bool sliding = cfg.sw_pattern[static_cast<size_t>(layer_idx)] != 0;
-            const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+            const bool reuse_packed = prepack_reuse && T >= 17;
 
             auto stage_attn = [&](DeviceContext &c, int ci)
             {
@@ -1699,76 +1399,13 @@ namespace lajilao::models::glimmer_1_5
                 cudaStream_t stream = c.stream->get();
                 capture_tap(c, layer_idx, c.batch.res.as<float>(), T, tap_slot);
                 auto *q8 = static_cast<fused_ops::block_q8_1 *>(c.batch.q8_buf.data());
-                const bool reuse_packed = prepack_reuse && T >= 17;
-                auto prepack_act = [&](int K)
-                {
-                    if (reuse_packed)
-                        tc_gemm::prepack_q8_1_mmq(q8, c.batch.q8_packed.data(), K, T, c.device,
-                                                  stream);
-                };
-                auto project_act = [&](const GpuMatrix &w, float *y)
-                {
-                    if (reuse_packed)
-                        tc_gemm::gemm_q4k_q8_1_packed(w.buf.data(), c.batch.q8_packed.data(), y,
-                                                      w.k, w.n, T, c.device, stream);
-                    else
-                        project_q8_batch(c, w, q8, y, T);
-                };
                 batch_fused_ops::rmsnorm_q8_1_batch(c.batch.res.as<float>(),
                                                     lw.attn_norm.buf.as<float>(), q8, T, H,
                                                     cfg.rms_eps, stream);
-                if (reuse_packed)
-                {
-                    prepack_act(H);
-                    project_act(lw.wq, c.batch.q.as<float>());
-                    project_act(lw.wk, c.batch.k.as<float>());
-                    project_act(lw.wv, c.batch.v.as<float>());
-                    project_act(lw.wgate, c.batch.gate.as<float>());
-                }
-                else
-                {
-                    const GpuMatrix *ws[4] = {&lw.wq, &lw.wk, &lw.wv, &lw.wgate};
-                    float *ys[4] = {c.batch.q.as<float>(), c.batch.k.as<float>(),
-                                    c.batch.v.as<float>(), c.batch.gate.as<float>()};
-                    project_q8_batch_multi(c, T, q8, ws, ys, 4);
-                }
-                if (kv_int8)
-                {
-                    batch_ops::qk_norm_rope_kv_batch_int8_on_device(
-                        c.batch.q.as<float>(), c.batch.k.as<float>(),
-                        c.batch.v.as<float>(), lw.q_norm.buf.as<float>(),
-                        lw.k_norm.buf.as<float>(), lw.cache_k.as<int8_t>(),
-                        lw.cache_v.as<int8_t>(), lw.cache_k_scale.as<float>(),
-                        lw.cache_v_scale.as<float>(), pos0, T, local_head, local_kv,
-                        cfg.head_dim, cfg.rms_eps, cfg.rope_base, sliding, c.device,
-                        stream, ring_cap);
-                    batch_ops::gqa_attention_batch_int8_on_device(
-                        c.batch.q.as<float>(), lw.cache_k.as<int8_t>(),
-                        lw.cache_v.as<int8_t>(), lw.cache_k_scale.as<float>(),
-                        lw.cache_v_scale.as<float>(), c.batch.attn_out.as<float>(), pos0,
-                        T, local_head, local_kv, cfg.head_dim,
-                        sliding ? cfg.sliding_window : 0, attn_scale, c.device, stream,
-                        c.batch.attn_split.as<float>(), ring_cap);
-                }
-                else
-                {
-                    batch_ops::qk_norm_rope_kv_batch_on_device(
-                        c.batch.q.as<float>(), c.batch.k.as<float>(),
-                        c.batch.v.as<float>(), lw.q_norm.buf.as<float>(),
-                        lw.k_norm.buf.as<float>(), lw.cache_k.data(), lw.cache_v.data(),
-                        pos0, T, local_head, local_kv, cfg.head_dim, cfg.rms_eps,
-                        cfg.rope_base, sliding, c.device, stream, ring_cap);
-                    batch_ops::gqa_attention_batch_on_device(
-                        c.batch.q.as<float>(), lw.cache_k.data(), lw.cache_v.data(),
-                        c.batch.attn_out.as<float>(), pos0, T, local_head, local_kv,
-                        cfg.head_dim, sliding ? cfg.sliding_window : 0, attn_scale,
-                        c.device, stream, c.batch.attn_split.as<float>(), ring_cap);
-                }
-                batch_fused_ops::attn_gate_q8_1_batch(c.batch.attn_out.as<float>(),
-                                                      c.batch.gate.as<float>(), q8, T, q_local,
-                                                      stream);
-                prepack_act(q_local);
-                project_act(lw.wo, c.batch.branch.as<float>());
+                forward_ops::batch_attention_qkv(c, lw, cfg, pos0, T, sliding, ring_cap, kv_int8,
+                                                 local_head, local_kv, reuse_packed);
+                forward_ops::batch_attention_out(c, lw, T, q_local, reuse_packed,
+                                                 c.batch.branch.as<float>());
             };
             stage_attn(c0, 0);
             stage_attn(c1, 1);
@@ -1781,45 +1418,14 @@ namespace lajilao::models::glimmer_1_5
                 set_device(c);
                 cudaStream_t stream = c.stream->get();
                 auto *q8 = static_cast<fused_ops::block_q8_1 *>(c.batch.q8_buf.data());
-                const bool reuse_packed = prepack_reuse && T >= 17;
-                auto prepack_act = [&](int K)
-                {
-                    if (reuse_packed)
-                        tc_gemm::prepack_q8_1_mmq(q8, c.batch.q8_packed.data(), K, T, c.device,
-                                                  stream);
-                };
-                auto project_act = [&](const GpuMatrix &w, float *y)
-                {
-                    if (reuse_packed)
-                        tc_gemm::gemm_q4k_q8_1_packed(w.buf.data(), c.batch.q8_packed.data(), y,
-                                                      w.k, w.n, T, c.device, stream);
-                    else
-                        project_q8_batch(c, w, q8, y, T);
-                };
                 float *peer = ci == 0 ? ar_attn.peer0 : ar_attn.peer1;
                 batch_fused_ops::residual_postnorm_pre_norm_add_q8_1_batch(
                     c.batch.res.as<float>(), c.batch.branch.as<float>(), peer,
                     lw.post_attn_norm.buf.as<float>(), lw.ffn_norm.buf.as<float>(),
                     c.batch.res.as<float>(), q8, T, H, cfg.post_norm_eps, cfg.rms_eps, stream);
                 tp_allreduce_release_one(ar_attn, ci);
-                prepack_act(H);
-                if (reuse_packed)
-                {
-                    project_act(lw.wffn_gate, c.batch.ffn_gate.as<float>());
-                    project_act(lw.wffn_up, c.batch.ffn_up.as<float>());
-                }
-                else
-                {
-                    const GpuMatrix *ws[2] = {&lw.wffn_gate, &lw.wffn_up};
-                    float *ys[2] = {c.batch.ffn_gate.as<float>(),
-                                    c.batch.ffn_up.as<float>()};
-                    project_q8_batch_multi(c, T, q8, ws, ys, 2);
-                }
-                batch_fused_ops::swiglu_q8_1_batch(c.batch.ffn_gate.as<float>(),
-                                                   c.batch.ffn_up.as<float>(), q8, T, ff_local,
-                                                   stream);
-                prepack_act(ff_local);
-                project_act(lw.wffn_down, c.batch.x_norm.as<float>());
+                forward_ops::batch_ffn(c, lw, cfg, T, ff_local, reuse_packed,
+                                       c.batch.x_norm.as<float>());
             };
             stage_ffn(c0, 0);
             stage_ffn(c1, 1);
@@ -1926,7 +1532,7 @@ namespace lajilao::models::glimmer_1_5
             float *logits = last.batch.logits.as<float>();
             batch_fused_ops::rmsnorm_q8_1_batch(res, output_norm->buf.as<float>(), q8, T, H,
                                                 cfg.rms_eps, stream);
-            project_q8_batch(last, *output_weight, q8, logits, T);
+            forward_ops::project_q8_batch(last, *output_weight, q8, logits, T);
             batch_fused_ops::softcap_scale_argmax_batch(
                 logits, logits, T, cfg.vocab_size, cfg.logit_scale, cfg.logit_softcap,
                 last.batch.argmax.as<int32_t>(), stream);
@@ -2363,7 +1969,8 @@ namespace lajilao::models::glimmer_1_5
         std::vector<int32_t> generate_greedy_dflash2_impl(
             const std::vector<int32_t> &prompt_ids, int max_new_tokens, DFlash2Stats *stats,
             const std::vector<int32_t> *stop_tokens,
-            const std::function<bool(int32_t)> &on_token, int reuse_prefix)
+            const std::function<bool(int32_t)> &on_token, int reuse_prefix,
+            const PrefillProgressCallback &on_prefill = {})
         {
             if (!dflash)
                 throw std::runtime_error("generate_greedy_dflash2: call enable_dflash() first");
@@ -2421,6 +2028,8 @@ namespace lajilao::models::glimmer_1_5
                 dflash->reset();
             }
             st->prefix_reused = L;
+            if (on_prefill)
+                on_prefill(L, N);
 
             int32_t next = 0;
             const bool can_pipe = num_gpus == 2 && !tp_mode && use_p2p &&
@@ -2429,6 +2038,8 @@ namespace lajilao::models::glimmer_1_5
             if (can_pipe)
             {
                 next = prefill_dflash_pipelined_impl(prompt_ids.data() + L, N - L);
+                if (on_prefill)
+                    on_prefill(N, N);
             }
             else if (tp_mode)
             {
@@ -2441,6 +2052,8 @@ namespace lajilao::models::glimmer_1_5
                     if (last_taps_rows_ != T)
                         throw std::runtime_error("generate_greedy_dflash2: missing prefill taps");
                     dflash_inject_taps(T, static_cast<int64_t>(off));
+                    if (on_prefill)
+                        on_prefill(off + T, N);
                 }
             }
             else
@@ -2452,6 +2065,8 @@ namespace lajilao::models::glimmer_1_5
                     if (last_taps_rows_ != T)
                         throw std::runtime_error("generate_greedy_dflash2: missing prefill taps");
                     dflash_inject_taps(T, static_cast<int64_t>(off));
+                    if (on_prefill)
+                        on_prefill(off + T, N);
                 }
             }
             dflash_context_valid = true;
@@ -2721,7 +2336,8 @@ namespace lajilao::models::glimmer_1_5
         }
 
         int32_t prefill_batch_impl(const int32_t *token_ids, int N,
-                                   std::vector<float> *last_logits)
+                                   std::vector<float> *last_logits,
+                                   const PrefillProgressCallback &on_progress = {})
         {
             if (!token_ids)
                 throw std::runtime_error("prefill_batch: token_ids is null");
@@ -2746,6 +2362,12 @@ namespace lajilao::models::glimmer_1_5
                     const bool last = (off + T == N);
                     next = forward_prefill_chunk_tp(token_ids + off, T, pos_start + off, last,
                                                     last ? last_logits : nullptr);
+                    if (on_progress)
+                    {
+                        set_device(*ctx[1]);
+                        ctx[1]->stream->synchronize();
+                        on_progress(off + T, N);
+                    }
                 }
                 position = pos_start + N;
                 return next;
@@ -2762,15 +2384,22 @@ namespace lajilao::models::glimmer_1_5
                     {
                         const int T = std::min(max_batch, N - 1 - off);
                         next = forward_batch(token_ids + off, T, nullptr, nullptr);
+                        if (on_progress)
+                            on_progress(off + T, N);
                     }
                     (void)next;
-                    return forward_token(token_ids[N - 1], last_logits);
+                    const int32_t out = forward_token(token_ids[N - 1], last_logits);
+                    if (on_progress)
+                        on_progress(N, N);
+                    return out;
                 }
                 int32_t next = 0;
                 for (int off = 0; off < N; off += max_batch)
                 {
                     const int T = std::min(max_batch, N - off);
                     next = forward_batch(token_ids + off, T, nullptr, nullptr);
+                    if (on_progress)
+                        on_progress(off + T, N);
                 }
                 return next;
             }
@@ -2838,6 +2467,8 @@ namespace lajilao::models::glimmer_1_5
                     s1));
             }
             d1.stream->synchronize();
+            if (on_progress)
+                on_progress(N, N);
             const int32_t result = *static_cast<const int32_t *>(batch_argmax_host->data());
             record_kv_tokens(pos_start, token_ids, N);
             position = pos_start + N;
@@ -3339,9 +2970,10 @@ namespace lajilao::models::glimmer_1_5
     // 批量 prefill 入口；内部分块大小与双卡流水线由 Impl 管理。
     // Public batch-prefill entry point; chunking and dual-GPU pipelining live in Impl.
     int32_t GlimmerModel::prefill_batch(const int32_t *token_ids, int N,
-                                        std::vector<float> *last_logits)
+                                        std::vector<float> *last_logits,
+                                        const PrefillProgressCallback &on_progress)
     {
-        return impl_->prefill_batch_impl(token_ids, N, last_logits);
+        return impl_->prefill_batch_impl(token_ids, N, last_logits, on_progress);
     }
 
     void GlimmerModel::enable_dflash(const std::string &draft_gguf_path, int drafter_device,
@@ -3364,10 +2996,11 @@ namespace lajilao::models::glimmer_1_5
     std::vector<int32_t> GlimmerModel::generate_greedy_dflash2(
         const std::vector<int32_t> &prompt_ids, int max_new_tokens, DFlash2Stats *stats,
         const std::vector<int32_t> *stop_tokens, const DFlash2TokenCallback &on_token,
-        int reuse_prefix)
+        int reuse_prefix, const PrefillProgressCallback &on_prefill)
     {
         return impl_->generate_greedy_dflash2_impl(prompt_ids, max_new_tokens, stats,
-                                                   stop_tokens, on_token, reuse_prefix);
+                                                   stop_tokens, on_token, reuse_prefix,
+                                                   on_prefill);
     }
 
     void GlimmerModel::print_memory_usage(std::ostream &os) const

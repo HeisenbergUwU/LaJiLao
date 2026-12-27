@@ -34,7 +34,7 @@ namespace
         if (const char *e = std::getenv("LAJILAO_GLIMMER_MODEL"))
             if (e[0] != '\0')
                 return e;
-        return "/root/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf";
+        return "";
     }
 
     const char *draft_path()
@@ -42,7 +42,7 @@ namespace
         if (const char *e = std::getenv("LAJILAO_DFLASH_MODEL"))
             if (e[0] != '\0')
                 return e;
-        return "/root/models/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf";
+        return "";
     }
 
     bool file_exists(const char *p)

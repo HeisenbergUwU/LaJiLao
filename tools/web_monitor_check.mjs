@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Offline check for the pixel-art system monitor in web/index.html.
+// Offline check for the system monitor icons in web/index.html.
 // Serves the page with a mock /api/status and inspects the DOM rendered by
 // headless Chromium. Usage: node tools/web_monitor_check.mjs [system|gpu|edge] [--reduced]
 import assert from "node:assert/strict";
@@ -14,7 +14,15 @@ const reduced = process.argv.includes("--reduced");
 const systemBase = {
   hostname: "testhost",
   kernel: "6.8.0-test",
-  cpu: { cores: 16, percent: 75, load1: 1.2, load5: 0.8, load15: 0.5, model: "Test CPU" },
+  cpu: {
+    cores: 8,
+    percent: 75,
+    load1: 1.2,
+    load5: 0.8,
+    load15: 0.5,
+    model: "Test CPU",
+    per_core_percent: [5, 18, 25, 40, 55, 70, 88, 95],
+  },
   memory: { total_mb: 1024, used_mb: 647, available_mb: 377, percent: 63.2 },
   disk: { path: "/", total_mb: 2048, used_mb: 1126, free_mb: 922, percent: 55 },
 };
@@ -38,6 +46,11 @@ if (mode === "system") {
         temperature_c: 80,
         power_w: 280,
         cc: "7.5",
+        pci_bus_id: "00000000:01:00.0",
+        pcie_gen: 2,
+        pcie_width: 16,
+        pcie_gen_max: 3,
+        pcie_width_max: 16,
       },
       {
         id: 1,
@@ -49,8 +62,27 @@ if (mode === "system") {
         temperature_c: 40,
         power_w: 20,
         cc: "7.5",
+        pci_bus_id: "00000000:03:00.0",
+        pcie_gen: 2,
+        pcie_width: 4,
+        pcie_gen_max: 3,
+        pcie_width_max: 16,
       },
     ],
+    gpu_topology: {
+      links: [
+        {
+          a: 0,
+          b: 1,
+          type: "NV2",
+          nvlink_count: 2,
+          p2p: true,
+          p2p_read: true,
+          p2p_write: true,
+          p2p_nvlink: true,
+        },
+      ],
+    },
   };
 } else if (mode === "gpu") {
   status = {
@@ -68,6 +100,11 @@ if (mode === "system") {
         temperature_c: 71,
         power_w: 250,
         cc: "7.5",
+        pci_bus_id: "00000000:01:00.0",
+        pcie_gen: 2,
+        pcie_width: 16,
+        pcie_gen_max: 3,
+        pcie_width_max: 16,
       },
     ],
   };
@@ -85,7 +122,11 @@ if (mode === "system") {
   };
 }
 
-const html = readFileSync(fileURLToPath(new URL("../web/index.html", import.meta.url)), "utf8");
+const baseHtml = readFileSync(fileURLToPath(new URL("../web/index.html", import.meta.url)), "utf8");
+const html = baseHtml.replace(
+  "</body>",
+  '<script>setTimeout(() => setTab("monitor"), 50);</script></body>',
+);
 const server = http.createServer((req, res) => {
   if (req.url === "/" || req.url.startsWith("/?")) {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -148,47 +189,53 @@ const out = await new Promise((resolve, reject) => {
 });
 server.close();
 assert.equal(out.status, 0, `chromium exited ${out.status}: ${out.stderr}`);
-const dom = out.stdout;
+const dom = out.stdout.replace(/<script[\s\S]*?<\/script>/g, "");
 
 try {
   if (mode === "system" || mode === "edge") {
-    for (const icon of ["cpu", "mem", "disk"]) {
+    for (const icon of ["cpu", "mem", "disk", "pcie"]) {
       assert.ok(dom.includes(`id="${icon}-art"`), `missing #${icon}-art`);
       assert.ok(!dom.includes(`id="${icon}-bar"`), `old #${icon}-bar still present`);
     }
-    assert.equal((dom.match(/class="px-svg"/g) || []).length, 3, "expected 3 pixel SVGs");
+    assert.equal((dom.match(/class="mi-svg[^"]*"/g) || []).length, 4, "expected 4 minimal icon SVGs");
     assert.ok(dom.includes("75.0%") || mode === "edge", "cpu percent text missing");
   }
 
   if (mode === "system") {
-    const cpu = countFill(dom, "cpu");
-    const mem = countFill(dom, "mem");
-    const disk = countFill(dom, "disk");
-    assert.ok(cpu >= 24 && cpu <= 30, `cpu lit cells ${cpu}, expected 24..30`);
-    assert.equal(mem, 8, `mem lit cells ${mem}, expected 8`);
-    assert.equal(disk, 11, `disk lit cells ${disk}, expected 11`);
+    assert.equal((dom.match(/class="mi-svg[^"]*"/g) || []).length, 4, "expected 4 minimal icon SVGs");
+    assert.ok(dom.includes('data-icon="cpu"'), "missing CPU icon");
+    assert.ok(dom.includes('data-icon="mem"'), "missing memory icon");
+    assert.ok(dom.includes('data-icon="disk"'), "missing disk icon");
     assert.ok(dom.includes('id="cpu-percent"'), "cpu-percent missing");
     assert.ok(/>75\.0%</.test(dom), "cpu percent 75.0% not rendered");
+    assert.equal((dom.match(/class="core-dot"/g) || []).length, 8, "expected one dot per CPU core");
+    assert.ok(dom.includes('data-level="hot"') && dom.includes('data-level="idle"'), "core dot levels missing");
+    assert.ok(dom.includes('id="mem-meter-fill"') && dom.includes("63.2%"), "memory bar missing");
+    assert.ok(dom.includes('id="pcie-summary"') && dom.includes('id="pcie-meta"'), "PCIE hardware item missing");
+    assert.ok(!dom.includes('id="load-avg"'), "old load item should be replaced by PCIE");
   } else if (mode === "edge") {
-    assert.equal(countFill(dom, "cpu"), 0, "cpu -5% should clamp to 0");
-    assert.equal(countFill(dom, "mem"), 0, "memory total 0 should be unlit");
-    assert.equal(countFill(dom, "disk"), 20, "disk 150% should clamp to 100% (full ring)");
     assert.ok(/>100\.0%</.test(dom), "disk percent should clamp to 100.0%");
+    assert.ok(dom.includes(">0.0%\u003c") || dom.includes(">0.0%<"), "cpu -5% should clamp to 0.0%");
+    assert.ok(dom.includes(">—<"), "memory total 0 should render dash");
   } else if (mode === "gpu-edge") {
     assert.ok(dom.includes("100% util"), "150% util should clamp to 100% in text");
     assert.ok(dom.includes("0% util"), "-10% util should clamp to 0% in text");
     assert.ok(!dom.includes("150% util"), "raw 150% util leaked into text");
     assert.ok(!dom.includes("-10% util"), "raw -10% util leaked into text");
+    assert.ok(dom.includes('data-fan-color="var(--mon-icon-hot)"'), "100% util fan should be red");
+    assert.ok(dom.includes('data-fan-color="var(--mon-icon-idle)"'), "0% util fan should be green");
+    assert.ok(dom.includes("NV2"), "GPU topology link type missing");
+    assert.ok(dom.includes("2× NVLink"), "GPU topology NVLink detail missing");
+    assert.ok(dom.includes("topo-root"), "GPU topology root missing");
   } else if (mode === "gpu") {
-    assert.ok(dom.includes('data-icon="gpu"'), "missing GPU pixel icon");
+    assert.ok(dom.includes('data-icon="gpu"'), "missing GPU icon");
     assert.ok(dom.includes('data-key="gpu-0"'), "missing GPU pixel key");
-    assert.equal((dom.match(/class="px-svg"/g) || []).length, 4, "expected 4 pixel SVGs");
+    assert.equal((dom.match(/class="mi-svg[^"]*"/g) || []).length, 5, "expected 5 minimal icon SVGs");
     assert.ok(!dom.includes("gpu-bars"), "old gpu-bars still present");
-    const rows = fillRows(dom, "gpu");
-    const vram = rows.filter((y) => y === 40).length;
-    const fan = rows.filter((y) => y >= 10 && y <= 35).length;
-    assert.equal(vram, 8, `GPU VRAM lit cells ${vram}, expected 8 (70% of 12)`);
-    assert.ok(fan >= 4, `GPU fan lit cells ${fan}, expected >= 4`);
+    assert.ok(dom.includes('class="mi-fan"'), "missing GPU fan group");
+    assert.equal((dom.match(/class="mi-blade"/g) || []).length, 12, "expected 12 fan blades");
+    assert.ok(dom.includes('class="mi-svg mi-gpu"'), "missing blower GPU icon");
+    assert.ok(dom.includes('data-fan-color="var(--mon-icon-warn)"'), "80% util fan should be yellow");
     assert.ok(dom.includes("GPU 0 · RTX 2080 Ti"), "GPU name missing");
     assert.ok(dom.includes("80% util"), "GPU util text missing");
     assert.ok(!dom.includes('class="bar"'), "plain .bar meters should be gone from GPU card");

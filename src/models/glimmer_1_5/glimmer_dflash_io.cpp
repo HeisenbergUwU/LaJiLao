@@ -1,3 +1,5 @@
+// Dependency: glimmer_dflash_io.cpp -> glimmer_internal.hpp + core/gguf.hpp
+// Consumed by glimmer_dflash.cpp during drafter loading.
 // DFlash2 GGUF 解析与配置/张量映射（内部使用）。
 // DFlash2 GGUF parsing plus config/tensor-map decoding (internal).
 #include "glimmer_internal.hpp"

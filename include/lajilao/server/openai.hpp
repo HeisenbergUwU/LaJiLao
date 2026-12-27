@@ -109,4 +109,16 @@ namespace lajilao::server
     ChatOutput parse_chat_output(const std::string &raw,
                                  const std::vector<ToolDefinition> &tools = {});
 
+    // Renders OpenAI-style chat messages with the Qwen4 <|im_start|>/<think>/
+    // <tool_call> protocol and effort/system/tool header.
+    std::string render_qwen4_chat_prompt(
+        const std::vector<ChatMessage> &messages, int strength,
+        const std::vector<ToolDefinition> &tools = {});
+
+    // Parses Qwen4 output (<think>...</think> + content + <tool_call> blocks)
+    // into reasoning, visible content and OpenAI-style tool calls.
+    ChatOutput parse_qwen4_chat_output(
+        const std::string &raw, const std::vector<ToolDefinition> &tools = {},
+        bool thinking_on = true);
+
 } // namespace lajilao::server

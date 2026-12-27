@@ -1258,6 +1258,352 @@ namespace lajilao::server
         return out;
     }
 
+    namespace
+    {
+        std::string qwen4_effort_label(int strength)
+        {
+            if (strength <= 0)
+                return "off";
+            if (strength <= 8)
+                return "low";
+            if (strength <= 256)
+                return "high";
+            return "xhigh";
+        }
+
+        std::string qwen4_json_text(const nlohmann::ordered_json &v)
+        {
+            if (v.is_array())
+            {
+                std::string out = "[";
+                for (size_t i = 0; i < v.size(); ++i)
+                {
+                    if (i)
+                        out += ", ";
+                    out += qwen4_json_text(v[i]);
+                }
+                out += "]";
+                return out;
+            }
+            if (v.is_object())
+            {
+                std::string out = "{";
+                size_t i = 0;
+                for (auto it = v.begin(); it != v.end(); ++it, ++i)
+                {
+                    if (i)
+                        out += ", ";
+                    out += nlohmann::json(it.key()).dump();
+                    out += ": ";
+                    out += qwen4_json_text(it.value());
+                }
+                out += "}";
+                return out;
+            }
+            return v.dump();
+        }
+
+        std::string qwen4_tools_text(const std::vector<ToolDefinition> &tools)
+        {
+            if (tools.empty())
+                return {};
+            std::string out =
+                "\n\n# Tools\n\n"
+                "You may call one or more functions to assist with the user query.\n\n"
+                "You are provided with function signatures within <tools></tools> XML tags:\n"
+                "<tools>\n";
+            for (const auto &tool : tools)
+            {
+                nlohmann::ordered_json root = nlohmann::ordered_json::object();
+                root["type"] = "function";
+                nlohmann::ordered_json fn = nlohmann::ordered_json::object();
+                fn["name"] = tool.name;
+                fn["description"] = tool.description;
+                nlohmann::ordered_json params = nlohmann::ordered_json::object();
+                if (tool.parameters.is_object())
+                {
+                    try
+                    {
+                        params = nlohmann::ordered_json::parse(tool.parameters.dump());
+                    }
+                    catch (...)
+                    {
+                        params = nlohmann::ordered_json::object();
+                    }
+                }
+                fn["parameters"] = std::move(params);
+                root["function"] = std::move(fn);
+                out += qwen4_json_text(root);
+                out += "\n";
+            }
+            out +=
+                "</tools>\n\n"
+                "If you choose to call a function, use exactly this format:\n"
+                "<tool_call>\n"
+                "<function={function-name}>\n"
+                "<parameter={parameter-name}>\n"
+                "{parameter-value}\n"
+                "</parameter>\n"
+                "</function>\n"
+                "</tool_call>";
+            return out;
+        }
+
+        std::string qwen4_render_tool_call(const ToolCall &tc)
+        {
+            nlohmann::ordered_json args = nlohmann::ordered_json::object();
+            try
+            {
+                if (!tc.arguments.empty())
+                {
+                    const nlohmann::ordered_json parsed =
+                        nlohmann::ordered_json::parse(tc.arguments);
+                    if (parsed.is_object())
+                        args = parsed;
+                }
+            }
+            catch (...)
+            {
+                args = nlohmann::ordered_json::object();
+            }
+            std::string out =
+                "<tool_call>\n<function=" + escape_special_text(tc.name) + ">\n";
+            for (auto it = args.begin(); it != args.end(); ++it)
+            {
+                out += "<parameter=" + it.key() + ">\n";
+                if (it.value().is_string())
+                    out += escape_special_text(it.value().get<std::string>());
+                else
+                    out += qwen4_json_text(it.value());
+                out += "\n</parameter>\n";
+            }
+            out += "</function>\n</tool_call>";
+            return out;
+        }
+
+        size_t qwen4_holdback(const std::string &text, const char *tag)
+        {
+            const size_t n = std::strlen(tag);
+            const size_t max_len = std::min(text.size(), n - 1);
+            for (size_t len = max_len; len >= 1; --len)
+            {
+                if (text.compare(text.size() - len, len, tag, 0, len) == 0)
+                    return len;
+            }
+            return 0;
+        }
+
+        std::vector<ToolCall> parse_qwen4_tool_block(
+            const std::string &body, const std::vector<ToolDefinition> &tools,
+            size_t &counter)
+        {
+            std::vector<ToolCall> calls;
+            size_t pos = 0;
+            while (true)
+            {
+                const size_t f = body.find("<function=", pos);
+                if (f == std::string::npos)
+                    break;
+                const size_t fstart = f + std::strlen("<function=");
+                const size_t fend = body.find_first_of(">\r\n", fstart);
+                if (fend == std::string::npos)
+                    break;
+                const std::string name = trim_ws(body.substr(fstart, fend - fstart));
+                if (name.empty())
+                {
+                    pos = fend + 1;
+                    continue;
+                }
+                size_t cursor = body[fend] == '>' ? fend + 1 : fend;
+                const size_t close_fn = body.find("</function>", cursor);
+                size_t end_fn = close_fn == std::string::npos ? body.size() : close_fn;
+                const size_t next_fn = body.find("<function=", cursor);
+                if (next_fn != std::string::npos && next_fn < end_fn)
+                    end_fn = next_fn;
+                nlohmann::json args = nlohmann::json::object();
+                size_t p = cursor;
+                bool incomplete = false;
+                while (p < end_fn)
+                {
+                    const size_t po = body.find("<parameter", p);
+                    if (po == std::string::npos || po >= end_fn)
+                        break;
+                    const size_t gt = body.find('>', po + std::strlen("<parameter"));
+                    if (gt == std::string::npos || gt >= end_fn)
+                    {
+                        incomplete = true;
+                        break;
+                    }
+                    std::string header =
+                        body.substr(po + std::strlen("<parameter"), gt - po - std::strlen("<parameter"));
+                    std::string ht = trim_ws(header);
+                    std::string key;
+                    if (!ht.empty() && ht[0] == '=')
+                        key = trim_ws(ht.substr(1));
+                    else if (ht.rfind("name=", 0) == 0)
+                        key = unescape_attr(extract_quoted_attr(ht, "name"));
+                    else
+                        key = trim_ws(ht);
+                    const size_t vstart = gt + 1;
+                    const size_t pclose = body.find("</parameter>", vstart);
+                    if (pclose == std::string::npos || pclose > end_fn)
+                    {
+                        incomplete = true;
+                        break;
+                    }
+                    std::string value = body.substr(vstart, pclose - vstart);
+                    if (value.size() >= 2 && value[0] == '\r' && value[1] == '\n')
+                        value.erase(0, 2);
+                    else if (!value.empty() && value[0] == '\n')
+                        value.erase(0, 1);
+                    if (value.size() >= 2 && value[value.size() - 2] == '\r' &&
+                        value.back() == '\n')
+                        value.resize(value.size() - 2);
+                    else if (!value.empty() && value.back() == '\n')
+                        value.pop_back();
+                    if (!key.empty())
+                        args[key] = coerce_param_value(
+                            value, tool_param_type(tools, name, key));
+                    p = pclose + std::strlen("</parameter>");
+                }
+                if (incomplete && args.empty())
+                    break;
+                const std::string arguments = args.dump();
+                ToolCall call;
+                call.id = make_tool_call_id(name, arguments, counter);
+                call.name = name;
+                call.arguments = arguments;
+                calls.push_back(std::move(call));
+                ++counter;
+                pos = close_fn == std::string::npos ? end_fn : close_fn + std::strlen("</function>");
+            }
+            return calls;
+        }
+    } // namespace
+
+    std::string render_qwen4_chat_prompt(const std::vector<ChatMessage> &messages, int strength,
+                                         const std::vector<ToolDefinition> &tools)
+    {
+        if (messages.empty())
+            throw std::invalid_argument("messages must not be empty");
+        const std::string effort = qwen4_effort_label(strength);
+        std::string out = "<|im_start|>system\nReasoning effort is set to " + effort + "." +
+                          qwen4_tools_text(tools) + "<|im_end|>\n";
+        for (const auto &m : messages)
+        {
+            if (m.role.empty())
+                throw std::invalid_argument("message role must not be empty");
+            const std::string role = m.role == "developer" ? "system" : m.role;
+            if (role == "system" || role == "user")
+            {
+                out += "<|im_start|>" + role + "\n" + escape_special_text(m.content) +
+                       "<|im_end|>\n";
+            }
+            else if (role == "assistant")
+            {
+                const std::string reasoning = trim_ws(escape_special_text(m.reasoning_content));
+                const std::string content = trim_ws(escape_special_text(m.content));
+                out += "<|im_start|>assistant\n<think>" + reasoning + "</think>" + content;
+                for (const auto &tc : m.tool_calls)
+                    out += qwen4_render_tool_call(tc);
+                out += "<|im_end|>\n";
+            }
+            else if (role == "tool")
+            {
+                out += "<|im_start|>tool\n" + escape_special_text(m.content) +
+                       "\n<|im_end|>\n";
+            }
+            else
+            {
+                throw std::invalid_argument("Unexpected message role '" + m.role +
+                                            "'. Supported roles are system, developer, "
+                                            "user, assistant and tool.");
+            }
+        }
+        out += "<|im_start|>assistant\n";
+        out += effort == "off" ? "<think></think>" : "<think>";
+        return out;
+    }
+
+    ChatOutput parse_qwen4_chat_output(const std::string &raw,
+                                       const std::vector<ToolDefinition> &tools,
+                                       bool thinking_on)
+    {
+        ChatOutput out;
+        std::string body;
+        if (thinking_on)
+        {
+            size_t pos = 0;
+            if (raw.compare(0, 7, "<think>") == 0)
+                pos = 7;
+            const size_t close = raw.find("</think>", pos);
+            if (close != std::string::npos)
+            {
+                out.reasoning = raw.substr(pos, close - pos);
+                body = raw.substr(close + 8);
+            }
+            else
+            {
+                const size_t tc = raw.find("<tool_call>", pos);
+                if (tc != std::string::npos)
+                {
+                    out.reasoning = raw.substr(pos, tc - pos);
+                    body = raw.substr(tc);
+                }
+                else
+                {
+                    std::string reasoning = raw.substr(pos);
+                    const size_t hb = qwen4_holdback(reasoning, "</think>");
+                    if (hb)
+                        reasoning.resize(reasoning.size() - hb);
+                    out.reasoning = std::move(reasoning);
+                    return out;
+                }
+            }
+        }
+        else
+        {
+            body = raw;
+            if (body.compare(0, 7, "<think>") == 0)
+            {
+                const size_t close = body.find("</think>");
+                if (close != std::string::npos)
+                    body = body.substr(close + 8);
+                else
+                    body.erase(0, 7);
+            }
+        }
+
+        size_t counter = 0;
+        std::string content;
+        size_t pos = 0;
+        while (pos < body.size())
+        {
+            const size_t open = body.find("<tool_call>", pos);
+            if (open == std::string::npos)
+            {
+                std::string tail = body.substr(pos);
+                const size_t hb = qwen4_holdback(tail, "<tool_call>");
+                if (hb)
+                    tail.resize(tail.size() - hb);
+                content += tail;
+                break;
+            }
+            content += body.substr(pos, open - pos);
+            const size_t close = body.find("</tool_call>", open + std::strlen("<tool_call>"));
+            if (close == std::string::npos)
+                break;
+            const std::string block =
+                body.substr(open + std::strlen("<tool_call>"),
+                            close - open - std::strlen("<tool_call>"));
+            auto calls = parse_qwen4_tool_block(block, tools, counter);
+            out.tool_calls.insert(out.tool_calls.end(), calls.begin(), calls.end());
+            pos = close + std::strlen("</tool_call>");
+        }
+        out.content = std::move(content);
+        return out;
+    }
+
     std::vector<ChatMessage> parse_chat_messages(const nlohmann::json &body)
     {
         if (!body.is_object() || !body.contains("messages") || !body.at("messages").is_array())
