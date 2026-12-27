@@ -611,7 +611,7 @@ namespace lajilao::server
                         {
                             if (greedy)
                                 return qwen4.last_argmax();
-                            return qwen4.sample_last(params.temperature, top_p, rng());
+                            return qwen4.sample_last(params.temperature, top_p, rng(), params.top_k);
                         };
                         if (greedy && qwen4.can_spec_decode())
                         {
@@ -768,7 +768,7 @@ namespace lajilao::server
                     (void)model->glimmer->prefill_batch(
                         prompt.data() + prefix,
                         static_cast<int>(prompt.size()) - prefix, &logits, on_progress);
-                    int32_t token = sample_token(logits, params.temperature, top_p, rng);
+                    int32_t token = sample_token(logits, params.temperature, top_p, rng, params.top_k);
                     for (int generated = 0; generated < params.max_tokens; ++generated)
                     {
                         if (handle->cancelled())

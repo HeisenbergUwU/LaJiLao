@@ -100,7 +100,7 @@ namespace lajilao::models::qwen4
 
         // Sample from the last head logits entirely on GPU (Gumbel-max draw with
         // optional top-p rejection); temperature <= 0 falls back to last_argmax().
-        int32_t sample_last(float temperature, float top_p, uint64_t seed);
+        int32_t sample_last(float temperature, float top_p, uint64_t seed, int top_k = 0);
 
         // Last LM-head logits (host copy), valid after a head-evaluating step.
         std::vector<float> copy_last_logits() const;

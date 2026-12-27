@@ -1526,14 +1526,18 @@
       </label>
       <label>
         Top-p
-        <input id="top-p" type="number" min="0.05" max="1" step="0.05" value="1" />
+        <input id="top-p" type="number" min="0.05" max="1" step="0.05" value="0.95" />
+      </label>
+      <label>
+        Top-k
+        <input id="top-k" type="number" min="0" max="1024" step="1" value="20" />
       </label>
       <label>
         <span data-i18n="label_reasoning">思考强度</span>
         <input id="reasoning-effort" type="range" min="0" max="4" step="1" value="1" />
       </label>
       <div class="small" id="reasoning-label">low · 8</div>
-      <p class="small" data-i18n="settings_help">温度默认 1（采样）；温度 0 使用贪心 / DFlash2。思考强度：关闭 / low 8 / medium 32 / high 256 / xhigh 512。</p>
+      <p class="small" data-i18n="settings_help">Qwen4 官方默认：温度 1 / Top-p 0.95 / Top-k 20；温度 0 使用贪心 / DFlash2。思考强度：关闭 / low 8 / medium 32 / high 256 / xhigh 512。</p>
     </div>
 
     <div class="settings-pop" id="auth-pop" hidden>
@@ -2090,7 +2094,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           label_temperature: "Temperature",
           label_reasoning: "Reasoning effort",
           settings_help:
-            "Temperature defaults to 1 (sampling); 0 uses greedy / DFlash2. Reasoning effort: off / low 8 / medium 32 / high 256 / xhigh 512.",
+            "Qwen4 defaults: temperature 1 / Top-p 0.95 / Top-k 20; 0 uses greedy / DFlash2. Reasoning effort: off / low 8 / medium 32 / high 256 / xhigh 512.",
           api_key_placeholder: "API key configured at deployment",
           save: "Save",
           clear: "Clear",
@@ -3537,7 +3541,10 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
         const a = $("temperature").value,
           s = Math.max(0, Math.min(2, a === "" ? 1 : Number(a))),
           u = $("top-p").value,
-          o = Math.max(0.05, Math.min(1, u === "" ? 1 : Number(u))),
+          o = Math.max(0.05, Math.min(1, u === "" ? 0.95 : Number(u))),
+          k = Math.max(0, Math.min(1024, Math.round(
+            $("top-k").value === "" ? 20 : Number($("top-k").value),
+          ))),
           effort = currentReasoningEffort(),
           i = state.messages
             .filter((c) => !c.error && c.content && c.content.trim())
@@ -3579,6 +3586,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
               messages: i,
               temperature: s,
               top_p: o,
+              top_k: k,
               reasoning_effort: effort,
               max_tokens: 1e6,
               stream: !0,
@@ -3801,6 +3809,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
               JSON.stringify({
                 temperature: $("temperature").value,
                 top_p: $("top-p").value,
+                top_k: $("top-k").value,
                 reasoning_effort: $("reasoning-effort").value,
               }),
             );
@@ -3812,6 +3821,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           ($("settings-pop").onclick = (t) => t.stopPropagation()),
           ($("temperature").oninput = n),
           ($("top-p").oninput = n),
+          ($("top-k").oninput = n),
           ($("reasoning-effort").oninput = () => {
             (updateReasoningLabel(), n(), renderApiExample());
           }),
@@ -3829,6 +3839,9 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
             t.top_p !== void 0 &&
               t.top_p !== "" &&
               ($("top-p").value = t.top_p),
+            t.top_k !== void 0 &&
+              t.top_k !== "" &&
+              ($("top-k").value = t.top_k),
             t.reasoning_effort !== void 0 &&
               t.reasoning_effort !== "" &&
               ($("reasoning-effort").value = t.reasoning_effort));
@@ -3938,7 +3951,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
         el.textContent = `curl -sS ${location.origin}/v1/chat/completions \\
   -H 'Content-Type: application/json' \\
   -H 'Authorization: Bearer ${key}' \\
-  -d '{"model":"glimmer","messages":[{"role":"user","content":"Hello"}],"temperature":1,"reasoning_effort":"${effort}","stream":true}'`;
+  -d '{"model":"qwen4","messages":[{"role":"user","content":"Hello"}],"temperature":1,"top_p":0.95,"top_k":20,"reasoning_effort":"${effort}","stream":true}'`;
       }
       function saveApiKey() {
         const e = $("api-key-input"),

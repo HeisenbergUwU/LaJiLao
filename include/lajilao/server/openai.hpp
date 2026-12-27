@@ -51,6 +51,7 @@ namespace lajilao::server
         int max_tokens = 128;
         float temperature = 0.0f;
         float top_p = 1.0f;
+        int top_k = 0; // 0 disables top-k truncation
         std::vector<std::string> stop;
         bool stream = false;
         bool include_reasoning = true;
@@ -96,7 +97,7 @@ namespace lajilao::server
 
     // Greedy for temperature <= 0; otherwise temperature + top-p sampling.
     int32_t sample_token(const std::vector<float> &logits, float temperature, float top_p,
-                         std::mt19937_64 &rng);
+                         std::mt19937_64 &rng, int top_k = 0);
 
     GenerationParams parse_generation_params(const nlohmann::json &body);
 

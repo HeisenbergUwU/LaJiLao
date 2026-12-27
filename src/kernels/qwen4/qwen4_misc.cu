@@ -96,6 +96,86 @@ namespace lajilao::models::qwen4::kernels
             }
         }
 
+        __global__ void topk_logits_select_kernel(const float *__restrict__ x, int n, int k,
+                                                  float *__restrict__ out_vals,
+                                                  int32_t *__restrict__ out_idx,
+                                                  int32_t *__restrict__ out_count,
+                                                  int max_out)
+        {
+            const int tid = static_cast<int>(threadIdx.x);
+            const int lane = tid & 31;
+            const int warp = tid >> 5;
+            __shared__ int hist[256];
+            __shared__ int s_warp[8];
+            __shared__ int s_digit, s_above;
+            uint32_t prefix = 0;
+            int above = 0;
+            for (int shift = 24; shift >= 0; shift -= 8)
+            {
+                hist[tid] = 0;
+                __syncthreads();
+                const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+                for (int i = tid; i < n; i += 256)
+                {
+                    const uint32_t key = sample_float_order_key(x[i]);
+                    if ((key & hi_mask) == (prefix & hi_mask))
+                        atomicAdd(&hist[(key >> shift) & 255u], 1);
+                }
+                __syncthreads();
+                const int bin = 255 - tid;
+                int hv = hist[bin];
+                for (int off = 1; off < 32; off <<= 1)
+                {
+                    const int w = __shfl_up_sync(0xffffffffu, hv, off);
+                    if (lane >= off)
+                        hv += w;
+                }
+                if (lane == 31)
+                    s_warp[warp] = hv;
+                __syncthreads();
+                if (warp == 0)
+                {
+                    int wv = (lane < 8) ? s_warp[lane] : 0;
+                    for (int off = 1; off < 8; off <<= 1)
+                    {
+                        const int w = __shfl_up_sync(0xffffffffu, wv, off);
+                        if (lane >= off)
+                            wv += w;
+                    }
+                    if (lane < 8)
+                        s_warp[lane] = wv;
+                }
+                __syncthreads();
+                const int suffix_incl = hv + ((warp == 0) ? 0 : s_warp[warp - 1]);
+                const int suffix_greater = suffix_incl - hist[bin];
+                if (above + suffix_incl >= k && above + suffix_greater < k)
+                {
+                    s_digit = bin;
+                    s_above = above + suffix_greater;
+                }
+                __syncthreads();
+                prefix |= static_cast<uint32_t>(s_digit) << shift;
+                above = s_above;
+                __syncthreads();
+            }
+            if (tid == 0)
+                *out_count = 0;
+            __syncthreads();
+            for (int i = tid; i < n; i += 256)
+            {
+                const uint32_t key = sample_float_order_key(x[i]);
+                if (key >= prefix)
+                {
+                    const int pos = atomicAdd(out_count, 1);
+                    if (pos < max_out)
+                    {
+                        out_vals[pos] = x[i];
+                        out_idx[pos] = i;
+                    }
+                }
+            }
+        }
+
         __global__ void sample_gumbel_partial_kernel(
             const float *__restrict__ logits, int n, int base_idx, float inv_temp,
             uint32_t seed_lo, uint32_t seed_hi, float *__restrict__ out_score,
@@ -267,6 +347,18 @@ namespace lajilao::models::qwen4::kernels
         DeviceGuard guard(device, "init_h_from_emb_batch");
         init_h_from_emb_batch_kernel<<<T, 256, 0, stream>>>(emb, h, T, dim);
         QWEN4_CHECK(cudaGetLastError(), "init_h_from_emb_batch launch", device);
+    }
+
+    void topk_logits_select(const float *logits, int n, int k, float *out_vals,
+                            int32_t *out_idx, int32_t *out_count, int max_out, int device,
+                            cudaStream_t stream)
+    {
+        if (k <= 0 || n <= 0 || max_out < k)
+            throw std::invalid_argument("topk_logits_select: invalid shape");
+        DeviceGuard guard(device, "topk_logits_select");
+        topk_logits_select_kernel<<<1, 256, 0, stream>>>(logits, n, k, out_vals, out_idx,
+                                                           out_count, max_out);
+        QWEN4_CHECK(cudaGetLastError(), "topk_logits_select launch", device);
     }
 
     void sample_gumbel_partial(const float *logits, int n, int base_idx, float inv_temp,

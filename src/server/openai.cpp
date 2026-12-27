@@ -612,7 +612,7 @@ namespace lajilao::server
     }
 
     int32_t sample_token(const std::vector<float> &logits, float temperature, float top_p,
-                         std::mt19937_64 &rng)
+                         std::mt19937_64 &rng, int top_k)
     {
         if (logits.empty())
             throw std::runtime_error("sample_token: empty logits");
@@ -656,9 +656,12 @@ namespace lajilao::server
                       return a.second < b.second;
                   });
 
+        const size_t limit_k =
+            top_k > 0 ? std::min(candidates.size(), static_cast<size_t>(top_k))
+                      : candidates.size();
         double cumulative = 0.0;
         size_t kept = 0;
-        for (; kept < candidates.size(); ++kept)
+        for (; kept < limit_k; ++kept)
         {
             cumulative += candidates[kept].first / total;
             if (cumulative >= top_p)
@@ -720,6 +723,16 @@ namespace lajilao::server
             p.top_p = v.get<float>();
             if (!std::isfinite(p.top_p) || p.top_p <= 0.0f || p.top_p > 1.0f)
                 throw std::invalid_argument("top_p must be in (0, 1]");
+        }
+        if (body.contains("top_k"))
+        {
+            const auto &v = body.at("top_k");
+            if (!v.is_number_integer())
+                throw std::invalid_argument("top_k must be an integer");
+            const long long k = v.get<long long>();
+            if (k < 0 || k > 1024)
+                throw std::invalid_argument("top_k must be in [0, 1024]");
+            p.top_k = static_cast<int>(k);
         }
         if (body.contains("stream"))
         {

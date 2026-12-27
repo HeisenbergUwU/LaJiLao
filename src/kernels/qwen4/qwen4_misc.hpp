@@ -15,6 +15,9 @@ namespace lajilao::models::qwen4::kernels
                             cudaStream_t stream);
     void init_h_from_emb_batch(const float *emb, float *h, int T, int dim, int device,
                                    cudaStream_t stream);
+    void topk_logits_select(const float *logits, int n, int k, float *out_vals,
+                            int32_t *out_idx, int32_t *out_count, int max_out, int device,
+                            cudaStream_t stream);
     void sample_gumbel_partial(const float *logits, int n, int base_idx, float inv_temp,
                                unsigned int seed_lo, unsigned int seed_hi,
                                float *out_score, int *out_idx, float *out_logit, int blocks,

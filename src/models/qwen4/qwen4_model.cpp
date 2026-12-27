@@ -1674,7 +1674,7 @@ namespace lajilao::models::qwen4
             {
                 workspaces.emplace(d, std::make_unique<Workspace>(d, opt.context));
                 batch_workspaces.emplace(d, std::make_unique<BatchWorkspace>(d, opt.context));
-                sample_scratch.emplace(d, std::make_unique<DeviceBuffer>(d, 2048));
+                sample_scratch.emplace(d, std::make_unique<DeviceBuffer>(d, 65536));
                 streams.emplace(d, std::make_unique<Stream>(d, true));
                 aux_streams.emplace(d, std::make_unique<Stream>(d, true));
                 if (d == dev0 || (opt.num_gpus == 2 && d == dev1))
@@ -3429,7 +3429,7 @@ namespace lajilao::models::qwen4
             return out;
         }
 
-        int32_t sample_last(float temperature, float top_p, uint64_t seed)
+        int32_t sample_last(float temperature, float top_p, uint64_t seed, int top_k)
         {
             if (temperature <= 0.0f)
                 return last_argmax;
@@ -3594,6 +3594,112 @@ namespace lajilao::models::qwen4
                 const float gt = sg > 0.0f ? sg * std::exp((mg - ma) * inv_temp) : 0.0f;
                 return {total, gt};
             };
+            if (top_k > 0)
+            {
+                const int kk = top_k > kVocab ? kVocab : top_k;
+                constexpr int kMaxGather = 1536;
+                const int max_out = std::min(kMaxGather, kk + 512);
+                struct TopCand
+                {
+                    float logit;
+                    int32_t idx;
+                };
+                std::vector<TopCand> cands;
+                cands.reserve(static_cast<size_t>(max_out) * 2);
+                auto collect = [&](int base, int dev, const float *logits, int n)
+                {
+                    Device(dev).set_current();
+                    uint8_t *basep = scratch_base(dev);
+                    float *d_vals = reinterpret_cast<float *>(basep);
+                    int32_t *d_idx = reinterpret_cast<int32_t *>(basep + max_out * 4);
+                    int32_t *d_cnt = reinterpret_cast<int32_t *>(basep + max_out * 8);
+                    cudaStream_t s = stream(dev).get();
+                    kernels::topk_logits_select(logits, n, kk, d_vals, d_idx, d_cnt, max_out,
+                                                dev, s);
+                    stream(dev).synchronize();
+                    int32_t cnt = 0;
+                    QWEN4_MODEL_CHECK(cudaMemcpy(&cnt, d_cnt, sizeof(cnt),
+                                                 cudaMemcpyDeviceToHost),
+                                      "topk count D2H", dev);
+                    if (cnt > max_out)
+                        cnt = max_out;
+                    if (cnt <= 0)
+                        return;
+                    std::vector<float> vals(static_cast<size_t>(cnt));
+                    std::vector<int32_t> idx(static_cast<size_t>(cnt));
+                    QWEN4_MODEL_CHECK(cudaMemcpy(vals.data(), d_vals,
+                                                 static_cast<size_t>(cnt) * sizeof(float),
+                                                 cudaMemcpyDeviceToHost),
+                                      "topk vals D2H", dev);
+                    QWEN4_MODEL_CHECK(cudaMemcpy(idx.data(), d_idx,
+                                                 static_cast<size_t>(cnt) * sizeof(int32_t),
+                                                 cudaMemcpyDeviceToHost),
+                                      "topk idx D2H", dev);
+                    for (int i = 0; i < cnt; ++i)
+                        cands.push_back(TopCand{vals[static_cast<size_t>(i)],
+                                                base + idx[static_cast<size_t>(i)]});
+                };
+                if (tp_mode)
+                {
+                    const int half = kVocab / 2;
+                    collect(0, opt.device0, tp_head_logits[0]->as<float>(), half);
+                    collect(half, opt.device1, tp_head_logits[1]->as<float>(), half);
+                }
+                else
+                {
+                    const int dev = head_device;
+                    collect(0, dev, ws(dev).head_logits, kVocab);
+                }
+                if (cands.empty())
+                    return last_argmax;
+                std::sort(cands.begin(), cands.end(),
+                          [](const TopCand &a, const TopCand &b)
+                          {
+                              if (a.logit != b.logit)
+                                  return a.logit > b.logit;
+                              return a.idx < b.idx;
+                          });
+                if (cands.size() > static_cast<size_t>(kk))
+                    cands.resize(static_cast<size_t>(kk));
+                const float max_l = cands[0].logit;
+                double total = 0.0;
+                std::vector<double> probs(cands.size());
+                for (size_t i = 0; i < cands.size(); ++i)
+                {
+                    probs[i] = std::exp(static_cast<double>(cands[i].logit - max_l) * inv_temp);
+                    total += probs[i];
+                }
+                double cumulative = 0.0;
+                size_t kept = 0;
+                for (; kept < probs.size(); ++kept)
+                {
+                    cumulative += probs[kept] / total;
+                    if (cumulative >= top_p)
+                    {
+                        ++kept;
+                        break;
+                    }
+                }
+                if (kept == 0)
+                    kept = 1;
+                double kept_total = 0.0;
+                for (size_t i = 0; i < kept; ++i)
+                    kept_total += probs[i];
+                uint64_t z = seed + 0x9e3779b97f4a7c15ULL;
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                z = z ^ (z >> 31);
+                const double r =
+                    static_cast<double>(z >> 11) * (1.0 / 9007199254740992.0) * kept_total;
+                double acc = 0.0;
+                for (size_t i = 0; i < kept; ++i)
+                {
+                    acc += probs[i];
+                    if (r <= acc)
+                        return cands[i].idx;
+                }
+                return cands[kept - 1].idx;
+            }
             if (top_p >= 1.0f - 1e-6f)
             {
                 auto cand = run_candidate(seed);
@@ -4161,9 +4267,9 @@ namespace lajilao::models::qwen4
 
     int32_t Model::last_argmax() const { return impl_->last_argmax; }
 
-    int32_t Model::sample_last(float temperature, float top_p, uint64_t seed)
+    int32_t Model::sample_last(float temperature, float top_p, uint64_t seed, int top_k)
     {
-        return impl_->sample_last(temperature, top_p, seed);
+        return impl_->sample_last(temperature, top_p, seed, top_k);
     }
 
     std::vector<float> Model::copy_last_logits() const
