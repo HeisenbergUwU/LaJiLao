@@ -1,6 +1,6 @@
 // Dependency: implementation of gemm declarations in glimmer_internal.hpp
 // consumed by glimmer_model.cpp and glimmer_dflash.cpp.
-#include "glimmer_internal.hpp"
+#include "lajilao/models/glimmer_1_5/glimmer_internal.hpp"
 
 #include <algorithm>
 #include <cstdlib>

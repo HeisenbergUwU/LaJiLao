@@ -1,7 +1,7 @@
 // INT8 KV cache kernel numerical tests (CUDA, sm_75).
 // Covers quantization write, GQA-16 attention + split-KV, legacy/generic/dyn
 // paths, and invalid head_dim rejection against independent CPU references.
-#include "glimmer_internal.hpp"
+#include "lajilao/models/glimmer_1_5/glimmer_internal.hpp"
 #include "lajilao/core/device.hpp"
 
 #include <algorithm>

@@ -1,6 +1,6 @@
 #include "lajilao/core/tokenizer.hpp"
 
-#include "tokenizer_unicode_tables.hpp"
+#include "lajilao/core/tokenizer_unicode_tables.hpp"
 
 #include <algorithm>
 #include <array>

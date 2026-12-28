@@ -1,6 +1,6 @@
 // Glimmer 1.5 forward stage launches. Shared by PP decode, TP decode,
 // batched prefill and TP batched prefill; kernel order matches the original.
-#include "glimmer_forward_ops.hpp"
+#include "lajilao/models/glimmer_1_5/glimmer_forward_ops.hpp"
 
 #include <cmath>
 

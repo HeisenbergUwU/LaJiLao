@@ -102,24 +102,8 @@ namespace lajilao::models::qwen4::kernels
         const int row = idx / nb;
         const int b = idx - row * nb;
         const float v = src[static_cast<size_t>(row) * K + b * 32 + lane];
-        float amax = fabsf(v);
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1)
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-        float d = amax / 127.0f;
-        if (d > 65504.0f)
-            d = 65504.0f;
-        const float inv_d = (amax > 0.0f && d != 0.0f) ? (1.0f / d) : 0.0f;
-        int8_t q = 0;
-        if (amax > 0.0f)
-        {
-            float qf = rintf(v * inv_d);
-            qf = fminf(fmaxf(qf, -127.0f), 127.0f);
-            q = static_cast<int8_t>(qf);
-        }
-        out_q[static_cast<size_t>(idx) * 32 + lane] = q;
-        if (lane == 0)
-            out_d[idx] = float_to_half_bits(d);
+        write_split_block_from_warp(v, lane, out_q + static_cast<size_t>(idx) * 32,
+                                    out_d + idx);
     }
 
         __global__ void quantize_bf16_packed_q8_kernel(const uint16_t *__restrict__ src,
@@ -138,24 +122,8 @@ namespace lajilao::models::qwen4::kernels
             const int b = idx - row * nb;
             const float v =
                 bf16_bits_to_float(__ldg(src + static_cast<size_t>(row) * K + b * 32 + lane));
-            float amax = fabsf(v);
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1)
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-            float d = amax / 127.0f;
-            if (d > 65504.0f)
-                d = 65504.0f;
-            const float inv_d = (amax > 0.0f && d != 0.0f) ? (1.0f / d) : 0.0f;
-            int8_t q = 0;
-            if (amax > 0.0f)
-            {
-                float qf = rintf(v * inv_d);
-                qf = fminf(fmaxf(qf, -127.0f), 127.0f);
-                q = static_cast<int8_t>(qf);
-            }
-            out_q[static_cast<size_t>(idx) * 32 + lane] = q;
-            if (lane == 0)
-                out_d[idx] = float_to_half_bits(d);
+            write_split_block_from_warp(v, lane, out_q + static_cast<size_t>(idx) * 32,
+                                        out_d + idx);
         }
 
         __global__ void repack_q8_0_tc_kernel(const int8_t *__restrict__ src_q,
@@ -204,6 +172,106 @@ namespace lajilao::models::qwen4::kernels
 
     } // namespace
 
+    // Shared tail of the Q4_K quantizers: choose scales/min from per-sub-block
+    // ranges, quantize 8x32 values and emit one packed 144-byte block.
+    __device__ __forceinline__ void store_q4k_quantized_block(const float *w, const float *wmin,
+                                                             const float *wmax, int lane,
+                                                             uint8_t *ob)
+    {
+        float bneed[8], areq[8];
+        float max_a = 0.0f;
+        float max_b = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+        {
+            bneed[j] = fmaxf(0.0f, -wmin[j]);
+            areq[j] = (wmax[j] + bneed[j]) * (1.0f / 15.0f);
+            max_a = fmaxf(max_a, areq[j]);
+            max_b = fmaxf(max_b, bneed[j]);
+        }
+        const __half hd = __float2half(max_a > 0.0f ? max_a * (1.0f / 63.0f) : 0.0f);
+        const __half hdm = __float2half(max_b > 0.0f ? max_b * (1.0f / 63.0f) : 0.0f);
+        const float d = __half2float(hd);
+        const float dmin = __half2float(hdm);
+        uint8_t sc[8], mn[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+        {
+            int sv = 0, mv = 0;
+            if (d > 0.0f)
+            {
+                sv = static_cast<int>(ceilf(areq[j] / d));
+                if (sv < 1)
+                    sv = 1;
+                if (sv > 63)
+                    sv = 63;
+            }
+            if (dmin > 0.0f)
+            {
+                mv = static_cast<int>(rintf(bneed[j] / dmin));
+                if (mv < 0)
+                    mv = 0;
+                if (mv > 63)
+                    mv = 63;
+            }
+            sc[j] = static_cast<uint8_t>(sv);
+            mn[j] = static_cast<uint8_t>(mv);
+        }
+        uint8_t qv_arr[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+        {
+            int qv = 0;
+            if (d > 0.0f && sc[j] > 0)
+            {
+                const float scale = d * static_cast<float>(sc[j]);
+                const float off = dmin * static_cast<float>(mn[j]);
+                qv = static_cast<int>(rintf((w[j] + off) / scale));
+                if (qv < 0)
+                    qv = 0;
+                if (qv > 15)
+                    qv = 15;
+            }
+            qv_arr[j] = static_cast<uint8_t>(qv);
+        }
+        if (lane == 0)
+        {
+            uint8_t scales[12];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+            {
+                scales[i] = static_cast<uint8_t>((sc[i] & 63u) | ((sc[i + 4] >> 4) << 6));
+                scales[4 + i] =
+                    static_cast<uint8_t>((mn[i] & 63u) | ((mn[i + 4] >> 4) << 6));
+                scales[8 + i] =
+                    static_cast<uint8_t>((sc[i + 4] & 0x0Fu) | ((mn[i + 4] & 0x0Fu) << 4));
+            }
+            const uint32_t w0 = static_cast<uint32_t>(__half_as_ushort(hd)) |
+                                (static_cast<uint32_t>(__half_as_ushort(hdm)) << 16);
+            const uint32_t w1 = static_cast<uint32_t>(scales[0]) |
+                                (static_cast<uint32_t>(scales[1]) << 8) |
+                                (static_cast<uint32_t>(scales[2]) << 16) |
+                                (static_cast<uint32_t>(scales[3]) << 24);
+            const uint32_t w2 = static_cast<uint32_t>(scales[4]) |
+                                (static_cast<uint32_t>(scales[5]) << 8) |
+                                (static_cast<uint32_t>(scales[6]) << 16) |
+                                (static_cast<uint32_t>(scales[7]) << 24);
+            const uint32_t w3 = static_cast<uint32_t>(scales[8]) |
+                                (static_cast<uint32_t>(scales[9]) << 8) |
+                                (static_cast<uint32_t>(scales[10]) << 16) |
+                                (static_cast<uint32_t>(scales[11]) << 24);
+            *reinterpret_cast<uint4 *>(ob) = make_uint4(w0, w1, w2, w3);
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+        {
+            const int qhi = __shfl_xor_sync(0xffffffffu, static_cast<int>(qv_arr[j]), 16);
+            if (lane < 16)
+                ob[16 + j * 16 + lane] = static_cast<uint8_t>(
+                    (qv_arr[j] & 0x0Fu) | ((static_cast<unsigned>(qhi) & 0x0Fu) << 4));
+        }
+    }
+
         __global__ void quantize_q8_to_q4k_kernel(const int8_t *__restrict__ src_q,
                                                   const uint16_t *__restrict__ src_d,
                                                   uint8_t *__restrict__ dst_q4, int K, int N)
@@ -223,7 +291,7 @@ namespace lajilao::models::qwen4::kernels
                 src_q + static_cast<size_t>(row) * K + static_cast<size_t>(base_blk) * 32u;
             const uint16_t *drow =
                 src_d + static_cast<size_t>(row) * (K / 32) + base_blk;
-            float w[8], wmin[8], wmax[8], bneed[8], areq[8];
+            float w[8], wmin[8], wmax[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j)
             {
@@ -240,100 +308,9 @@ namespace lajilao::models::qwen4::kernels
                 wmin[j] = vmin;
                 wmax[j] = vmax;
             }
-            float max_a = 0.0f;
-            float max_b = 0.0f;
-#pragma unroll
-            for (int j = 0; j < 8; ++j)
-            {
-                bneed[j] = fmaxf(0.0f, -wmin[j]);
-                areq[j] = (wmax[j] + bneed[j]) * (1.0f / 15.0f);
-                max_a = fmaxf(max_a, areq[j]);
-                max_b = fmaxf(max_b, bneed[j]);
-            }
-            const __half hd = __float2half(max_a > 0.0f ? max_a * (1.0f / 63.0f) : 0.0f);
-            const __half hdm = __float2half(max_b > 0.0f ? max_b * (1.0f / 63.0f) : 0.0f);
-            const float d = __half2float(hd);
-            const float dmin = __half2float(hdm);
-            uint8_t sc[8], mn[8];
-#pragma unroll
-            for (int j = 0; j < 8; ++j)
-            {
-                int sv = 0, mv = 0;
-                if (d > 0.0f)
-                {
-                    sv = static_cast<int>(ceilf(areq[j] / d));
-                    if (sv < 1)
-                        sv = 1;
-                    if (sv > 63)
-                        sv = 63;
-                }
-                if (dmin > 0.0f)
-                {
-                    mv = static_cast<int>(rintf(bneed[j] / dmin));
-                    if (mv < 0)
-                        mv = 0;
-                    if (mv > 63)
-                        mv = 63;
-                }
-                sc[j] = static_cast<uint8_t>(sv);
-                mn[j] = static_cast<uint8_t>(mv);
-            }
-            uint8_t qv_arr[8];
-#pragma unroll
-            for (int j = 0; j < 8; ++j)
-            {
-                int qv = 0;
-                if (d > 0.0f && sc[j] > 0)
-                {
-                    const float scale = d * static_cast<float>(sc[j]);
-                    const float off = dmin * static_cast<float>(mn[j]);
-                    qv = static_cast<int>(rintf((w[j] + off) / scale));
-                    if (qv < 0)
-                        qv = 0;
-                    if (qv > 15)
-                        qv = 15;
-                }
-                qv_arr[j] = static_cast<uint8_t>(qv);
-            }
             uint8_t *ob = dst_q4 +
                           (static_cast<size_t>(row) * nsb + static_cast<size_t>(sb)) * 144u;
-            if (lane == 0)
-            {
-                uint8_t scales[12];
-#pragma unroll
-                for (int i = 0; i < 4; ++i)
-                {
-                    scales[i] = static_cast<uint8_t>((sc[i] & 63u) |
-                                                     ((sc[i + 4] >> 4) << 6));
-                    scales[4 + i] = static_cast<uint8_t>((mn[i] & 63u) |
-                                                         ((mn[i + 4] >> 4) << 6));
-                    scales[8 + i] = static_cast<uint8_t>((sc[i + 4] & 0x0Fu) |
-                                                         ((mn[i + 4] & 0x0Fu) << 4));
-                }
-                const uint32_t w0 = static_cast<uint32_t>(__half_as_ushort(hd)) |
-                                    (static_cast<uint32_t>(__half_as_ushort(hdm)) << 16);
-                const uint32_t w1 = static_cast<uint32_t>(scales[0]) |
-                                    (static_cast<uint32_t>(scales[1]) << 8) |
-                                    (static_cast<uint32_t>(scales[2]) << 16) |
-                                    (static_cast<uint32_t>(scales[3]) << 24);
-                const uint32_t w2 = static_cast<uint32_t>(scales[4]) |
-                                    (static_cast<uint32_t>(scales[5]) << 8) |
-                                    (static_cast<uint32_t>(scales[6]) << 16) |
-                                    (static_cast<uint32_t>(scales[7]) << 24);
-                const uint32_t w3 = static_cast<uint32_t>(scales[8]) |
-                                    (static_cast<uint32_t>(scales[9]) << 8) |
-                                    (static_cast<uint32_t>(scales[10]) << 16) |
-                                    (static_cast<uint32_t>(scales[11]) << 24);
-                *reinterpret_cast<uint4 *>(ob) = make_uint4(w0, w1, w2, w3);
-            }
-#pragma unroll
-            for (int j = 0; j < 8; ++j)
-            {
-                const int qhi = __shfl_xor_sync(0xffffffffu, static_cast<int>(qv_arr[j]), 16);
-                if (lane < 16)
-                    ob[16 + j * 16 + lane] = static_cast<uint8_t>(
-                        (qv_arr[j] & 0x0Fu) | ((static_cast<unsigned>(qhi) & 0x0Fu) << 4));
-            }
+            store_q4k_quantized_block(w, wmin, wmax, lane, ob);
         }
 
         __global__ void convert_q6k_to_q4k_kernel(const uint8_t *__restrict__ src_q6,
@@ -354,7 +331,7 @@ namespace lajilao::models::qwen4::kernels
                                   static_cast<size_t>(sb)) * 210u;
             const float d6 =
                 half_bits_to_float(static_cast<uint16_t>(blk[208] | (blk[209] << 8)));
-            float w[8], wmin[8], wmax[8], bneed[8], areq[8];
+            float w[8], wmin[8], wmax[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j)
             {
@@ -380,102 +357,10 @@ namespace lajilao::models::qwen4::kernels
                 wmin[j] = vmin;
                 wmax[j] = vmax;
             }
-            float max_a = 0.0f;
-            float max_b = 0.0f;
-#pragma unroll
-            for (int j = 0; j < 8; ++j)
-            {
-                bneed[j] = fmaxf(0.0f, -wmin[j]);
-                areq[j] = (wmax[j] + bneed[j]) * (1.0f / 15.0f);
-                max_a = fmaxf(max_a, areq[j]);
-                max_b = fmaxf(max_b, bneed[j]);
-            }
-            const __half hd = __float2half(max_a > 0.0f ? max_a * (1.0f / 63.0f) : 0.0f);
-            const __half hdm = __float2half(max_b > 0.0f ? max_b * (1.0f / 63.0f) : 0.0f);
-            const float d = __half2float(hd);
-            const float dmin = __half2float(hdm);
-            uint8_t sc[8], mn[8];
-#pragma unroll
-            for (int j = 0; j < 8; ++j)
-            {
-                int sv = 0, mv = 0;
-                if (d > 0.0f)
-                {
-                    sv = static_cast<int>(ceilf(areq[j] / d));
-                    if (sv < 1)
-                        sv = 1;
-                    if (sv > 63)
-                        sv = 63;
-                }
-                if (dmin > 0.0f)
-                {
-                    mv = static_cast<int>(rintf(bneed[j] / dmin));
-                    if (mv < 0)
-                        mv = 0;
-                    if (mv > 63)
-                        mv = 63;
-                }
-                sc[j] = static_cast<uint8_t>(sv);
-                mn[j] = static_cast<uint8_t>(mv);
-            }
-            uint8_t qv_arr[8];
-#pragma unroll
-            for (int j = 0; j < 8; ++j)
-            {
-                int qv = 0;
-                if (d > 0.0f && sc[j] > 0)
-                {
-                    const float scale = d * static_cast<float>(sc[j]);
-                    const float off = dmin * static_cast<float>(mn[j]);
-                    qv = static_cast<int>(rintf((w[j] + off) / scale));
-                    if (qv < 0)
-                        qv = 0;
-                    if (qv > 15)
-                        qv = 15;
-                }
-                qv_arr[j] = static_cast<uint8_t>(qv);
-            }
             uint8_t *ob = dst_q4 +
                           (static_cast<size_t>(row) * static_cast<size_t>(nsb) +
                            static_cast<size_t>(sb)) * 144u;
-            if (lane == 0)
-            {
-                uint8_t scales[12];
-#pragma unroll
-                for (int i = 0; i < 4; ++i)
-                {
-                    scales[i] = static_cast<uint8_t>((sc[i] & 63u) |
-                                                     ((sc[i + 4] >> 4) << 6));
-                    scales[4 + i] = static_cast<uint8_t>((mn[i] & 63u) |
-                                                         ((mn[i + 4] >> 4) << 6));
-                    scales[8 + i] = static_cast<uint8_t>((sc[i + 4] & 0x0Fu) |
-                                                         ((mn[i + 4] & 0x0Fu) << 4));
-                }
-                const uint32_t w0 = static_cast<uint32_t>(__half_as_ushort(hd)) |
-                                    (static_cast<uint32_t>(__half_as_ushort(hdm)) << 16);
-                const uint32_t w1 = static_cast<uint32_t>(scales[0]) |
-                                    (static_cast<uint32_t>(scales[1]) << 8) |
-                                    (static_cast<uint32_t>(scales[2]) << 16) |
-                                    (static_cast<uint32_t>(scales[3]) << 24);
-                const uint32_t w2 = static_cast<uint32_t>(scales[4]) |
-                                    (static_cast<uint32_t>(scales[5]) << 8) |
-                                    (static_cast<uint32_t>(scales[6]) << 16) |
-                                    (static_cast<uint32_t>(scales[7]) << 24);
-                const uint32_t w3 = static_cast<uint32_t>(scales[8]) |
-                                    (static_cast<uint32_t>(scales[9]) << 8) |
-                                    (static_cast<uint32_t>(scales[10]) << 16) |
-                                    (static_cast<uint32_t>(scales[11]) << 24);
-                *reinterpret_cast<uint4 *>(ob) = make_uint4(w0, w1, w2, w3);
-            }
-#pragma unroll
-            for (int j = 0; j < 8; ++j)
-            {
-                const int qhi =
-                    __shfl_xor_sync(0xffffffffu, static_cast<int>(qv_arr[j]), 16);
-                if (lane < 16)
-                    ob[16 + j * 16 + lane] = static_cast<uint8_t>(
-                        (qv_arr[j] & 0x0Fu) | ((static_cast<unsigned>(qhi) & 0x0Fu) << 4));
-            }
+            store_q4k_quantized_block(w, wmin, wmax, lane, ob);
         }
 
     void quantize_q8_1(const float *x, Q81 *out, int n, int device, cudaStream_t stream)

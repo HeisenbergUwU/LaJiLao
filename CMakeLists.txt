@@ -98,10 +98,6 @@ lajilao_add_library(lajilao_glimmer
   src/kernels/glimmer_1_5/glimmer_dflash.cu
 )
 target_include_directories(lajilao_glimmer PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_include_directories(lajilao_glimmer PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/models/glimmer_1_5"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/glimmer_1_5"
-)
 target_link_libraries(lajilao_glimmer PUBLIC
   lajilao_core
   lajilao_model
@@ -130,11 +126,6 @@ lajilao_add_library(lajilao_qwen4
   src/kernels/qwen4/qwen4_mtp.cu
 )
 target_include_directories(lajilao_qwen4 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_include_directories(lajilao_qwen4 PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen4"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/qwen4"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/models/glimmer_1_5"
-)
 target_link_libraries(lajilao_qwen4 PUBLIC
   lajilao_core
   lajilao_model
@@ -189,9 +180,6 @@ lajilao_add_program(lajilao-qwen4
   src/app/qwen4_main.cpp
   src/app/qwen4_cli.cpp
 )
-target_include_directories(lajilao-qwen4 PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen4"
-)
 target_link_libraries(lajilao-qwen4 PRIVATE lajilao_qwen4)
 
 lajilao_add_program(lajilao-tokenizer-bench
@@ -243,7 +231,6 @@ lajilao_add_program(lajilao-server
 )
 add_dependencies(lajilao-server lajilao_web_assets)
 target_include_directories(lajilao-server PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/server"
   "${CMAKE_CURRENT_BINARY_DIR}/generated"
 )
 target_link_libraries(lajilao-server PRIVATE
@@ -271,9 +258,6 @@ if(BUILD_TESTING)
 
   lajilao_add_unit_test(kv_int8_test lajilao_kv_int8_test tests/kv_int8_test.cpp
     lajilao_glimmer
-  )
-  target_include_directories(lajilao_kv_int8_test PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/models/glimmer_1_5"
   )
 
   lajilao_add_unit_test(glimmer_int8_test lajilao_glimmer_int8_test
@@ -303,9 +287,6 @@ if(BUILD_TESTING)
     lajilao_model_config
     lajilao_openai
     Threads::Threads
-  )
-  target_include_directories(lajilao_server_test PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/server"
   )
   target_sources(lajilao_server_test PRIVATE src/server/monitor.cpp)
 endif()

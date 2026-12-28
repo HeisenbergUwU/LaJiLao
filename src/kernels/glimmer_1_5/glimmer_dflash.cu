@@ -1,6 +1,6 @@
 // 优化版 DFlash2 草稿模型 CUDA 内核（conv/selector/attention/embedding，sm_75）。
 // CUDA kernels for the optimized DFlash2 drafter (conv/selector/attention/embedding, sm_75).
-#include "glimmer_internal.hpp"
+#include "lajilao/models/glimmer_1_5/glimmer_internal.hpp"
 #include "glimmer_device_common.cuh"
 
 #include <algorithm>

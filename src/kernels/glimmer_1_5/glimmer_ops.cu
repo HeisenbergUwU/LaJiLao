@@ -1,7 +1,7 @@
 // 优化版模型融合算子与量化内核（FP32/FP16，sm_75，无 sm_80+ 指令）。
 // Fused operations and quantized kernels for the optimized model (FP32/FP16,
 // sm_75; no sm_80+ instructions).
-#include "glimmer_internal.hpp"
+#include "lajilao/models/glimmer_1_5/glimmer_internal.hpp"
 #include "glimmer_device_common.cuh"
 
 #include <algorithm>
@@ -1232,6 +1232,37 @@ namespace q4k_dp4a
 #endif
         }
 
+        // Decode one Q4_K sub-block for an 8-lane row group: shuffle the header
+        // from the group leader, unpack scales/min and nibble planes, and return
+        // the per-lane int4 word vector plus scale/bias.
+        __device__ __forceinline__ void q4k_decode_lane_block(uint4 header, uint4 packed, int sb,
+                                                              int first, float &scale, float &bias,
+                                                              int (&q)[8])
+        {
+            const unsigned dm = __shfl_sync(0xffffffffu, header.x, first);
+            const int shift = 8 * (sb & 3);
+            const unsigned a = __shfl_sync(0xffffffffu, header.y, first) >> shift;
+            const unsigned b = __shfl_sync(0xffffffffu, header.z, first) >> shift;
+            const unsigned c = __shfl_sync(0xffffffffu, header.w, first) >> shift;
+            const unsigned sc = (sb < 4) ? (a & 63u) : ((c & 15u) | ((a & 192u) >> 2));
+            const unsigned mn = (sb < 4) ? (b & 63u) : (((c >> 4) & 15u) | ((b & 192u) >> 2));
+            const float d_w = glimmer_dev::half_bits_to_float(static_cast<uint16_t>(dm & 0xffffu));
+            const float dmin = glimmer_dev::half_bits_to_float(static_cast<uint16_t>(dm >> 16));
+            scale = d_w * static_cast<float>(sc);
+            bias = -dmin * static_cast<float>(mn);
+            const int src = first + (sb & 6);
+            const int plane = 4 * (sb & 1);
+            const unsigned data[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+            {
+                q[i] = static_cast<int>(
+                    (__shfl_sync(0xffffffffu, data[i], src) >> plane) & 0x0f0f0f0fu);
+                q[i + 4] = static_cast<int>(
+                    (__shfl_sync(0xffffffffu, data[i], src + 1) >> plane) & 0x0f0f0f0fu);
+            }
+        }
+
         // -----------------------------------------------------------------
         // Fused Q4_K x Q8_1 DP4A GEMV
         //
@@ -1302,34 +1333,9 @@ namespace q4k_dp4a
                             (t_loader < T) ? __ldg(xq + base + i) : 0;
                 }
 
-                const unsigned dm = __shfl_sync(kFullMask, header.x, first);
-                const int shift = 8 * (sb & 3);
-                const unsigned a = __shfl_sync(kFullMask, header.y, first) >> shift;
-                const unsigned b = __shfl_sync(kFullMask, header.z, first) >> shift;
-                const unsigned c = __shfl_sync(kFullMask, header.w, first) >> shift;
-                const unsigned sc =
-                    (sb < 4) ? (a & 63u) : ((c & 15u) | ((a & 192u) >> 2));
-                const unsigned mn =
-                    (sb < 4) ? (b & 63u) : (((c >> 4) & 15u) | ((b & 192u) >> 2));
-                const float d_w = __half2float(__ushort_as_half(
-                    static_cast<unsigned short>(dm & 0xffffu)));
-                const float dmin = __half2float(__ushort_as_half(
-                    static_cast<unsigned short>(dm >> 16)));
-                const float scale = d_w * static_cast<float>(sc);
-                const float bias = -dmin * static_cast<float>(mn);
-
-                const int src = first + (sb & 6);
-                const int plane = 4 * (sb & 1);
-                const unsigned data[4] = {packed.x, packed.y, packed.z, packed.w};
+                float scale, bias;
                 int q[8];
-#pragma unroll
-                for (int i = 0; i < 4; ++i)
-                {
-                    q[i] = static_cast<int>(
-                        (__shfl_sync(kFullMask, data[i], src) >> plane) & 0x0f0f0f0fu);
-                    q[i + 4] = static_cast<int>(
-                        (__shfl_sync(kFullMask, data[i], src + 1) >> plane) & 0x0f0f0f0fu);
-                }
+                q4k_decode_lane_block(header, packed, sb, first, scale, bias, q);
                 __syncthreads();
 
 #pragma unroll
@@ -1469,34 +1475,9 @@ namespace q4k_dp4a
                 if (loader_lane < kWordsPerChunk)
                     tile[slot][loader_lane] = __ldg(src + loader_lane);
 
-                const unsigned dm = __shfl_sync(kFullMask, header.x, first);
-                const int shift = 8 * (sb & 3);
-                const unsigned a = __shfl_sync(kFullMask, header.y, first) >> shift;
-                const unsigned b = __shfl_sync(kFullMask, header.z, first) >> shift;
-                const unsigned c = __shfl_sync(kFullMask, header.w, first) >> shift;
-                const unsigned sc =
-                    (sb < 4) ? (a & 63u) : ((c & 15u) | ((a & 192u) >> 2));
-                const unsigned mn =
-                    (sb < 4) ? (b & 63u) : (((c >> 4) & 15u) | ((b & 192u) >> 2));
-                const float d_w = __half2float(__ushort_as_half(
-                    static_cast<unsigned short>(dm & 0xffffu)));
-                const float dmin = __half2float(__ushort_as_half(
-                    static_cast<unsigned short>(dm >> 16)));
-                const float scale = d_w * static_cast<float>(sc);
-                const float bias = -dmin * static_cast<float>(mn);
-
-                const int src_lane = first + (sb & 6);
-                const int plane = 4 * (sb & 1);
-                const unsigned data[4] = {packed.x, packed.y, packed.z, packed.w};
+                float scale, bias;
                 int q[8];
-#pragma unroll
-                for (int i = 0; i < 4; ++i)
-                {
-                    q[i] = static_cast<int>(
-                        (__shfl_sync(kFullMask, data[i], src_lane) >> plane) & 0x0f0f0f0fu);
-                    q[i + 4] = static_cast<int>(
-                        (__shfl_sync(kFullMask, data[i], src_lane + 1) >> plane) & 0x0f0f0f0fu);
-                }
+                q4k_decode_lane_block(header, packed, sb, first, scale, bias, q);
                 __syncthreads();
 
                 const int *act = &tile[slot][sb * 9];
@@ -2167,6 +2148,25 @@ namespace
         }
     }
 
+    __device__ __forceinline__ float block_rmsnorm_inv(float sum, int n, float eps,
+                                                       float *warp_sum, float &inv_out, int lane,
+                                                       int warp)
+    {
+        sum = warp_reduce_sum(sum);
+        if (lane == 0)
+            warp_sum[warp] = sum;
+        __syncthreads();
+        if (warp == 0)
+        {
+            float tot = (lane < static_cast<int>(blockDim.x / 32)) ? warp_sum[lane] : 0.0f;
+            tot = warp_reduce_sum(tot);
+            if (lane == 0)
+                inv_out = rsqrtf(tot / static_cast<float>(n) + eps);
+        }
+        __syncthreads();
+        return inv_out;
+    }
+
     __global__ void unit_rmsnorm_inplace_kernel(float *__restrict__ x, int n, float eps)
     {
         __shared__ float warp_sum[8];
@@ -2180,19 +2180,7 @@ namespace
             const float v = x[i];
             sum = fmaf(v, v, sum);
         }
-        sum = warp_reduce_sum(sum);
-        if (lane == 0)
-            warp_sum[warp] = sum;
-        __syncthreads();
-        if (warp == 0)
-        {
-            float tot = (lane < static_cast<int>(blockDim.x / 32)) ? warp_sum[lane] : 0.0f;
-            tot = warp_reduce_sum(tot);
-            if (lane == 0)
-                inv_out = rsqrtf(tot / static_cast<float>(n) + eps);
-        }
-        __syncthreads();
-        const float inv = inv_out;
+        const float inv = block_rmsnorm_inv(sum, n, eps, warp_sum, inv_out, lane, warp);
         for (int i = tid; i < n; i += static_cast<int>(blockDim.x))
             x[i] *= inv;
     }
@@ -2213,19 +2201,7 @@ namespace
             const float v = branch[i];
             sum = fmaf(v, v, sum);
         }
-        sum = warp_reduce_sum(sum);
-        if (lane == 0)
-            warp_sum[warp] = sum;
-        __syncthreads();
-        if (warp == 0)
-        {
-            float tot = (lane < static_cast<int>(blockDim.x / 32)) ? warp_sum[lane] : 0.0f;
-            tot = warp_reduce_sum(tot);
-            if (lane == 0)
-                inv_out = rsqrtf(tot / static_cast<float>(n) + eps);
-        }
-        __syncthreads();
-        const float inv = inv_out;
+        const float inv = block_rmsnorm_inv(sum, n, eps, warp_sum, inv_out, lane, warp);
         for (int i = tid; i < n; i += static_cast<int>(blockDim.x))
             res[i] += branch[i] * inv * post_w[i];
     }
@@ -2248,19 +2224,7 @@ namespace
             const float v = branch_a[i] + (has_b ? branch_b[i] : 0.0f);
             sum = fmaf(v, v, sum);
         }
-        sum = warp_reduce_sum(sum);
-        if (lane == 0)
-            warp_sum[warp] = sum;
-        __syncthreads();
-        if (warp == 0)
-        {
-            float tot = (lane < static_cast<int>(blockDim.x / 32)) ? warp_sum[lane] : 0.0f;
-            tot = warp_reduce_sum(tot);
-            if (lane == 0)
-                inv_out = rsqrtf(tot / static_cast<float>(n) + eps);
-        }
-        __syncthreads();
-        const float inv = inv_out;
+        const float inv = block_rmsnorm_inv(sum, n, eps, warp_sum, inv_out, lane, warp);
         for (int i = tid; i < n; i += static_cast<int>(blockDim.x))
         {
             const float v = branch_a[i] + (has_b ? branch_b[i] : 0.0f);
@@ -2321,20 +2285,7 @@ namespace
         const float *nw = is_q ? q_norm : k_norm;
         x0 = x0 * inv * nw[i0];
         x1 = x1 * inv * nw[i1];
-        if (use_rope)
-        {
-            const double freq = 1.0 / pow(static_cast<double>(rope_base),
-                                          (2.0 * static_cast<double>(tid)) /
-                                              static_cast<double>(head_dim));
-            double sn_d = 0.0, cs_d = 0.0;
-            sincos(static_cast<double>(pos) * freq, &sn_d, &cs_d);
-            const float sn = static_cast<float>(sn_d);
-            const float cs = static_cast<float>(cs_d);
-            const float rx0 = x0 * cs - x1 * sn;
-            const float rx1 = x0 * sn + x1 * cs;
-            x0 = rx0;
-            x1 = rx1;
-        }
+        glimmer_dev::rope_apply_pair(x0, x1, tid, pos, head_dim, rope_base, use_rope);
         if (is_q)
         {
             q[off + i0] = x0;
@@ -2363,7 +2314,6 @@ namespace
     {
         const int pos = pos_dev ? *pos_dev : pos_arg;
         constexpr int kWarps = 4;
-        constexpr int kWidth = 128;
         const int h = static_cast<int>(blockIdx.x);
         const int tid = static_cast<int>(threadIdx.x);
         const int warp = tid >> 5;
@@ -2392,56 +2342,16 @@ namespace
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1)
                 dot += __shfl_xor_sync(0xffffffffu, dot, o);
-            const float s = dot * scale;
-            const float nm = fmaxf(m, s);
-            const float corr = (m > -INFINITY) ? expf(m - nm) : 0.0f;
-            const float e = expf(s - nm);
-            l = l * corr + e;
-            m = nm;
             const __half2 vh0 = *reinterpret_cast<const __half2 *>(cache_v + off);
             const __half2 vh1 = *reinterpret_cast<const __half2 *>(cache_v + off + 2);
             const float2 vf0 = __half22float2(vh0);
             const float2 vf1 = __half22float2(vh1);
-            a0 = a0 * corr + e * vf0.x;
-            a1 = a1 * corr + e * vf0.y;
-            a2 = a2 * corr + e * vf1.x;
-            a3 = a3 * corr + e * vf1.y;
+            glimmer_dev::attention_update_4(dot * scale, m, l, a0, a1, a2, a3, vf0.x, vf0.y,
+                                             vf1.x, vf1.y);
         }
-        __shared__ float sh[kWarps][kWidth];
-        __shared__ float sm[kWarps];
-        __shared__ float sl[kWarps];
-        __shared__ float sw[kWarps];
-        sh[warp][dbase + 0] = a0;
-        sh[warp][dbase + 1] = a1;
-        sh[warp][dbase + 2] = a2;
-        sh[warp][dbase + 3] = a3;
-        if (lane == 0)
-        {
-            sm[warp] = m;
-            sl[warp] = l;
-        }
-        __syncthreads();
-        if (tid == 0)
-        {
-            float mx = sm[0];
-            for (int w = 1; w < kWarps; ++w)
-                mx = fmaxf(mx, sm[w]);
-            float denom = 0.0f;
-            for (int w = 0; w < kWarps; ++w)
-            {
-                sw[w] = (sm[w] > -INFINITY) ? expf(sm[w] - mx) : 0.0f;
-                denom += sl[w] * sw[w];
-            }
-            sl[0] = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
-        }
-        __syncthreads();
-        if (tid < kWidth)
-        {
-            float v = 0.0f;
-            for (int w = 0; w < kWarps; ++w)
-                v += sh[w][tid] * sw[w];
-            out[static_cast<size_t>(h) * static_cast<size_t>(head_dim) + tid] = v * sl[0];
-        }
+        glimmer_dev::attention_merge_4x128(
+            warp, lane, tid, dbase, a0, a1, a2, a3, m, l,
+            out + static_cast<size_t>(h) * static_cast<size_t>(head_dim));
     }
 
     __global__ void qk_norm_rope_kv_int8_kernel(float *__restrict__ q,
@@ -2495,20 +2405,7 @@ namespace
         const float *nw = is_q ? q_norm : k_norm;
         x0 = x0 * inv * nw[i0];
         x1 = x1 * inv * nw[i1];
-        if (use_rope)
-        {
-            const double freq = 1.0 / pow(static_cast<double>(rope_base),
-                                          (2.0 * static_cast<double>(tid)) /
-                                              static_cast<double>(head_dim));
-            double sn_d = 0.0, cs_d = 0.0;
-            sincos(static_cast<double>(pos) * freq, &sn_d, &cs_d);
-            const float sn = static_cast<float>(sn_d);
-            const float cs = static_cast<float>(cs_d);
-            const float rx0 = x0 * cs - x1 * sn;
-            const float rx1 = x0 * sn + x1 * cs;
-            x0 = rx0;
-            x1 = rx1;
-        }
+        glimmer_dev::rope_apply_pair(x0, x1, tid, pos, head_dim, rope_base, use_rope);
         if (is_q)
         {
             q[off + i0] = x0;
@@ -2569,7 +2466,6 @@ namespace
     {
         const int pos = pos_dev ? *pos_dev : pos_arg;
         constexpr int kWarps = 4;
-        constexpr int kWidth = 128;
         const int h = static_cast<int>(blockIdx.x);
         const int tid = static_cast<int>(threadIdx.x);
         const int warp = tid >> 5;
@@ -2601,56 +2497,16 @@ namespace
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1)
                 dot += __shfl_xor_sync(0xffffffffu, dot, o);
-            const float s = dot * scale;
-            const float nm = fmaxf(m, s);
-            const float corr = (m > -INFINITY) ? expf(m - nm) : 0.0f;
-            const float e = expf(s - nm);
-            l = l * corr + e;
-            m = nm;
             const float vf0 = static_cast<float>(cache_v[off + 0]) * sv;
             const float vf1 = static_cast<float>(cache_v[off + 1]) * sv;
             const float vf2 = static_cast<float>(cache_v[off + 2]) * sv;
             const float vf3 = static_cast<float>(cache_v[off + 3]) * sv;
-            a0 = a0 * corr + e * vf0;
-            a1 = a1 * corr + e * vf1;
-            a2 = a2 * corr + e * vf2;
-            a3 = a3 * corr + e * vf3;
+            glimmer_dev::attention_update_4(dot * scale, m, l, a0, a1, a2, a3, vf0, vf1, vf2,
+                                             vf3);
         }
-        __shared__ float sh[kWarps][kWidth];
-        __shared__ float sm[kWarps];
-        __shared__ float sl[kWarps];
-        __shared__ float sw[kWarps];
-        sh[warp][dbase + 0] = a0;
-        sh[warp][dbase + 1] = a1;
-        sh[warp][dbase + 2] = a2;
-        sh[warp][dbase + 3] = a3;
-        if (lane == 0)
-        {
-            sm[warp] = m;
-            sl[warp] = l;
-        }
-        __syncthreads();
-        if (tid == 0)
-        {
-            float mx = sm[0];
-            for (int w = 1; w < kWarps; ++w)
-                mx = fmaxf(mx, sm[w]);
-            float denom = 0.0f;
-            for (int w = 0; w < kWarps; ++w)
-            {
-                sw[w] = (sm[w] > -INFINITY) ? expf(sm[w] - mx) : 0.0f;
-                denom += sl[w] * sw[w];
-            }
-            sl[0] = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
-        }
-        __syncthreads();
-        if (tid < kWidth)
-        {
-            float v = 0.0f;
-            for (int w = 0; w < kWarps; ++w)
-                v += sh[w][tid] * sw[w];
-            out[static_cast<size_t>(h) * static_cast<size_t>(head_dim) + tid] = v * sl[0];
-        }
+        glimmer_dev::attention_merge_4x128(
+            warp, lane, tid, dbase, a0, a1, a2, a3, m, l,
+            out + static_cast<size_t>(h) * static_cast<size_t>(head_dim));
     }
 
     __global__ void add_inplace_kernel(float *__restrict__ dst, const float *__restrict__ src,

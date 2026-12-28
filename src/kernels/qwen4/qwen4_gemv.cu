@@ -34,14 +34,7 @@ namespace lajilao::models::qwen4::kernels
             const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + off + 16);
             const uint4 a0 = *reinterpret_cast<const uint4 *>(sq + off);
             const uint4 a1 = *reinterpret_cast<const uint4 *>(sq + off + 16);
-            int dot = __dp4a(static_cast<int>(w0.x), static_cast<int>(a0.x), 0);
-            dot = __dp4a(static_cast<int>(w0.y), static_cast<int>(a0.y), dot);
-            dot = __dp4a(static_cast<int>(w0.z), static_cast<int>(a0.z), dot);
-            dot = __dp4a(static_cast<int>(w0.w), static_cast<int>(a0.w), dot);
-            dot = __dp4a(static_cast<int>(w1.x), static_cast<int>(a1.x), dot);
-            dot = __dp4a(static_cast<int>(w1.y), static_cast<int>(a1.y), dot);
-            dot = __dp4a(static_cast<int>(w1.z), static_cast<int>(a1.z), dot);
-            dot = __dp4a(static_cast<int>(w1.w), static_cast<int>(a1.w), dot);
+            int dot = dp4a_pair(w0, w1, a0, a1);
             float acc = static_cast<float>(dot) * half_bits_to_float(drow[lane8]) *
                         half_bits_to_float(sd[lane8]);
 #pragma unroll
@@ -88,14 +81,7 @@ namespace lajilao::models::qwen4::kernels
             const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + off + 16);
             const uint4 a0 = *reinterpret_cast<const uint4 *>(sq + off);
             const uint4 a1 = *reinterpret_cast<const uint4 *>(sq + off + 16);
-            int dot = __dp4a(static_cast<int>(w0.x), static_cast<int>(a0.x), 0);
-            dot = __dp4a(static_cast<int>(w0.y), static_cast<int>(a0.y), dot);
-            dot = __dp4a(static_cast<int>(w0.z), static_cast<int>(a0.z), dot);
-            dot = __dp4a(static_cast<int>(w0.w), static_cast<int>(a0.w), dot);
-            dot = __dp4a(static_cast<int>(w1.x), static_cast<int>(a1.x), dot);
-            dot = __dp4a(static_cast<int>(w1.y), static_cast<int>(a1.y), dot);
-            dot = __dp4a(static_cast<int>(w1.z), static_cast<int>(a1.z), dot);
-            dot = __dp4a(static_cast<int>(w1.w), static_cast<int>(a1.w), dot);
+            int dot = dp4a_pair(w0, w1, a0, a1);
             float acc = static_cast<float>(dot) * half_bits_to_float(drow[lane8]) *
                         half_bits_to_float(sd[lane8]);
 #pragma unroll
@@ -157,14 +143,7 @@ namespace lajilao::models::qwen4::kernels
             const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + off + 16);
             const uint4 a0 = *reinterpret_cast<const uint4 *>(sq + off);
             const uint4 a1 = *reinterpret_cast<const uint4 *>(sq + off + 16);
-            int dot = __dp4a(static_cast<int>(w0.x), static_cast<int>(a0.x), 0);
-            dot = __dp4a(static_cast<int>(w0.y), static_cast<int>(a0.y), dot);
-            dot = __dp4a(static_cast<int>(w0.z), static_cast<int>(a0.z), dot);
-            dot = __dp4a(static_cast<int>(w0.w), static_cast<int>(a0.w), dot);
-            dot = __dp4a(static_cast<int>(w1.x), static_cast<int>(a1.x), dot);
-            dot = __dp4a(static_cast<int>(w1.y), static_cast<int>(a1.y), dot);
-            dot = __dp4a(static_cast<int>(w1.z), static_cast<int>(a1.z), dot);
-            dot = __dp4a(static_cast<int>(w1.w), static_cast<int>(a1.w), dot);
+            int dot = dp4a_pair(w0, w1, a0, a1);
             float acc = static_cast<float>(dot) * half_bits_to_float(drow[lane16]) *
                         half_bits_to_float(sd[lane16]);
 #pragma unroll
@@ -222,23 +201,13 @@ namespace lajilao::models::qwen4::kernels
                         const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + off + 16);
                         const uint4 a0 = *reinterpret_cast<const uint4 *>(xq + off);
                         const uint4 a1 = *reinterpret_cast<const uint4 *>(xq + off + 16);
-                        dot = __dp4a(static_cast<int>(w0.x), static_cast<int>(a0.x), 0);
-                        dot = __dp4a(static_cast<int>(w0.y), static_cast<int>(a0.y), dot);
-                        dot = __dp4a(static_cast<int>(w0.z), static_cast<int>(a0.z), dot);
-                        dot = __dp4a(static_cast<int>(w0.w), static_cast<int>(a0.w), dot);
-                        dot = __dp4a(static_cast<int>(w1.x), static_cast<int>(a1.x), dot);
-                        dot = __dp4a(static_cast<int>(w1.y), static_cast<int>(a1.y), dot);
-                        dot = __dp4a(static_cast<int>(w1.z), static_cast<int>(a1.z), dot);
-                        dot = __dp4a(static_cast<int>(w1.w), static_cast<int>(a1.w), dot);
+                        dot = dp4a_pair(w0, w1, a0, a1);
                     }
                     else if constexpr (ChunkBytes == 16)
                     {
                         const uint4 wv = *reinterpret_cast<const uint4 *>(wrow + off);
                         const uint4 av = *reinterpret_cast<const uint4 *>(xq + off);
-                        dot = __dp4a(static_cast<int>(wv.x), static_cast<int>(av.x), 0);
-                        dot = __dp4a(static_cast<int>(wv.y), static_cast<int>(av.y), dot);
-                        dot = __dp4a(static_cast<int>(wv.z), static_cast<int>(av.z), dot);
-                        dot = __dp4a(static_cast<int>(wv.w), static_cast<int>(av.w), dot);
+                        dot = dp4a_u4(wv, av, 0);
                     }
                     else
                     {
@@ -297,13 +266,13 @@ namespace lajilao::models::qwen4::kernels
                 if (sb == 0)
                     header = __ldg(w);
                 const uint4 packed = __ldg(w + 1 + sb);
-                const unsigned dm = __shfl_sync(0xffffffffu, header.x, base8);
-                const int shift = 8 * (sb & 3);
-                const unsigned a = __shfl_sync(0xffffffffu, header.y, base8) >> shift;
-                const unsigned b = __shfl_sync(0xffffffffu, header.z, base8) >> shift;
-                const unsigned c = __shfl_sync(0xffffffffu, header.w, base8) >> shift;
-                const unsigned sc = (sb < 4) ? (a & 63u) : ((c & 15u) | ((a & 192u) >> 2));
-                const unsigned mn = (sb < 4) ? (b & 63u) : (((c >> 4) & 15u) | ((b & 192u) >> 2));
+                header.x = __shfl_sync(0xffffffffu, header.x, base8);
+                header.y = __shfl_sync(0xffffffffu, header.y, base8);
+                header.z = __shfl_sync(0xffffffffu, header.z, base8);
+                header.w = __shfl_sync(0xffffffffu, header.w, base8);
+                const unsigned dm = header.x;
+                unsigned sc, mn;
+                q4k_decode_scales(header, sb, sc, mn);
                 const float d_w = half_bits_to_float(static_cast<uint16_t>(dm & 0xffffu));
                 const float dmin = half_bits_to_float(static_cast<uint16_t>(dm >> 16));
                 const float scale = d_w * static_cast<float>(sc);
@@ -324,22 +293,10 @@ namespace lajilao::models::qwen4::kernels
                 const uint4 *ap = reinterpret_cast<const uint4 *>(xq + static_cast<size_t>(blk) * 32u);
                 const uint4 a0 = __ldg(ap);
                 const uint4 a1 = __ldg(ap + 1);
-                int dot = __dp4a(q[0], static_cast<int>(a0.x), 0);
-                dot = __dp4a(q[1], static_cast<int>(a0.y), dot);
-                dot = __dp4a(q[2], static_cast<int>(a0.z), dot);
-                dot = __dp4a(q[3], static_cast<int>(a0.w), dot);
-                dot = __dp4a(q[4], static_cast<int>(a1.x), dot);
-                dot = __dp4a(q[5], static_cast<int>(a1.y), dot);
-                dot = __dp4a(q[6], static_cast<int>(a1.z), dot);
-                dot = __dp4a(q[7], static_cast<int>(a1.w), dot);
-                int dsum = __dp4a(0x01010101, static_cast<int>(a0.x), 0);
-                dsum = __dp4a(0x01010101, static_cast<int>(a0.y), dsum);
-                dsum = __dp4a(0x01010101, static_cast<int>(a0.z), dsum);
-                dsum = __dp4a(0x01010101, static_cast<int>(a0.w), dsum);
-                dsum = __dp4a(0x01010101, static_cast<int>(a1.x), dsum);
-                dsum = __dp4a(0x01010101, static_cast<int>(a1.y), dsum);
-                dsum = __dp4a(0x01010101, static_cast<int>(a1.z), dsum);
-                dsum = __dp4a(0x01010101, static_cast<int>(a1.w), dsum);
+                const uint4 q0 = make_uint4(q[0], q[1], q[2], q[3]);
+                const uint4 q1 = make_uint4(q[4], q[5], q[6], q[7]);
+                int dot = dp4a_pair(q0, q1, a0, a1);
+                int dsum = dp4a_abs_pair(a0, a1);
                 const float d8 = half_bits_to_float(xd[blk]);
                 acc = fmaf(scale * d8, static_cast<float>(dot),
                            fmaf(bias, d8 * static_cast<float>(dsum), acc));
@@ -530,13 +487,13 @@ namespace lajilao::models::qwen4::kernels
                     packed = __ldg(w + 3 + sb);
                 }
                 w += 11;
-                const unsigned dm = __shfl_sync(kFullMask, header.x, first);
-                const int shift = 8 * (sb & 3);
-                const unsigned a = __shfl_sync(kFullMask, header.y, first) >> shift;
-                const unsigned b = __shfl_sync(kFullMask, header.z, first) >> shift;
-                const unsigned c = __shfl_sync(kFullMask, header.w, first) >> shift;
-                const unsigned sc = (sb < 4) ? (a & 63u) : ((c & 15u) | ((a & 192u) >> 2));
-                const unsigned mn = (sb < 4) ? (b & 63u) : (((c >> 4) & 15u) | ((b & 192u) >> 2));
+                header.x = __shfl_sync(kFullMask, header.x, first);
+                header.y = __shfl_sync(kFullMask, header.y, first);
+                header.z = __shfl_sync(kFullMask, header.z, first);
+                header.w = __shfl_sync(kFullMask, header.w, first);
+                const unsigned dm = header.x;
+                unsigned sc, mn;
+                q4k_decode_scales(header, sb, sc, mn);
                 const float d_w = half_bits_to_float(static_cast<uint16_t>(dm & 0xffffu));
                 const float dmin = half_bits_to_float(static_cast<uint16_t>(dm >> 16));
                 const float scale = d_w * static_cast<float>(sc);

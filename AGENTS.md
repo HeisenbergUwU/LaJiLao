@@ -9,6 +9,7 @@ Lajilao is a pure C++/CUDA local LLM inference engine and application suite for 
 ## Default Startup: Qwen4
 
 - `lajilao` 和 `lajilao-server` **默认启动都走 Qwen4**（默认 `--backend qwen4`）。
+- 默认上下文 **400k**（400,000 tokens），默认使用 **FP16** KV cache 格式（不是 INT8 KV）。
 - 模型路径不得硬编码，启动时通过参数或环境变量提供：
   - `--model <trunk40.gguf>` / `--ple <ple-shard.gguf>`
   - 或 `LAJILAO_QWEN4_MODEL` / `LAJILAO_QWEN4_PLE`
@@ -165,7 +166,7 @@ Use this flow for any Qwen4/Strata performance or correctness comparison on the 
 6. **Restore the host**
    - Confirm no Strata/benchmark processes remain and GPUs are free (`nvidia-smi`).
    - Restart `lajilao-server` with its original model config (this host's resident config:
-     `./build/bin/lajilao-server --backend glimmer --host :: --port 7999 --models /tmp/opencode/models-long.json --api-key-file /tmp/opencode/lajilao-api-key`),
+     `./build/bin/lajilao-server --backend qwen4 --host :: --port 7999 --models /tmp/opencode/models-long.json --default-model qwen4 --api-key-file /tmp/opencode/lajilao-api-key`),
      verify `/health`, and leave the 280W power limit in place. Never leave the server stopped.
 
 ## Server / Sampling / Docs Conventions (agreed)

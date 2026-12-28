@@ -2,7 +2,7 @@
 
 // Qwen4 hc kernel launch wrappers. Declarations only; implementations live in
 // the matching src/kernels/qwen4/*.cu file.
-#include "qwen4_internal.hpp"
+#include "lajilao/models/qwen4/qwen4_internal.hpp"
 
 namespace lajilao::models::qwen4::kernels
 {

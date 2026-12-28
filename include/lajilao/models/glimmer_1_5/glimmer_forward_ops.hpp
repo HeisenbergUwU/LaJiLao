@@ -8,8 +8,8 @@
 // per-layer weights are passed explicitly.
 
 #include "lajilao/models/glimmer_1_5/glimmer.hpp"
-#include "glimmer_internal.hpp"
-#include "glimmer_workspace.hpp"
+#include "lajilao/models/glimmer_1_5/glimmer_internal.hpp"
+#include "lajilao/models/glimmer_1_5/glimmer_workspace.hpp"
 
 namespace lajilao::models::glimmer_1_5::forward_ops
 {

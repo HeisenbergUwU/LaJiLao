@@ -1,5 +1,5 @@
-#include "model_cache.hpp"
-#include "monitor.hpp"
+#include "lajilao/server/model_cache.hpp"
+#include "lajilao/server/monitor.hpp"
 
 #include "lajilao/server/job_queue.hpp"
 #include "lajilao/server/model_config.hpp"

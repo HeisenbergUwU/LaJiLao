@@ -5,6 +5,127 @@ namespace lajilao::models::qwen4::kernels
 {
     namespace
     {
+        // Shared grid-completion, softmax and top-k selection helpers used by the
+        // fused router kernels below.
+        __device__ __forceinline__ bool grid_completion_last(int32_t *counter)
+        {
+            __threadfence();
+            __syncthreads();
+            __shared__ int is_last;
+            if (threadIdx.x == 0)
+            {
+                const int done = atomicAdd(counter, 1) + 1;
+                is_last = (done == static_cast<int>(gridDim.x));
+                if (is_last)
+                    *counter = 0;
+            }
+            __syncthreads();
+            return is_last != 0;
+        }
+
+        __device__ __forceinline__ void block_softmax256(float lg, float *sp, float *red, int tid,
+                                                         int lane, int warp)
+        {
+            const float mx = warp_max(lg);
+            if (lane == 0)
+                red[warp] = mx;
+            __syncthreads();
+            if (tid == 0)
+            {
+                float m = red[0];
+                for (int i = 1; i < 8; ++i)
+                    m = fmaxf(m, red[i]);
+                red[0] = m;
+            }
+            __syncthreads();
+            const float ex = expf(lg - red[0]);
+            const float sm = warp_sum(ex);
+            if (lane == 0)
+                red[warp] = sm;
+            __syncthreads();
+            if (tid == 0)
+            {
+                float s = 0.0f;
+                for (int i = 0; i < 8; ++i)
+                    s += red[i];
+                red[0] = s;
+            }
+            __syncthreads();
+            sp[tid] = ex / red[0];
+            __syncthreads();
+        }
+
+        __device__ __forceinline__ void warp_topk8_lane(float *sp, int lane, float (&selw)[8],
+                                                        int (&ids)[8])
+        {
+            for (int k = 0; k < 8; ++k)
+            {
+                float bp = -INFINITY;
+                int bi = 0x7fffffff;
+                for (int j = 0; j < 8; ++j)
+                {
+                    const int id = lane * 8 + j;
+                    const float p = sp[id];
+                    if (p > bp)
+                    {
+                        bp = p;
+                        bi = id;
+                    }
+                }
+                for (int off = 16; off > 0; off >>= 1)
+                {
+                    const float op = __shfl_xor_sync(0xffffffffu, bp, off);
+                    const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                    if (op > bp || (op == bp && oi < bi))
+                    {
+                        bp = op;
+                        bi = oi;
+                    }
+                }
+                selw[k] = bp;
+                ids[k] = bi;
+                if (bi >= lane * 8 && bi < lane * 8 + 8)
+                    sp[bi] = -INFINITY;
+                __syncwarp();
+            }
+        }
+
+        __device__ __forceinline__ void topk8_softmax_store(const float (&selw)[8],
+                                                            const int (&ids)[8], int lane,
+                                                            int32_t *ids_out, float *w_out)
+        {
+            if (lane != 0)
+                return;
+            float sum = 0.0f;
+            for (int k = 0; k < 8; ++k)
+                sum += selw[k];
+            sum = fmaxf(sum, 6.103515625e-5f);
+            for (int k = 0; k < 8; ++k)
+            {
+                ids_out[k] = ids[k];
+                w_out[k] = selw[k] / sum;
+            }
+        }
+
+        __device__ __forceinline__ void topk8_logit_store(const float (&selw)[8],
+                                                          const int (&ids)[8], int lane,
+                                                          int32_t *ids_out, float *w_out)
+        {
+            float ex = 0.0f;
+            if (lane < 8)
+                ex = expf(selw[lane] - selw[0]);
+            float sum = ex;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1)
+                sum += __shfl_down_sync(0xffffffffu, sum, off, 8);
+            sum = __shfl_sync(0xffffffffu, sum, 0);
+            if (lane < 8)
+            {
+                ids_out[lane] = ids[lane];
+                w_out[lane] = ex / fmaxf(sum, 6.103515625e-5f);
+            }
+        }
+
         // Fused router projection (F32 GEMV, float4) + top-k softmax + shared gate.
         // grid = ceil(N/8) blocks x 256 threads; last block runs the 256-way top-k.
         __global__ void router_gemv_topk_kernel(const float *__restrict__ w,
@@ -37,98 +158,19 @@ namespace lajilao::models::qwen4::kernels
                 if (lane == 0)
                     logits[row] = acc;
             }
-            __threadfence();
-            __syncthreads();
-            __shared__ int is_last;
-            if (tid == 0)
-            {
-                const int done = atomicAdd(counter, 1) + 1;
-                is_last = (done == static_cast<int>(gridDim.x));
-                if (is_last)
-                    *counter = 0;
-            }
-            __syncthreads();
-            if (!is_last)
+            if (!grid_completion_last(counter))
                 return;
             __shared__ float sp[256];
             __shared__ float red[8];
-            const float lg = logits[tid];
-            float mx = warp_max(lg);
-            if (lane == 0)
-                red[warp] = mx;
-            __syncthreads();
-            if (tid == 0)
-            {
-                float m = red[0];
-                for (int i = 1; i < 8; ++i)
-                    m = fmaxf(m, red[i]);
-                red[0] = m;
-            }
-            __syncthreads();
-            const float m = red[0];
-            const float ex = expf(lg - m);
-            float sm = warp_sum(ex);
-            if (lane == 0)
-                red[warp] = sm;
-            __syncthreads();
-            if (tid == 0)
-            {
-                float s = 0.0f;
-                for (int i = 0; i < 8; ++i)
-                    s += red[i];
-                red[0] = s;
-            }
-            __syncthreads();
-            sp[tid] = ex / red[0];
+            block_softmax256(logits[tid], sp, red, tid, lane, warp);
             if (tid == 0)
                 *sg_out = sigmoidf_dev(logits[256]);
-            __syncthreads();
             if (warp == 0)
             {
                 float selw[8];
                 int ids[8];
-                for (int k = 0; k < 8; ++k)
-                {
-                    float bp = -INFINITY;
-                    int bi = 0x7fffffff;
-                    for (int j = 0; j < 8; ++j)
-                    {
-                        const int id = lane * 8 + j;
-                        const float p = sp[id];
-                        if (p > bp)
-                        {
-                            bp = p;
-                            bi = id;
-                        }
-                    }
-                    for (int off = 16; off > 0; off >>= 1)
-                    {
-                        const float op = __shfl_xor_sync(0xffffffffu, bp, off);
-                        const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
-                        if (op > bp || (op == bp && oi < bi))
-                        {
-                            bp = op;
-                            bi = oi;
-                        }
-                    }
-                    selw[k] = bp;
-                    ids[k] = bi;
-                    if (bi >= lane * 8 && bi < lane * 8 + 8)
-                        sp[bi] = -INFINITY;
-                    __syncwarp();
-                }
-                if (lane == 0)
-                {
-                    float sum = 0.0f;
-                    for (int k = 0; k < 8; ++k)
-                        sum += selw[k];
-                    sum = fmaxf(sum, 6.103515625e-5f);
-                    for (int k = 0; k < 8; ++k)
-                    {
-                        ids_out[k] = ids[k];
-                        w_out[k] = selw[k] / sum;
-                    }
-                }
+                warp_topk8_lane(sp, lane, selw, ids);
+                topk8_softmax_store(selw, ids, lane, ids_out, w_out);
             }
         }
 
@@ -159,14 +201,7 @@ namespace lajilao::models::qwen4::kernels
                     const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + off + 16);
                     const uint4 a0 = *reinterpret_cast<const uint4 *>(xq + off);
                     const uint4 a1 = *reinterpret_cast<const uint4 *>(xq + off + 16);
-                    int dot = __dp4a(static_cast<int>(w0.x), static_cast<int>(a0.x), 0);
-                    dot = __dp4a(static_cast<int>(w0.y), static_cast<int>(a0.y), dot);
-                    dot = __dp4a(static_cast<int>(w0.z), static_cast<int>(a0.z), dot);
-                    dot = __dp4a(static_cast<int>(w0.w), static_cast<int>(a0.w), dot);
-                    dot = __dp4a(static_cast<int>(w1.x), static_cast<int>(a1.x), dot);
-                    dot = __dp4a(static_cast<int>(w1.y), static_cast<int>(a1.y), dot);
-                    dot = __dp4a(static_cast<int>(w1.z), static_cast<int>(a1.z), dot);
-                    dot = __dp4a(static_cast<int>(w1.w), static_cast<int>(a1.w), dot);
+                    int dot = dp4a_pair(w0, w1, a0, a1);
                     const float dw = half_bits_to_float(drow[c]);
                     const float dx = half_bits_to_float(xd[c]);
                     acc = fmaf(static_cast<float>(dot), dw * dx, acc);
@@ -175,18 +210,7 @@ namespace lajilao::models::qwen4::kernels
                 if (lane == 0)
                     logits[row] = acc;
             }
-            __threadfence();
-            __syncthreads();
-            __shared__ int is_last;
-            if (tid == 0)
-            {
-                const int done = atomicAdd(counter, 1) + 1;
-                is_last = (done == static_cast<int>(gridDim.x));
-                if (is_last)
-                    *counter = 0;
-            }
-            __syncthreads();
-            if (!is_last)
+            if (!grid_completion_last(counter))
                 return;
             __shared__ float s_lg[256];
             s_lg[tid] = logits[tid];
@@ -197,49 +221,8 @@ namespace lajilao::models::qwen4::kernels
             {
                 float selw[8];
                 int ids[8];
-                for (int k = 0; k < 8; ++k)
-                {
-                    float bp = -INFINITY;
-                    int bi = 0x7fffffff;
-                    for (int j = 0; j < 8; ++j)
-                    {
-                        const int id = lane * 8 + j;
-                        const float p = s_lg[id];
-                        if (p > bp)
-                        {
-                            bp = p;
-                            bi = id;
-                        }
-                    }
-                    for (int off = 16; off > 0; off >>= 1)
-                    {
-                        const float op = __shfl_xor_sync(0xffffffffu, bp, off);
-                        const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
-                        if (op > bp || (op == bp && oi < bi))
-                        {
-                            bp = op;
-                            bi = oi;
-                        }
-                    }
-                    selw[k] = bp;
-                    ids[k] = bi;
-                    if (bi >= lane * 8 && bi < lane * 8 + 8)
-                        s_lg[bi] = -INFINITY;
-                    __syncwarp();
-                }
-                float ex = 0.0f;
-                if (lane < 8)
-                    ex = expf(selw[lane] - selw[0]);
-                float sum = ex;
-#pragma unroll
-                for (int off = 4; off > 0; off >>= 1)
-                    sum += __shfl_down_sync(0xffffffffu, sum, off, 8);
-                sum = __shfl_sync(0xffffffffu, sum, 0);
-                if (lane < 8)
-                {
-                    ids_out[lane] = ids[lane];
-                    w_out[lane] = ex / fmaxf(sum, 6.103515625e-5f);
-                }
+                warp_topk8_lane(s_lg, lane, selw, ids);
+                topk8_logit_store(selw, ids, lane, ids_out, w_out);
             }
         }
 
@@ -270,25 +253,11 @@ namespace lajilao::models::qwen4::kernels
                 const uint4 a01 = __ldg(reinterpret_cast<const uint4 *>(xq + off0 + 16));
                 const uint4 a10 = __ldg(reinterpret_cast<const uint4 *>(xq + off1));
                 const uint4 a11 = __ldg(reinterpret_cast<const uint4 *>(xq + off1 + 16));
-                int dot0 = __dp4a(static_cast<int>(w00.x), static_cast<int>(a00.x), 0);
-                dot0 = __dp4a(static_cast<int>(w00.y), static_cast<int>(a00.y), dot0);
-                dot0 = __dp4a(static_cast<int>(w00.z), static_cast<int>(a00.z), dot0);
-                dot0 = __dp4a(static_cast<int>(w00.w), static_cast<int>(a00.w), dot0);
-                dot0 = __dp4a(static_cast<int>(w01.x), static_cast<int>(a01.x), dot0);
-                dot0 = __dp4a(static_cast<int>(w01.y), static_cast<int>(a01.y), dot0);
-                dot0 = __dp4a(static_cast<int>(w01.z), static_cast<int>(a01.z), dot0);
-                dot0 = __dp4a(static_cast<int>(w01.w), static_cast<int>(a01.w), dot0);
+                int dot0 = dp4a_pair(w00, w01, a00, a01);
                 const float dw0 = half_bits_to_float(drow[lane]);
                 const float dx0 = half_bits_to_float(xd[lane]);
                 float acc = static_cast<float>(dot0) * (dw0 * dx0);
-                int dot1 = __dp4a(static_cast<int>(w10.x), static_cast<int>(a10.x), 0);
-                dot1 = __dp4a(static_cast<int>(w10.y), static_cast<int>(a10.y), dot1);
-                dot1 = __dp4a(static_cast<int>(w10.z), static_cast<int>(a10.z), dot1);
-                dot1 = __dp4a(static_cast<int>(w10.w), static_cast<int>(a10.w), dot1);
-                dot1 = __dp4a(static_cast<int>(w11.x), static_cast<int>(a11.x), dot1);
-                dot1 = __dp4a(static_cast<int>(w11.y), static_cast<int>(a11.y), dot1);
-                dot1 = __dp4a(static_cast<int>(w11.z), static_cast<int>(a11.z), dot1);
-                dot1 = __dp4a(static_cast<int>(w11.w), static_cast<int>(a11.w), dot1);
+                int dot1 = dp4a_pair(w10, w11, a10, a11);
                 const float dw1 = half_bits_to_float(drow[lane + 32]);
                 const float dx1 = half_bits_to_float(xd[lane + 32]);
                 acc = fmaf(static_cast<float>(dot1), dw1 * dx1, acc);
@@ -296,18 +265,7 @@ namespace lajilao::models::qwen4::kernels
                 if (lane == 0)
                     logits[row] = acc;
             }
-            __threadfence();
-            __syncthreads();
-            __shared__ int is_last;
-            if (tid == 0)
-            {
-                const int done = atomicAdd(counter, 1) + 1;
-                is_last = (done == static_cast<int>(gridDim.x));
-                if (is_last)
-                    *counter = 0;
-            }
-            __syncthreads();
-            if (!is_last)
+            if (!grid_completion_last(counter))
                 return;
             __shared__ float s_lg[256];
             s_lg[tid] = logits[tid];
@@ -319,49 +277,8 @@ namespace lajilao::models::qwen4::kernels
             {
                 float selw[8];
                 int ids[8];
-                for (int k = 0; k < 8; ++k)
-                {
-                    float bp = -INFINITY;
-                    int bi = 0x7fffffff;
-                    for (int j = 0; j < 8; ++j)
-                    {
-                        const int id = lane * 8 + j;
-                        const float p = s_lg[id];
-                        if (p > bp)
-                        {
-                            bp = p;
-                            bi = id;
-                        }
-                    }
-                    for (int off = 16; off > 0; off >>= 1)
-                    {
-                        const float op = __shfl_xor_sync(0xffffffffu, bp, off);
-                        const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
-                        if (op > bp || (op == bp && oi < bi))
-                        {
-                            bp = op;
-                            bi = oi;
-                        }
-                    }
-                    selw[k] = bp;
-                    ids[k] = bi;
-                    if (bi >= lane * 8 && bi < lane * 8 + 8)
-                        s_lg[bi] = -INFINITY;
-                    __syncwarp();
-                }
-                float ex = 0.0f;
-                if (lane < 8)
-                    ex = expf(selw[lane] - selw[0]);
-                float sum = ex;
-#pragma unroll
-                for (int off = 4; off > 0; off >>= 1)
-                    sum += __shfl_down_sync(0xffffffffu, sum, off, 8);
-                sum = __shfl_sync(0xffffffffu, sum, 0);
-                if (lane < 8)
-                {
-                    ids_out[lane] = ids[lane];
-                    w_out[lane] = ex / fmaxf(sum, 6.103515625e-5f);
-                }
+                warp_topk8_lane(s_lg, lane, selw, ids);
+                topk8_logit_store(selw, ids, lane, ids_out, w_out);
             }
         }
 
@@ -377,84 +294,15 @@ namespace lajilao::models::qwen4::kernels
             const int tid = static_cast<int>(threadIdx.x);
             const int lane = tid & 31;
             const int warp = tid >> 5;
-            const float lg = logits[tid];
-            // softmax over all 256 logits using warp + shared reduction
-            float mx = warp_max(lg);
-            if (lane == 0)
-                red[warp] = mx;
-            __syncthreads();
-            if (tid == 0)
-            {
-                float m = red[0];
-                for (int i = 1; i < 8; ++i)
-                    m = fmaxf(m, red[i]);
-                red[0] = m;
-            }
-            __syncthreads();
-            const float m = red[0];
-            const float ex = expf(lg - m);
-            float sm = warp_sum(ex);
-            if (lane == 0)
-                red[warp] = sm;
-            __syncthreads();
-            if (tid == 0)
-            {
-                float s = 0.0f;
-                for (int i = 0; i < 8; ++i)
-                    s += red[i];
-                red[0] = s;
-            }
-            __syncthreads();
-            sp[tid] = ex / red[0];
+            block_softmax256(logits[tid], sp, red, tid, lane, warp);
             if (tid == 0)
                 *sg_out = sigmoidf_dev(logits[256]);
-            __syncthreads();
             if (warp == 0)
             {
                 float selw[8];
                 int ids[8];
-                for (int k = 0; k < 8; ++k)
-                {
-                    float bp = -INFINITY;
-                    int bi = 0x7fffffff;
-                    for (int j = 0; j < 8; ++j)
-                    {
-                        const int id = lane * 8 + j;
-                        const float p = sp[id];
-                        if (p > bp)
-                        {
-                            bp = p;
-                            bi = id;
-                        }
-                    }
-                    for (int off = 16; off > 0; off >>= 1)
-                    {
-                        const float op = __shfl_xor_sync(0xffffffffu, bp, off);
-                        const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
-                        if (op > bp || (op == bp && oi < bi))
-                        {
-                            bp = op;
-                            bi = oi;
-                        }
-                    }
-                    selw[k] = bp;
-                    ids[k] = bi;
-                    if (bi >= lane * 8 && bi < lane * 8 + 8)
-                        sp[bi] = -INFINITY;
-                    __syncwarp();
-                }
-                if (lane == 0)
-                {
-                    float sum = 0.0f;
-                    for (int k = 0; k < 8; ++k)
-                        sum += selw[k];
-                    sum = fmaxf(sum, 6.103515625e-5f);
-                    for (int k = 0; k < 8; ++k)
-                    {
-                        ids_out[k] = ids[k];
-                        w_out[k] = selw[k] / sum;
-                    }
-                }
+                warp_topk8_lane(sp, lane, selw, ids);
+                topk8_softmax_store(selw, ids, lane, ids_out, w_out);
             }
         }
 
@@ -616,83 +464,15 @@ namespace lajilao::models::qwen4::kernels
             const int lane = tid & 31;
             const int warp = tid >> 5;
             const float *lgp = logits + static_cast<size_t>(t) * (kExperts + 1);
-            const float lg = lgp[tid];
-            float mx = warp_max(lg);
-            if (lane == 0)
-                red[warp] = mx;
-            __syncthreads();
-            if (tid == 0)
-            {
-                float m = red[0];
-                for (int i = 1; i < 8; ++i)
-                    m = fmaxf(m, red[i]);
-                red[0] = m;
-            }
-            __syncthreads();
-            const float m = red[0];
-            const float ex = expf(lg - m);
-            float sm = warp_sum(ex);
-            if (lane == 0)
-                red[warp] = sm;
-            __syncthreads();
-            if (tid == 0)
-            {
-                float sum = 0.0f;
-                for (int i = 0; i < 8; ++i)
-                    sum += red[i];
-                red[0] = sum;
-            }
-            __syncthreads();
-            sp[tid] = ex / red[0];
+            block_softmax256(lgp[tid], sp, red, tid, lane, warp);
             if (tid == 0)
                 sg_out[t] = sigmoidf_dev(lgp[256]);
-            __syncthreads();
             if (warp == 0)
             {
                 float selw[8];
                 int ids[8];
-                for (int k = 0; k < 8; ++k)
-                {
-                    float bp = -INFINITY;
-                    int bi = 0x7fffffff;
-                    for (int j = 0; j < 8; ++j)
-                    {
-                        const int id = lane * 8 + j;
-                        const float p = sp[id];
-                        if (p > bp)
-                        {
-                            bp = p;
-                            bi = id;
-                        }
-                    }
-                    for (int off = 16; off > 0; off >>= 1)
-                    {
-                        const float op = __shfl_xor_sync(0xffffffffu, bp, off);
-                        const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
-                        if (op > bp || (op == bp && oi < bi))
-                        {
-                            bp = op;
-                            bi = oi;
-                        }
-                    }
-                    selw[k] = bp;
-                    ids[k] = bi;
-                    if (bi >= lane * 8 && bi < lane * 8 + 8)
-                        sp[bi] = -INFINITY;
-                    __syncwarp();
-                }
-                if (lane == 0)
-                {
-                    float sum = 0.0f;
-                    for (int k = 0; k < 8; ++k)
-                        sum += selw[k];
-                    sum = fmaxf(sum, 6.103515625e-5f);
-                    for (int k = 0; k < 8; ++k)
-                    {
-                        ids_out[t * 8 + k] = ids[k];
-                        w_out[t * 8 + k] = selw[k] / sum;
-                    }
-                }
+                warp_topk8_lane(sp, lane, selw, ids);
+                topk8_softmax_store(selw, ids, lane, ids_out + t * 8, w_out + t * 8);
             }
         }
 

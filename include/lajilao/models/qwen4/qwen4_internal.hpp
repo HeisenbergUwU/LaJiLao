@@ -1,6 +1,6 @@
 // Qwen4 shared shapes, weight layouts, and domain-split kernel declarations.
 // Dependency graph:
-//   qwen4_internal.hpp -> src/kernels/qwen4/qwen4_*.hpp (launch declarations)
+//   qwen4_internal.hpp -> include/lajilao/kernels/qwen4/qwen4_*.hpp (launch declarations)
 //   qwen4_internal.hpp <- qwen4_workspace.hpp / qwen4_model.cpp / qwen4_mtp.cpp
 // Kernel implementations live in the matching .cu files; no logic here.
 #pragma once
@@ -167,13 +167,13 @@ namespace lajilao::models::qwen4::kernels
 } // namespace lajilao::models::qwen4::kernels
 
 // Domain-split kernel launch declarations (implementations in src/kernels/qwen4/*.cu).
-#include "qwen4_quant.hpp"
-#include "qwen4_norm.hpp"
-#include "qwen4_hc.hpp"
-#include "qwen4_linear.hpp"
-#include "qwen4_moe.hpp"
-#include "qwen4_gdn.hpp"
-#include "qwen4_qsa.hpp"
-#include "qwen4_ple.hpp"
-#include "qwen4_misc.hpp"
-#include "qwen4_mtp_kernels.hpp"
+#include "lajilao/kernels/qwen4/qwen4_quant.hpp"
+#include "lajilao/kernels/qwen4/qwen4_norm.hpp"
+#include "lajilao/kernels/qwen4/qwen4_hc.hpp"
+#include "lajilao/kernels/qwen4/qwen4_linear.hpp"
+#include "lajilao/kernels/qwen4/qwen4_moe.hpp"
+#include "lajilao/kernels/qwen4/qwen4_gdn.hpp"
+#include "lajilao/kernels/qwen4/qwen4_qsa.hpp"
+#include "lajilao/kernels/qwen4/qwen4_ple.hpp"
+#include "lajilao/kernels/qwen4/qwen4_misc.hpp"
+#include "lajilao/kernels/qwen4/qwen4_mtp_kernels.hpp"

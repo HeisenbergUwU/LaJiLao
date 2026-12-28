@@ -10,9 +10,9 @@
 #include "lajilao/core/device.hpp"
 #include "lajilao/core/mmap_file.hpp"
 #include "lajilao/core/tokenizer.hpp"
-#include "glimmer_internal.hpp"
-#include "glimmer_forward_ops.hpp"
-#include "glimmer_workspace.hpp"
+#include "lajilao/models/glimmer_1_5/glimmer_internal.hpp"
+#include "lajilao/models/glimmer_1_5/glimmer_forward_ops.hpp"
+#include "lajilao/models/glimmer_1_5/glimmer_workspace.hpp"
 
 // 优化版 Glimmer 1.5 模型实现：权重加载、双卡流水线、批量 prefill 与 DFlash2 调度。
 // Optimized Glimmer 1.5 implementation: weight loading, dual-GPU pipeline, batched
@@ -2717,35 +2717,18 @@ namespace lajilao::models::glimmer_1_5
             if (num_gpus == 2)
             {
                 DeviceContext &d1 = *ctx[1];
-                const size_t bytes = static_cast<size_t>(cfg.n_embd) * sizeof(float);
+                set_device(d1);
+                cudaStream_t s1 = d1.stream->get();
+                LAJILAO_CUDA_CHECK(cudaMemcpyAsync(d1.pos_dev.data(), h + 1, sizeof(int32_t),
+                                                  cudaMemcpyHostToDevice, s1));
                 if (use_p2p)
                 {
                     set_device(d0);
                     d0.boundary_event->record(s0);
-                    set_device(d1);
-                    cudaStream_t s1 = d1.stream->get();
-                    LAJILAO_CUDA_CHECK(cudaMemcpyAsync(d1.pos_dev.data(), h + 1, sizeof(int32_t),
-                                                  cudaMemcpyHostToDevice, s1));
-                    d0.boundary_event->wait(s1);
-                    LAJILAO_CUDA_CHECK(cudaMemcpyPeerAsync(d1.res.data(), d1.device, d0.res.data(),
-                                                      d0.device, bytes, s1));
                 }
-                else
-                {
-                    set_device(d0);
-                    LAJILAO_CUDA_CHECK(cudaMemcpyAsync(boundary_host->data(), d0.res.data(), bytes,
-                                                  cudaMemcpyDeviceToHost, s0));
-                    d0.xfer_event->record(s0);
-                    set_device(d1);
-                    cudaStream_t s1 = d1.stream->get();
-                    LAJILAO_CUDA_CHECK(cudaMemcpyAsync(d1.pos_dev.data(), h + 1, sizeof(int32_t),
-                                                  cudaMemcpyHostToDevice, s1));
-                    d0.xfer_event->wait(s1);
-                    LAJILAO_CUDA_CHECK(cudaMemcpyAsync(d1.res.data(), boundary_host->data(), bytes,
-                                                  cudaMemcpyHostToDevice, s1));
-                }
+                transfer_boundary();
                 set_device(d1);
-                d1.graph.launch(d1.stream->get());
+                d1.graph.launch(s1);
             }
 
             DeviceContext &last = *ctx[static_cast<size_t>(num_gpus - 1)];

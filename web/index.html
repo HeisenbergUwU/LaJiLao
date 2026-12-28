@@ -918,6 +918,12 @@
         padding: 8px 10px;
         font-size: 12px;
       }
+      .msg__stopped {
+        color: var(--ink-muted);
+        font-size: 12px;
+        font-style: italic;
+        margin-top: 6px;
+      }
       .composer-wrap {
         padding: 8px 0 12px;
         position: sticky;
@@ -5147,12 +5153,19 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
                   (t.role === "user" || t.role === "assistant") &&
                   (typeof t.content === "string" || Array.isArray(t.tool_calls)),
               )
-              .map((t) => ({
-                ...t,
-                content: typeof t.content === "string" ? t.content : "",
-                reasoning: typeof t.reasoning === "string" ? t.reasoning : "",
-                tool_calls: Array.isArray(t.tool_calls) ? t.tool_calls : [],
-              })));
+              .map((t) => {
+                const m = {
+                  ...t,
+                  content: typeof t.content === "string" ? t.content : "",
+                  reasoning: typeof t.reasoning === "string" ? t.reasoning : "",
+                  tool_calls: Array.isArray(t.tool_calls) ? t.tool_calls : [],
+                };
+                if (m.error === "已停止生成" || m.error === "Generation stopped") {
+                  m.error = "";
+                  m.stopped = true;
+                }
+                return m;
+              }));
         } catch {
           state.messages = [];
         }
@@ -5205,6 +5218,15 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           o && a.append(o),
           tc && a.append(tc),
           a.append(i),
+          e.stopped &&
+            !e.error &&
+            !e.streaming &&
+            (() => {
+              const st = document.createElement("div");
+              (st.className = "msg__stopped"),
+                (st.textContent = tr("generation_stopped")),
+                a.append(st);
+            })(),
           t.append(a),
           t
         );
@@ -5235,12 +5257,28 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
         }
         const tc = document.querySelector(n + " .tool-calls");
         tc && fillToolCalls(tc, e.tool_calls || []);
-        (t &&
-          (e.error
-            ? (t.classList.add("msg__error"), (t.textContent = e.error))
-            : (t.innerHTML = renderMarkdown(e.content)),
-          t.classList.toggle("streaming", !!e.streaming)),
-          scrollMessages());
+        if (t) {
+          if (e.error) {
+            (t.classList.add("msg__error"), (t.textContent = e.error));
+          } else {
+            (t.classList.remove("msg__error"),
+              (t.innerHTML = renderMarkdown(e.content)));
+          }
+          t.classList.toggle("streaming", !!e.streaming);
+          const main = t.parentElement;
+          let st = main ? main.querySelector(".msg__stopped") : null;
+          if (main && e.stopped && !e.error && !e.streaming) {
+            if (!st) {
+              st = document.createElement("div");
+              st.className = "msg__stopped";
+              main.append(st);
+            }
+            st.textContent = tr("generation_stopped");
+          } else if (st) {
+            st.remove();
+          }
+        }
+        scrollMessages();
       }
       async function sendCurrentMessage() {
         if (state.streaming) return;
@@ -5414,7 +5452,9 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
         } catch (c) {
           const F = c && c.name === "AbortError";
           ((r.streaming = !1),
-            (r.error = F ? tr("generation_stopped") : c.message || String(c)),
+            F
+              ? (r.stopped = !0)
+              : (r.error = c.message || String(c)),
             updateLastAssistant(),
             saveChat());
         } finally {

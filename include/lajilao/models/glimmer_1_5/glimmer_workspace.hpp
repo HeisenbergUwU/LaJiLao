@@ -2,7 +2,7 @@
 
 // Glimmer 1.5 per-device buffers and layer weight views.
 // Dependency: glimmer_internal.hpp (kernel APIs) + core/device.hpp (RAII CUDA).
-#include "glimmer_internal.hpp"
+#include "lajilao/models/glimmer_1_5/glimmer_internal.hpp"
 #include "lajilao/core/device.hpp"
 
 #include <cublas_v2.h>

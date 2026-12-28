@@ -1,6 +1,6 @@
 // CLI for the Qwen4-35B-A3B (qwen4exp) sm_75 backend.
 // Dependency: qwen4_cli -> qwen4::Model + Tokenizer.from_gguf_file.
-#include "cli_backends.hpp"
+#include "lajilao/app/cli_backends.hpp"
 #include "lajilao/models/qwen4/qwen4.hpp"
 #include "lajilao/core/tokenizer.hpp"
 

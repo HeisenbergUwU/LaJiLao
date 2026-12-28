@@ -1,6 +1,6 @@
 // Qwen4 forward stage launches. Each function is a dependency-explicit slice of
 // the model forward; kernel order and fused kernels match the original path.
-#include "qwen4_forward_ops.hpp"
+#include "lajilao/models/qwen4/qwen4_forward_ops.hpp"
 
 namespace lajilao::models::qwen4::forward_ops
 {

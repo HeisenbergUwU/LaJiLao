@@ -8,7 +8,7 @@
 #include "lajilao/server/model_config.hpp"
 #include "lajilao/server/openai.hpp"
 
-#include "model_cache.hpp"
+#include "lajilao/server/model_cache.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -86,6 +86,8 @@ namespace lajilao::server
         bool cancelled() const { return cancelled_.load(); }
 
     private:
+        void push_event(GenerationEvent ev, bool close);
+
         mutable std::mutex mutex_;
         std::condition_variable cv_;
         std::deque<GenerationEvent> events_;

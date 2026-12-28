@@ -223,17 +223,7 @@ namespace lajilao::models::qwen4::kernels
             for (int b = warp; b < nb; b += 8)
             {
                 const float *key = (b == n_bid) ? dead : pooled + static_cast<size_t>(b) * 128;
-                const float4 k4 = *reinterpret_cast<const float4 *>(key + lane * 4);
-                float score = 0.0f;
-#pragma unroll
-                for (int h = 0; h < 4; ++h)
-                {
-                    float d = k4.x * q4[h].x + k4.y * q4[h].y + k4.z * q4[h].z + k4.w * q4[h].w;
-#pragma unroll
-                    for (int off = 16; off > 0; off >>= 1)
-                        d += __shfl_xor_sync(0xffffffffu, d, off);
-                    score += d > 0.0f ? d : 0.0f;
-                }
+                float score = qsa_indexer_key_score(key, q4, lane);
                 if (lane == 0)
                 {
                     if (b == n_bid && (n_kv & 3) != 0)
@@ -509,17 +499,7 @@ namespace lajilao::models::qwen4::kernels
             for (int b = b0 + warp; b < b0 + 8 && b < nb; b += 8)
             {
                 const float *key = (b == n_bid) ? dead : pooled + static_cast<size_t>(b) * 128;
-                const float4 k4 = *reinterpret_cast<const float4 *>(key + lane * 4);
-                float score = 0.0f;
-#pragma unroll
-                for (int h = 0; h < 4; ++h)
-                {
-                    float d = k4.x * q4[h].x + k4.y * q4[h].y + k4.z * q4[h].z + k4.w * q4[h].w;
-#pragma unroll
-                    for (int off = 16; off > 0; off >>= 1)
-                        d += __shfl_xor_sync(0xffffffffu, d, off);
-                    score += d > 0.0f ? d : 0.0f;
-                }
+                float score = qsa_indexer_key_score(key, q4, lane);
                 if (lane == 0)
                 {
                     if (b == n_bid && (n_kv & 3) != 0)

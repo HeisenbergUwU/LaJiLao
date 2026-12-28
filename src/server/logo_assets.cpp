@@ -1,4 +1,4 @@
-#include "logo_assets.hpp"
+#include "lajilao/server/logo_assets.hpp"
 #include "logo_png.hpp"
 
 namespace lajilao::server::logo

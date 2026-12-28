@@ -4,8 +4,8 @@
 //                 -> qwen4_mtp_kernels.hpp + qwen4_*.hpp (kernel launches)
 //                 -> qwen4_mtp.cu (kernel implementations)
 // Used by qwen4_model.cpp only on the TP path when Options::mtp_path is set.
-#include "qwen4_mtp.hpp"
-#include "qwen4_internal.hpp"
+#include "lajilao/models/qwen4/qwen4_mtp.hpp"
+#include "lajilao/models/qwen4/qwen4_internal.hpp"
 
 #include "lajilao/core/device.hpp"
 #include "lajilao/core/gguf.hpp"
@@ -22,7 +22,7 @@
 #include <string>
 #include <vector>
 
-#include "glimmer_internal.hpp"
+#include "lajilao/models/glimmer_1_5/glimmer_internal.hpp"
 
 namespace lajilao::models::qwen4
 {

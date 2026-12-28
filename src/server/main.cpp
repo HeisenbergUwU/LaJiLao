@@ -1,8 +1,8 @@
-#include "inference_service.hpp"
-#include "logo_assets.hpp"
-#include "monitor.hpp"
-#include "system_monitor.hpp"
-#include "web_assets.hpp"
+#include "lajilao/server/inference_service.hpp"
+#include "lajilao/server/logo_assets.hpp"
+#include "lajilao/server/monitor.hpp"
+#include "lajilao/server/system_monitor.hpp"
+#include "lajilao/server/web_assets.hpp"
 
 #include "lajilao/server/chat_template.hpp"
 #include "lajilao/server/http.hpp"
@@ -582,6 +582,74 @@ namespace
         return host == "127.0.0.1" || host == "localhost" || host == "::1";
     }
 
+    void finish_disconnected(lajilao::server::InferenceService &service,
+                             const std::shared_ptr<lajilao::server::GenerationHandle> &handle,
+                             lajilao::server::MonitorStore &monitor,
+                             const std::string &monitor_id)
+    {
+        service.cancel(handle);
+        monitor.finish(monitor_id, 499, nullptr, "", "", "", "client disconnected");
+    }
+
+    bool handle_status_event(lajilao::server::MonitorStore &monitor,
+                             const std::string &monitor_id,
+                             const lajilao::server::GenerationEvent &ev)
+    {
+        using lajilao::server::GenerationEvent;
+        if (ev.type == GenerationEvent::Type::Started)
+        {
+            monitor.mark_started(monitor_id);
+            return true;
+        }
+        if (ev.type == GenerationEvent::Type::Phase)
+        {
+            monitor.set_phase(monitor_id, ev.phase, ev.prompt_tokens, ev.completion_tokens,
+                              ev.prefill_done_tokens);
+            return true;
+        }
+        if (ev.type == GenerationEvent::Type::PrefillProgress)
+        {
+            monitor.set_prefill_progress(monitor_id, ev.prefill_done_tokens,
+                                         ev.prefill_total_tokens, ev.prefill_baseline);
+            return true;
+        }
+        return false;
+    }
+
+    bool poll_event_or_disconnect(lajilao::http::ResponseWriter &w,
+                                  lajilao::server::InferenceService &service,
+                                  const std::shared_ptr<lajilao::server::GenerationHandle> &handle,
+                                  lajilao::server::MonitorStore &monitor,
+                                  const std::string &monitor_id,
+                                  lajilao::server::GenerationEvent &ev, bool &disconnected)
+    {
+        disconnected = false;
+        while (true)
+        {
+            if (w.peer_disconnected())
+            {
+                finish_disconnected(service, handle, monitor, monitor_id);
+                disconnected = true;
+                return false;
+            }
+            if (handle->try_pop_event(ev, 100))
+                return true;
+            if (handle->is_closed())
+                return false;
+        }
+    }
+
+    bool write_sse_checked(lajilao::http::ResponseWriter &w, const std::string &data,
+                           lajilao::server::InferenceService &service,
+                           const std::shared_ptr<lajilao::server::GenerationHandle> &handle,
+                           lajilao::server::MonitorStore &monitor, const std::string &monitor_id)
+    {
+        if (w.write_sse(data))
+            return true;
+        finish_disconnected(service, handle, monitor, monitor_id);
+        return false;
+    }
+
     void handle_request(const lajilao::http::HttpRequest &req,
                         lajilao::http::ResponseWriter &w,
                         lajilao::server::InferenceService &service,
@@ -905,67 +973,38 @@ namespace
         {
             if (!w.start_sse())
             {
-                monitor.finish(monitor_id, 499, nullptr, "", "", "", "client disconnected");
-                service.cancel(handle);
+                finish_disconnected(service, handle, monitor, monitor_id);
                 return;
             }
             if (is_chat)
             {
                 const auto chunk = make_sse_chunk(true, id, created, model_name, "", "", true);
-                if (!w.write_sse(chunk.dump()))
-                {
-                    monitor.finish(monitor_id, 499, nullptr, "", "", "", "client disconnected");
-                    service.cancel(handle);
+                if (!write_sse_checked(w, chunk.dump(), service, handle, monitor, monitor_id))
                     return;
-                }
             }
             GenerationEvent ev;
             GenerationOutput out;
             bool finished = false;
             while (true)
             {
-                if (w.peer_disconnected())
+                bool disconnected = false;
+                if (!poll_event_or_disconnect(w, service, handle, monitor, monitor_id, ev,
+                                              disconnected))
                 {
-                    service.cancel(handle);
-                    monitor.finish(monitor_id, 499, nullptr, "", "", "",
-                                   "client disconnected");
-                    return;
+                    if (disconnected)
+                        return;
+                    break;
                 }
-                if (!handle->try_pop_event(ev, 100))
-                {
-                    if (handle->is_closed())
-                        break;
+                if (handle_status_event(monitor, monitor_id, ev))
                     continue;
-                }
-                if (ev.type == GenerationEvent::Type::Started)
-                {
-                    monitor.mark_started(monitor_id);
-                    continue;
-                }
-                if (ev.type == GenerationEvent::Type::Phase)
-                {
-                    monitor.set_phase(monitor_id, ev.phase, ev.prompt_tokens, ev.completion_tokens,
-                                      ev.prefill_done_tokens);
-                    continue;
-                }
-                if (ev.type == GenerationEvent::Type::PrefillProgress)
-                {
-                    monitor.set_prefill_progress(monitor_id, ev.prefill_done_tokens,
-                                                 ev.prefill_total_tokens, ev.prefill_baseline);
-                    continue;
-                }
                 if (ev.type == GenerationEvent::Type::Reasoning)
                 {
                     monitor.append_reasoning(monitor_id, ev.data);
                     const auto chunk = make_sse_chunk(is_chat, id, created, model_name,
                                                       ev.data, "", false, true);
-                    if (!w.write_sse(chunk.dump()))
-                    {
-                        monitor.finish(monitor_id, 499, nullptr, "", "", "",
-                                   "client disconnected");
-                        service.cancel(handle);
+                    if (!write_sse_checked(w, chunk.dump(), service, handle, monitor,
+                                           monitor_id))
                         return;
-                    }
                     continue;
                 }
                 if (ev.type == GenerationEvent::Type::Delta)
@@ -976,32 +1015,26 @@ namespace
                     monitor.append_output(monitor_id, ev.data);
                     const auto chunk = make_sse_chunk(is_chat, id, created, model_name,
                                                       ev.data, "", false);
-                    if (!w.write_sse(chunk.dump()))
-                    {
-                        monitor.finish(monitor_id, 499, nullptr, "", "", "",
-                                   "client disconnected");
-                        service.cancel(handle);
+                    if (!write_sse_checked(w, chunk.dump(), service, handle, monitor,
+                                           monitor_id))
                         return;
-                    }
+                    continue;
                 }
-                else if (ev.type == GenerationEvent::Type::Done)
+                if (ev.type == GenerationEvent::Type::Done)
                 {
                     out = std::move(ev.output);
                     finished = true;
                     break;
                 }
-                else
-                {
-                    const std::string msg = lajilao::server::utf8_sanitize(ev.data);
-                    monitor.finish(monitor_id, ev.http_status, nullptr, "", "", "", msg);
-                    nlohmann::json err;
-                    err["error"]["message"] = msg;
-                    err["error"]["type"] = "server_error";
-                    err["error"]["status"] = ev.http_status;
-                    (void)w.write_sse(err.dump());
-                    w.end_sse();
-                    return;
-                }
+                const std::string msg = lajilao::server::utf8_sanitize(ev.data);
+                monitor.finish(monitor_id, ev.http_status, nullptr, "", "", "", msg);
+                nlohmann::json err;
+                err["error"]["message"] = msg;
+                err["error"]["type"] = "server_error";
+                err["error"]["status"] = ev.http_status;
+                (void)w.write_sse(err.dump());
+                w.end_sse();
+                return;
             }
             if (finished)
             {
@@ -1009,13 +1042,9 @@ namespace
                 {
                     const auto tool_chunk = make_sse_tool_calls_chunk(
                         id, created, model_name, out.tool_calls);
-                    if (!w.write_sse(tool_chunk.dump()))
-                    {
-                        service.cancel(handle);
-                        monitor.finish(monitor_id, 499, nullptr, "", "", "",
-                                       "client disconnected");
+                    if (!write_sse_checked(w, tool_chunk.dump(), service, handle, monitor,
+                                           monitor_id))
                         return;
-                    }
                 }
                 auto final_chunk = make_sse_chunk(is_chat, id, created, model_name, "",
                                                   out.finish_reason, false);
@@ -1044,36 +1073,16 @@ namespace
         bool error = false;
         while (true)
         {
-            if (w.peer_disconnected())
+            bool disconnected = false;
+            if (!poll_event_or_disconnect(w, service, handle, monitor, monitor_id, ev,
+                                          disconnected))
             {
-                service.cancel(handle);
-                monitor.finish(monitor_id, 499, nullptr, "", "", "",
-                               "client disconnected");
-                return;
+                if (disconnected)
+                    return;
+                break;
             }
-            if (!handle->try_pop_event(ev, 100))
-            {
-                if (handle->is_closed())
-                    break;
+            if (handle_status_event(monitor, monitor_id, ev))
                 continue;
-            }
-            if (ev.type == GenerationEvent::Type::Started)
-            {
-                monitor.mark_started(monitor_id);
-                continue;
-            }
-            if (ev.type == GenerationEvent::Type::Phase)
-            {
-                monitor.set_phase(monitor_id, ev.phase, ev.prompt_tokens, ev.completion_tokens,
-                                  ev.prefill_done_tokens);
-                continue;
-            }
-            if (ev.type == GenerationEvent::Type::PrefillProgress)
-            {
-                monitor.set_prefill_progress(monitor_id, ev.prefill_done_tokens,
-                                             ev.prefill_total_tokens, ev.prefill_baseline);
-                continue;
-            }
             if (ev.type == GenerationEvent::Type::Done)
             {
                 out = std::move(ev.output);

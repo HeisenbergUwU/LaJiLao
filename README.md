@@ -74,6 +74,16 @@ ctest --test-dir build --output-on-failure
 
 > `pp10000 t/s` 列受 Qwen4 首个 SSE 空 delta 的 `ttfr` 影响会虚高，真实 prefill 以 `e2e_ttft` 估算；`tg512` 参考值 **206.66 tok/s**；固定 10000 token 纯模型 prefill 约 **4073 tok/s**。
 
+### 固定 prompt 回归基准（2026-12-28）
+
+2×RTX2080Ti 22G，`sm_75`，280W；固定 3000-token prompt（`760,6511,314,9338,369` × 600）+ 64 token decode，`--no-ple-preload --quiet --benchmark --spec 0 --no-lookup`：
+
+| Run | Prefill | Decode |
+|---|---:|---:|
+| 1 | 0.599 s / 5006.8 tok/s | 0.298 s / 211.3 tok/s |
+| 2 | 0.586 s / 5123.7 tok/s | 0.298 s / 211.7 tok/s |
+| 3 | 0.592 s / 5070.3 tok/s | 0.298 s / 211.1 tok/s |
+
 ### 实现与限制
 
 - 双卡 TP：GDN/QSA 按头切分、MoE 按专家内 F/2 切分、LM head 词表对半；融合 HC update/read、router、GDN conv/prepare 与 P2P 双缓冲 allreduce。

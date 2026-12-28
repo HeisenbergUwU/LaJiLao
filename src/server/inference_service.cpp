@@ -1,4 +1,4 @@
-#include "inference_service.hpp"
+#include "lajilao/server/inference_service.hpp"
 
 #include "lajilao/core/tokenizer.hpp"
 #include "lajilao/server/utf8.hpp"
@@ -25,17 +25,27 @@ namespace lajilao::server
         };
     } // namespace
 
-    void GenerationHandle::start()
+    void GenerationHandle::push_event(GenerationEvent ev, bool close)
     {
-        GenerationEvent ev;
-        ev.type = GenerationEvent::Type::Started;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (closed_)
                 return;
             events_.push_back(std::move(ev));
+            if (close)
+                closed_ = true;
         }
-        cv_.notify_one();
+        if (close)
+            cv_.notify_all();
+        else
+            cv_.notify_one();
+    }
+
+    void GenerationHandle::start()
+    {
+        GenerationEvent ev;
+        ev.type = GenerationEvent::Type::Started;
+        push_event(std::move(ev), false);
     }
 
     void GenerationHandle::set_phase(std::string phase, int prompt_tokens, int completion_tokens,
@@ -47,13 +57,7 @@ namespace lajilao::server
         ev.prompt_tokens = prompt_tokens;
         ev.completion_tokens = completion_tokens;
         ev.prefill_done_tokens = prefill_done_tokens;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (closed_)
-                return;
-            events_.push_back(std::move(ev));
-        }
-        cv_.notify_one();
+        push_event(std::move(ev), false);
     }
 
     void GenerationHandle::set_prefill_progress(int done_tokens, int total_tokens, bool baseline)
@@ -63,13 +67,7 @@ namespace lajilao::server
         ev.prefill_done_tokens = done_tokens;
         ev.prefill_total_tokens = total_tokens;
         ev.prefill_baseline = baseline;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (closed_)
-                return;
-            events_.push_back(std::move(ev));
-        }
-        cv_.notify_one();
+        push_event(std::move(ev), false);
     }
 
     void GenerationHandle::push_reasoning(std::string delta)
@@ -77,13 +75,7 @@ namespace lajilao::server
         GenerationEvent ev;
         ev.type = GenerationEvent::Type::Reasoning;
         ev.data = std::move(delta);
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (closed_)
-                return;
-            events_.push_back(std::move(ev));
-        }
-        cv_.notify_one();
+        push_event(std::move(ev), false);
     }
 
     void GenerationHandle::push_delta(std::string delta)
@@ -91,13 +83,7 @@ namespace lajilao::server
         GenerationEvent ev;
         ev.type = GenerationEvent::Type::Delta;
         ev.data = std::move(delta);
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (closed_)
-                return;
-            events_.push_back(std::move(ev));
-        }
-        cv_.notify_one();
+        push_event(std::move(ev), false);
     }
 
     void GenerationHandle::finish(GenerationOutput output)
@@ -105,14 +91,7 @@ namespace lajilao::server
         GenerationEvent ev;
         ev.type = GenerationEvent::Type::Done;
         ev.output = std::move(output);
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (closed_)
-                return;
-            events_.push_back(std::move(ev));
-            closed_ = true;
-        }
-        cv_.notify_all();
+        push_event(std::move(ev), true);
     }
 
     void GenerationHandle::fail(std::string message, int http_status)
@@ -121,14 +100,7 @@ namespace lajilao::server
         ev.type = GenerationEvent::Type::Error;
         ev.data = std::move(message);
         ev.http_status = http_status;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (closed_)
-                return;
-            events_.push_back(std::move(ev));
-            closed_ = true;
-        }
-        cv_.notify_all();
+        push_event(std::move(ev), true);
     }
 
     bool GenerationHandle::pop_event(GenerationEvent &out)
@@ -715,39 +687,6 @@ namespace lajilao::server
                         finish_reason = "stop";
                 }
             }
-            else if (greedy)
-            {
-                if (handle->cancelled())
-                {
-                    finish_reason = "cancelled";
-                }
-                else
-                {
-                    const int prefix = model->glimmer->reusable_prefix_length(prompt);
-                    model->glimmer->set_position(prefix);
-                    cached_tokens = prefix;
-                    handle->set_phase("prefill", prompt_tokens, completion_tokens, prefix);
-                    const auto on_progress = [handle, prefix, prompt_tokens](int done, int)
-                    {
-                        handle->set_prefill_progress(prefix + done, prompt_tokens);
-                    };
-                    int32_t token = model->glimmer->prefill_batch(
-                        prompt.data() + prefix,
-                        static_cast<int>(prompt.size()) - prefix, nullptr, on_progress);
-                    for (int generated = 0; generated < params.max_tokens; ++generated)
-                    {
-                        if (handle->cancelled())
-                        {
-                            finish_reason = "cancelled";
-                            break;
-                        }
-                        if (generated > 0)
-                            token = model->glimmer->forward_token(token, nullptr);
-                        if (!process_token(token))
-                            break;
-                    }
-                }
-            }
             else
             {
                 if (handle->cancelled())
@@ -765,10 +704,21 @@ namespace lajilao::server
                         handle->set_prefill_progress(prefix + done, prompt_tokens);
                     };
                     std::vector<float> logits;
-                    (void)model->glimmer->prefill_batch(
-                        prompt.data() + prefix,
-                        static_cast<int>(prompt.size()) - prefix, &logits, on_progress);
-                    int32_t token = sample_token(logits, params.temperature, top_p, rng, params.top_k);
+                    int32_t token = 0;
+                    if (greedy)
+                    {
+                        token = model->glimmer->prefill_batch(
+                            prompt.data() + prefix,
+                            static_cast<int>(prompt.size()) - prefix, nullptr, on_progress);
+                    }
+                    else
+                    {
+                        (void)model->glimmer->prefill_batch(
+                            prompt.data() + prefix,
+                            static_cast<int>(prompt.size()) - prefix, &logits, on_progress);
+                        token = sample_token(logits, params.temperature, top_p, rng,
+                                             params.top_k);
+                    }
                     for (int generated = 0; generated < params.max_tokens; ++generated)
                     {
                         if (handle->cancelled())
@@ -777,8 +727,10 @@ namespace lajilao::server
                             break;
                         }
                         if (generated > 0)
-                            token = model->glimmer->forward_token_sampled(token, params.temperature, top_p,
-                                                                 rng());
+                            token = greedy
+                                        ? model->glimmer->forward_token(token, nullptr)
+                                        : model->glimmer->forward_token_sampled(
+                                              token, params.temperature, top_p, rng());
                         if (!process_token(token))
                             break;
                     }

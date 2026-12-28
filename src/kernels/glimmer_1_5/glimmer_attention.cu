@@ -1,6 +1,7 @@
 // Dependency: implementation of attention declarations in glimmer_internal.hpp
 // consumed by glimmer_model.cpp and glimmer_dflash.cpp.
-#include "glimmer_internal.hpp"
+#include "lajilao/models/glimmer_1_5/glimmer_internal.hpp"
+#include "glimmer_device_common.cuh"
 
 #include <algorithm>
 #include <array>
@@ -284,21 +285,8 @@ namespace batch_ops
                     const int i1 = i0 + 1;
                     float x0 = xsrc[src_row + i0] * inv * nw[i0];
                     float x1 = xsrc[src_row + i1] * inv * nw[i1];
-                    if (use_rope)
-                    {
-                        const double freq =
-                            1.0 / pow(static_cast<double>(rope_base),
-                                      (2.0 * static_cast<double>(i)) /
-                                          static_cast<double>(head_dim));
-                        double sn_d = 0.0, cs_d = 0.0;
-                        sincos(static_cast<double>(pos) * freq, &sn_d, &cs_d);
-                        const float sn = static_cast<float>(sn_d);
-                        const float cs = static_cast<float>(cs_d);
-                        const float rx0 = x0 * cs - x1 * sn;
-                        const float rx1 = x0 * sn + x1 * cs;
-                        x0 = rx0;
-                        x1 = rx1;
-                    }
+                    glimmer_dev::rope_apply_pair(x0, x1, i, pos, head_dim, rope_base,
+                                                  use_rope);
                     xsrc[src_row + i0] = x0;
                     xsrc[src_row + i1] = x1;
                     if (!is_q)
@@ -324,21 +312,8 @@ namespace batch_ops
                         const int i1 = i0 + 1;
                         float x0 = xsrc[src_row + i0] * inv * nw[i0];
                         float x1 = xsrc[src_row + i1] * inv * nw[i1];
-                        if (use_rope)
-                        {
-                            const double freq =
-                                1.0 / pow(static_cast<double>(rope_base),
-                                          (2.0 * static_cast<double>(i)) /
-                                              static_cast<double>(head_dim));
-                            double sn_d = 0.0, cs_d = 0.0;
-                            sincos(static_cast<double>(pos) * freq, &sn_d, &cs_d);
-                            const float sn = static_cast<float>(sn_d);
-                            const float cs = static_cast<float>(cs_d);
-                            const float rx0 = x0 * cs - x1 * sn;
-                            const float rx1 = x0 * sn + x1 * cs;
-                            x0 = rx0;
-                            x1 = rx1;
-                        }
+                        glimmer_dev::rope_apply_pair(x0, x1, i, pos, head_dim, rope_base,
+                                                      use_rope);
                         xsrc[src_row + i0] = x0;
                         xsrc[src_row + i1] = x1;
                     }
@@ -360,21 +335,8 @@ namespace batch_ops
                         const int i1 = i0 + 1;
                         x0 = xsrc[src_row + i0] * inv * nw[i0];
                         x1 = xsrc[src_row + i1] * inv * nw[i1];
-                        if (use_rope)
-                        {
-                            const double freq =
-                                1.0 / pow(static_cast<double>(rope_base),
-                                          (2.0 * static_cast<double>(tid)) /
-                                              static_cast<double>(head_dim));
-                            double sn_d = 0.0, cs_d = 0.0;
-                            sincos(static_cast<double>(pos) * freq, &sn_d, &cs_d);
-                            const float sn = static_cast<float>(sn_d);
-                            const float cs = static_cast<float>(cs_d);
-                            const float rx0 = x0 * cs - x1 * sn;
-                            const float rx1 = x0 * sn + x1 * cs;
-                            x0 = rx0;
-                            x1 = rx1;
-                        }
+                        glimmer_dev::rope_apply_pair(x0, x1, tid, pos, head_dim, rope_base,
+                                                      use_rope);
                         xsrc[src_row + i0] = x0;
                         xsrc[src_row + i1] = x1;
                         v0 = vrow[i0];
@@ -433,21 +395,8 @@ namespace batch_ops
                     const int i1 = i0 + 1;
                     float x0 = xsrc[src_row + i0] * inv * nw[i0];
                     float x1 = xsrc[src_row + i1] * inv * nw[i1];
-                    if (use_rope)
-                    {
-                        const double freq =
-                            1.0 / pow(static_cast<double>(rope_base),
-                                      (2.0 * static_cast<double>(i)) /
-                                          static_cast<double>(head_dim));
-                        double sn_d = 0.0, cs_d = 0.0;
-                        sincos(static_cast<double>(pos) * freq, &sn_d, &cs_d);
-                        const float sn = static_cast<float>(sn_d);
-                        const float cs = static_cast<float>(cs_d);
-                        const float rx0 = x0 * cs - x1 * sn;
-                        const float rx1 = x0 * sn + x1 * cs;
-                        x0 = rx0;
-                        x1 = rx1;
-                    }
+                    glimmer_dev::rope_apply_pair(x0, x1, i, pos, head_dim, rope_base,
+                                                  use_rope);
                     xsrc[src_row + i0] = x0;
                     xsrc[src_row + i1] = x1;
                     sh_k[i0] = x0;
@@ -582,53 +531,12 @@ namespace batch_ops
 #pragma unroll
                 for (int off_s = 16; off_s > 0; off_s >>= 1)
                     dot += __shfl_xor_sync(0xffffffffu, dot, off_s);
-                const float s = dot * scale;
-                const float nm = fmaxf(m, s);
-                const float corr = (m > -INFINITY) ? expf(m - nm) : 0.0f;
-                const float e = expf(s - nm);
-                l = l * corr + e;
-                m = nm;
-                a0 = a0 * corr + e * v0;
-                a1 = a1 * corr + e * v1;
-                a2 = a2 * corr + e * v2;
-                a3 = a3 * corr + e * v3;
+                glimmer_dev::attention_update_4(dot * scale, m, l, a0, a1, a2, a3, v0, v1, v2,
+                                                 v3);
             }
 
-            __shared__ float sh[kWarps][kWidth];
-            __shared__ float sm[kWarps];
-            __shared__ float sl[kWarps];
-            __shared__ float sw[kWarps];
-            sh[warp][dbase + 0] = a0;
-            sh[warp][dbase + 1] = a1;
-            sh[warp][dbase + 2] = a2;
-            sh[warp][dbase + 3] = a3;
-            if (lane == 0)
-            {
-                sm[warp] = m;
-                sl[warp] = l;
-            }
-            __syncthreads();
-            if (tid == 0)
-            {
-                float mx = sm[0];
-                for (int w = 1; w < kWarps; ++w)
-                    mx = fmaxf(mx, sm[w]);
-                float denom = 0.0f;
-                for (int w = 0; w < kWarps; ++w)
-                {
-                    sw[w] = (sm[w] > -INFINITY) ? expf(sm[w] - mx) : 0.0f;
-                    denom += sl[w] * sw[w];
-                }
-                sl[0] = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
-            }
-            __syncthreads();
-            if (tid < kWidth)
-            {
-                float v = 0.0f;
-                for (int w = 0; w < kWarps; ++w)
-                    v += sh[w][tid] * sw[w];
-                out[q_row + tid] = v * sl[0];
-            }
+            glimmer_dev::attention_merge_4x128(
+                warp, lane, tid, dbase, a0, a1, a2, a3, m, l, out + q_row);
         }
 
         // Optimized GQA-16 path: head_dim == 128, n_head / n_kv == 16.

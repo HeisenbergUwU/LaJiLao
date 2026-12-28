@@ -6,8 +6,8 @@
 // (Workspace/BatchWorkspace/LayerState), and qwen4_*.hpp kernel declarations.
 // No hidden state and no extra wrapper layers: callers pass every buffer.
 
-#include "qwen4_internal.hpp"
-#include "qwen4_workspace.hpp"
+#include "lajilao/models/qwen4/qwen4_internal.hpp"
+#include "lajilao/models/qwen4/qwen4_workspace.hpp"
 
 #include <cuda_runtime_api.h>
 

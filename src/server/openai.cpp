@@ -353,8 +353,7 @@ namespace lajilao::server
             "reasoning_effort must be one of off, low, medium, high, xhigh");
     }
 
-    std::string apply_stop_sequence(const std::string &text,
-                                    const std::vector<std::string> &stop, bool *stopped)
+    size_t earliest_stop(const std::string &text, const std::vector<std::string> &stop)
     {
         size_t best = std::string::npos;
         for (const auto &s : stop)
@@ -365,29 +364,22 @@ namespace lajilao::server
             if (pos != std::string::npos && (best == std::string::npos || pos < best))
                 best = pos;
         }
-        if (best != std::string::npos)
-        {
-            if (stopped)
-                *stopped = true;
-            return text.substr(0, best);
-        }
+        return best;
+    }
+
+    std::string apply_stop_sequence(const std::string &text,
+                                    const std::vector<std::string> &stop, bool *stopped)
+    {
+        const size_t best = earliest_stop(text, stop);
         if (stopped)
-            *stopped = false;
-        return text;
+            *stopped = (best != std::string::npos);
+        return best == std::string::npos ? text : text.substr(0, best);
     }
 
     size_t stream_emit_limit(const std::string &text, const std::vector<std::string> &stop,
                              bool *stopped)
     {
-        size_t best = std::string::npos;
-        for (const auto &s : stop)
-        {
-            if (s.empty())
-                continue;
-            const size_t pos = text.find(s);
-            if (pos != std::string::npos && (best == std::string::npos || pos < best))
-                best = pos;
-        }
+        const size_t best = earliest_stop(text, stop);
         if (best != std::string::npos)
         {
             if (stopped)
@@ -464,151 +456,6 @@ namespace lajilao::server
         if (pos == std::string::npos)
             return raw;
         return raw.substr(pos + std::string(kAssistantMarker).size());
-    }
-
-    void split_muse_channels(const std::string &raw, std::string &reasoning,
-                             std::string &content)
-    {
-        reasoning.clear();
-        content.clear();
-        const std::string start = "<|start|>";
-        const std::string message = "<|message|>";
-        const std::string eom = "<|eom|>";
-        const std::string eot = "<|eot|>";
-        auto starts = [&](size_t pos, const std::string &s) {
-            return pos <= raw.size() && raw.size() - pos >= s.size() &&
-                   raw.compare(pos, s.size(), s) == 0;
-        };
-        auto is_prefix = [&](size_t pos, const std::string &s) {
-            const size_t n = raw.size() - pos;
-            return n < s.size() && s.compare(0, n, raw, pos, n) == 0;
-        };
-        auto trim = [](std::string s) {
-            size_t b = 0, e = s.size();
-            while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n'))
-                ++b;
-            while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' ||
-                             s[e - 1] == '\n'))
-                --e;
-            return s.substr(b, e - b);
-        };
-
-        size_t i = 0;
-        int mode = 0; // 0 = lead/channel header, 1 = reasoning, 2 = content
-        while (i < raw.size())
-        {
-            if (mode == 0)
-            {
-                if (starts(i, start))
-                {
-                    i += start.size();
-                    if (raw.compare(i, 9, "assistant") == 0)
-                        i += 9;
-                    continue;
-                }
-                if (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n')
-                {
-                    ++i;
-                    continue;
-                }
-                if (starts(i, eom) || starts(i, eot))
-                {
-                    i += starts(i, eom) ? eom.size() : eot.size();
-                    continue;
-                }
-                if (starts(i, message))
-                {
-                    i += message.size();
-                    continue;
-                }
-                if (raw.compare(i, 2, "to") == 0 || is_prefix(i, "to="))
-                {
-                    if (is_prefix(i, "to="))
-                        break;
-                    if (starts(i, "to="))
-                    {
-                        const size_t gt = raw.find(message, i + 3);
-                        if (gt == std::string::npos)
-                        {
-                            if (raw.size() - i <= 256)
-                                break;
-                            mode = 2;
-                            continue;
-                        }
-                        const std::string recipient = trim(raw.substr(i + 3, gt - i - 3));
-                        i = gt + message.size();
-                        mode = (recipient == "self") ? 1 : 2;
-                        continue;
-                    }
-                }
-                if (raw[i] == '<' && is_prefix(i, "<|"))
-                    break;
-                if (raw[i] == '<' && starts(i, "<|"))
-                {
-                    const size_t end = raw.find("|>", i + 2);
-                    if (end == std::string::npos)
-                        break;
-                    i = end + 2;
-                    continue;
-                }
-                if (raw[i] == '<')
-                {
-                    bool prefix = false;
-                    for (const auto &m : {start, message, eom, eot})
-                        if (is_prefix(i, m))
-                            prefix = true;
-                    if (prefix)
-                        break;
-                }
-                mode = 2;
-                continue;
-            }
-
-            const size_t lt = raw.find("<|", i);
-            if (lt == std::string::npos)
-            {
-                size_t end = raw.size();
-                if (end > i && raw[end - 1] == '<')
-                    --end;
-                if (end > i)
-                    (mode == 1 ? reasoning : content).append(raw, i, end - i);
-                i = end;
-                break;
-            }
-            if (lt > i)
-                (mode == 1 ? reasoning : content).append(raw, i, lt - i);
-            if (starts(lt, eom))
-            {
-                i = lt + eom.size();
-                mode = 0;
-            }
-            else if (starts(lt, eot))
-            {
-                i = lt + eot.size();
-                mode = 0;
-            }
-            else if (starts(lt, start))
-            {
-                i = lt + start.size();
-                if (raw.compare(i, 9, "assistant") == 0)
-                    i += 9;
-                mode = 0;
-            }
-            else if (starts(lt, message))
-            {
-                i = lt + message.size();
-            }
-            else
-            {
-                const size_t end = raw.find("|>", lt + 2);
-                if (end == std::string::npos)
-                {
-                    i = lt;
-                    break;
-                }
-                i = end + 2;
-            }
-        }
     }
 
     int32_t sample_token(const std::vector<float> &logits, float temperature, float top_p,
@@ -779,6 +626,18 @@ namespace lajilao::server
             const size_t n = std::strlen(lit);
             const size_t rem = s.size() - pos;
             return rem < n && s.compare(pos, rem, lit, rem) == 0;
+        }
+
+        // Length of the trailing suffix that is a proper prefix of `tag`
+        // (used to hold back partial tags while streaming).
+        size_t partial_tag_suffix_len(const std::string &text, const char *tag)
+        {
+            const size_t n = std::strlen(tag);
+            const size_t max_len = std::min(text.size(), n - 1);
+            for (size_t len = max_len; len >= 1; --len)
+                if (text.compare(text.size() - len, len, tag, 0, len) == 0)
+                    return len;
+            return 0;
         }
 
         std::string trim_ws(const std::string &s)
@@ -1038,15 +897,9 @@ namespace lajilao::server
                 content.erase(start, block.size());
             }
             // Hold back a trailing partial opening tag while streaming.
-            const size_t max_len = std::min(content.size(), open.size() - 1);
-            for (size_t len = max_len; len >= 1; --len)
-            {
-                if (content.compare(content.size() - len, len, open, 0, len) == 0)
-                {
-                    content.erase(content.size() - len);
-                    break;
-                }
-            }
+            const size_t hold = partial_tag_suffix_len(content, open.c_str());
+            if (hold)
+                content.erase(content.size() - hold);
         }
     }
 
@@ -1271,6 +1124,14 @@ namespace lajilao::server
         return out;
     }
 
+    void split_muse_channels(const std::string &raw, std::string &reasoning,
+                             std::string &content)
+    {
+        ChatOutput out = parse_chat_output(raw);
+        reasoning = std::move(out.reasoning);
+        content = std::move(out.content);
+    }
+
     namespace
     {
         std::string qwen4_effort_label(int strength)
@@ -1396,14 +1257,7 @@ namespace lajilao::server
 
         size_t qwen4_holdback(const std::string &text, const char *tag)
         {
-            const size_t n = std::strlen(tag);
-            const size_t max_len = std::min(text.size(), n - 1);
-            for (size_t len = max_len; len >= 1; --len)
-            {
-                if (text.compare(text.size() - len, len, tag, 0, len) == 0)
-                    return len;
-            }
-            return 0;
+            return partial_tag_suffix_len(text, tag);
         }
 
         std::vector<ToolCall> parse_qwen4_tool_block(

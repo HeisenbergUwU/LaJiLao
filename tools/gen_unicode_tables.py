@@ -124,7 +124,7 @@ def main() -> None:
     }
 } // namespace lajilao::detail
 """)
-    path = "src/core/tokenizer_unicode_tables.hpp"
+    path = "include/lajilao/core/tokenizer_unicode_tables.hpp"
     with open(path, "w", encoding="utf-8") as f:
         f.write("".join(out))
     print(f"wrote {path}: {len(ranges)} ranges, Unicode {unicodedata.unidata_version}")

@@ -1,7 +1,7 @@
 #pragma once
 
 // Per-device scratch buffers shared by the Qwen4 decode/prefill forward stages.
-#include "qwen4_internal.hpp"
+#include "lajilao/models/qwen4/qwen4_internal.hpp"
 #include "lajilao/core/device.hpp"
 
 #include <cstddef>

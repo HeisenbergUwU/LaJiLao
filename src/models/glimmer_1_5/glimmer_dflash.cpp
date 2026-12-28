@@ -4,7 +4,7 @@
 // 优化版 DFlash2 草稿模型加载与前向实现（GGUF/GGML 兼容）。
 // DFlash2 drafter loading and forward implementation for the optimized model
 // (GGUF/GGML-compatible).
-#include "glimmer_internal.hpp"
+#include "lajilao/models/glimmer_1_5/glimmer_internal.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -305,32 +305,7 @@ namespace dflash2
 
         void upload_chunked(void *dst, const uint8_t *src, size_t bytes, const char *what)
         {
-            if (bytes == 0)
-                return;
-            constexpr size_t kChunk = 8ull << 20;
-            if (pinned_upload != nullptr && pinned_upload_bytes < std::min(bytes, kChunk))
-            {
-                cudaFreeHost(pinned_upload);
-                pinned_upload = nullptr;
-                pinned_upload_bytes = 0;
-            }
-            if (pinned_upload == nullptr)
-            {
-                DF2_CUDA_CHECK(cudaMallocHost(&pinned_upload, kChunk), "cudaMallocHost", device_id);
-                pinned_upload_bytes = kChunk;
-            }
-            uint8_t *d = static_cast<uint8_t *>(dst);
-            size_t off = 0;
-            while (off < bytes)
-            {
-                const size_t n = std::min(kChunk, bytes - off);
-                std::memcpy(pinned_upload, src + off, n);
-                DF2_CUDA_CHECK(cudaMemcpyAsync(d + off, pinned_upload, n, cudaMemcpyHostToDevice,
-                                               stream),
-                               what, device_id);
-                DF2_CUDA_CHECK(cudaStreamSynchronize(stream), "upload sync", device_id);
-                off += n;
-            }
+            upload_chunked_dev(dst, src, bytes, what, device_id, stream);
         }
 
         void upload_chunked_dev(void *dst, const uint8_t *src, size_t bytes, const char *what,
@@ -848,74 +823,65 @@ namespace dflash2
 
         const gguf::Index &idx = impl_->model_idx->gguf;
         auto load = [&](const std::string &name) { return impl_->load_tensor(idx, name); };
+        auto load_f32 = [&](const std::string &name, std::initializer_list<uint64_t> shape)
+        {
+            validate_f32(*idx.tensor(name), std::vector<uint64_t>(shape));
+            return load(name);
+        };
+        auto load_qmat = [&](const std::string &name, int64_t K, int64_t N)
+        {
+            validate_qmat(*idx.tensor(name), K, N);
+            return load(name);
+        };
         auto load_split = [&](const std::string &name, int K, int N_total, DevTensor &lo,
                               DevTensor &hi)
         {
+            validate_qmat(*idx.tensor(name), K, N_total);
             if (!impl_->layer_peer)
             {
                 lo = impl_->load_tensor(idx, name);
                 return;
             }
-            validate_qmat(*idx.tensor(name), K, N_total);
             const int n_lo = N_total / 2;
             const int n_hi = N_total - n_lo;
             lo = impl_->load_tensor_n_slice(idx, name, 0, n_lo, false);
             hi = impl_->load_tensor_n_slice(idx, name, n_lo, n_hi, true);
         };
 
-        {
-            const gguf::TensorInfo *t = idx.tensor("enc.output_norm.weight");
-            validate_f32(*t, {static_cast<uint64_t>(impl_->hidden)});
-            impl_->enc_output_norm = load("enc.output_norm.weight");
-            validate_qmat(*idx.tensor("fc.weight"), impl_->enc_in, impl_->hidden);
-            impl_->fc = load("fc.weight");
-            validate_f32(*idx.tensor("output_norm.weight"), {static_cast<uint64_t>(impl_->hidden)});
-            impl_->output_norm = load("output_norm.weight");
-            validate_qmat(*idx.tensor("selector_hidden.weight"), impl_->hidden, impl_->rank);
-            impl_->selector_hidden = load("selector_hidden.weight");
-            validate_qmat(*idx.tensor("selector_predecessor.weight"), impl_->rank, cfg.vocab_size);
-            impl_->selector_pred = load("selector_predecessor.weight");
-            validate_qmat(*idx.tensor("selector_successor.weight"), impl_->rank, cfg.vocab_size);
-            impl_->selector_succ = load("selector_successor.weight");
-        }
+        const uint64_t H64 = static_cast<uint64_t>(impl_->hidden);
+        impl_->enc_output_norm = load_f32("enc.output_norm.weight", {H64});
+        impl_->fc = load_qmat("fc.weight", impl_->enc_in, impl_->hidden);
+        impl_->output_norm = load_f32("output_norm.weight", {H64});
+        impl_->selector_hidden = load_qmat("selector_hidden.weight", impl_->hidden, impl_->rank);
+        impl_->selector_pred =
+            load_qmat("selector_predecessor.weight", impl_->rank, cfg.vocab_size);
+        impl_->selector_succ =
+            load_qmat("selector_successor.weight", impl_->rank, cfg.vocab_size);
 
         impl_->layers.resize(static_cast<size_t>(cfg.n_layers));
         for (int l = 0; l < cfg.n_layers; ++l)
         {
             const std::string p = "blk." + std::to_string(l) + ".";
             Impl::Layer &L = impl_->layers[static_cast<size_t>(l)];
-            const uint64_t H = static_cast<uint64_t>(impl_->hidden);
+            const uint64_t H = H64;
             const uint64_t HD = static_cast<uint64_t>(impl_->hd);
-            validate_f32(*idx.tensor(p + "attn_norm.weight"), {H});
-            L.attn_norm = load(p + "attn_norm.weight");
-            validate_f32(*idx.tensor(p + "attn_conv_base"), {H, 2, 2});
-            L.attn_conv_base = load(p + "attn_conv_base");
-            validate_qmat(*idx.tensor(p + "attn_conv_proj.weight"), impl_->hidden, impl_->projected);
-            L.attn_conv_proj = load(p + "attn_conv_proj.weight");
-            validate_qmat(*idx.tensor(p + "attn_q.weight"), impl_->hidden, impl_->q_dim);
+            L.attn_norm = load_f32(p + "attn_norm.weight", {H});
+            L.attn_conv_base = load_f32(p + "attn_conv_base", {H, 2, 2});
+            L.attn_conv_proj =
+                load_qmat(p + "attn_conv_proj.weight", impl_->hidden, impl_->projected);
             load_split(p + "attn_q.weight", impl_->hidden, impl_->q_dim, L.attn_q, L.attn_q_hi);
-            validate_qmat(*idx.tensor(p + "attn_k.weight"), impl_->hidden, impl_->kv_dim);
             load_split(p + "attn_k.weight", impl_->hidden, impl_->kv_dim, L.attn_k, L.attn_k_hi);
-            validate_qmat(*idx.tensor(p + "attn_v.weight"), impl_->hidden, impl_->kv_dim);
             load_split(p + "attn_v.weight", impl_->hidden, impl_->kv_dim, L.attn_v, L.attn_v_hi);
-            validate_qmat(*idx.tensor(p + "attn_output.weight"), impl_->q_dim, impl_->hidden);
-            L.attn_output = load(p + "attn_output.weight");
-            validate_f32(*idx.tensor(p + "attn_q_norm.weight"), {HD});
-            L.attn_q_norm = load(p + "attn_q_norm.weight");
-            validate_f32(*idx.tensor(p + "attn_k_norm.weight"), {HD});
-            L.attn_k_norm = load(p + "attn_k_norm.weight");
-            validate_f32(*idx.tensor(p + "ffn_norm.weight"), {H});
-            L.ffn_norm = load(p + "ffn_norm.weight");
-            validate_f32(*idx.tensor(p + "ffn_conv_base"), {H, 2, 2});
-            L.ffn_conv_base = load(p + "ffn_conv_base");
-            validate_qmat(*idx.tensor(p + "ffn_conv_proj.weight"), impl_->hidden, impl_->projected);
-            L.ffn_conv_proj = load(p + "ffn_conv_proj.weight");
-            validate_qmat(*idx.tensor(p + "ffn_gate.weight"), impl_->hidden, impl_->ffn);
+            L.attn_output = load_qmat(p + "attn_output.weight", impl_->q_dim, impl_->hidden);
+            L.attn_q_norm = load_f32(p + "attn_q_norm.weight", {HD});
+            L.attn_k_norm = load_f32(p + "attn_k_norm.weight", {HD});
+            L.ffn_norm = load_f32(p + "ffn_norm.weight", {H});
+            L.ffn_conv_base = load_f32(p + "ffn_conv_base", {H, 2, 2});
+            L.ffn_conv_proj =
+                load_qmat(p + "ffn_conv_proj.weight", impl_->hidden, impl_->projected);
             load_split(p + "ffn_gate.weight", impl_->hidden, impl_->ffn, L.ffn_gate,
                        L.ffn_gate_hi);
-            validate_qmat(*idx.tensor(p + "ffn_up.weight"), impl_->hidden, impl_->ffn);
             load_split(p + "ffn_up.weight", impl_->hidden, impl_->ffn, L.ffn_up, L.ffn_up_hi);
-            validate_qmat(*idx.tensor(p + "ffn_down.weight"), impl_->ffn, impl_->hidden);
             load_split(p + "ffn_down.weight", impl_->ffn, impl_->hidden, L.ffn_down,
                        L.ffn_down_hi);
         }

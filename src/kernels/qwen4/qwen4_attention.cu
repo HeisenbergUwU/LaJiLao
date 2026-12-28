@@ -20,31 +20,7 @@ namespace lajilao::models::qwen4::kernels
             const int warp = tid >> 5;
             __shared__ float buf[256];
             __shared__ float red[8];
-            const float qv = qfull[h * 512 + tid];
-            float ss = warp_sum(qv * qv);
-            if (lane == 0)
-                red[warp] = ss;
-            __syncthreads();
-            __shared__ float inv;
-            if (tid == 0)
-            {
-                float t = 0.0f;
-                for (int i = 0; i < 8; ++i)
-                    t += red[i];
-                inv = rsqrtf(t / 256.0f + 1e-6f);
-            }
-            __syncthreads();
-            buf[tid] = qv * inv * q_norm[tid];
-            __syncthreads();
-            if (tid < 32)
-            {
-                const float ang = static_cast<float>(pos) * rope_inv_freq(tid);
-                const float cs = cosf(ang), sn = sinf(ang);
-                const float a = buf[tid], b = buf[tid + 32];
-                buf[tid] = a * cs - b * sn;
-                buf[tid + 32] = a * sn + b * cs;
-            }
-            __syncthreads();
+            qsa_norm_rope_256(qfull + h * 512, q_norm, pos, buf, red, tid, lane, warp);
             q_out[h * 256 + tid] = buf[tid];
             const float g = qfull[h * 512 + 256 + tid];
             gate_sig_out[h * 256 + tid] = sigmoidf_dev(g);
@@ -63,31 +39,7 @@ namespace lajilao::models::qwen4::kernels
             const int warp = tid >> 5;
             __shared__ float buf[256];
             __shared__ float red[8];
-            const float kvv = k[kv * 256 + tid];
-            float ss = warp_sum(kvv * kvv);
-            if (lane == 0)
-                red[warp] = ss;
-            __syncthreads();
-            __shared__ float inv;
-            if (tid == 0)
-            {
-                float t = 0.0f;
-                for (int i = 0; i < 8; ++i)
-                    t += red[i];
-                inv = rsqrtf(t / 256.0f + 1e-6f);
-            }
-            __syncthreads();
-            buf[tid] = kvv * inv * k_norm[tid];
-            __syncthreads();
-            if (tid < 32)
-            {
-                const float ang = static_cast<float>(pos) * rope_inv_freq(tid);
-                const float cs = cosf(ang), sn = sinf(ang);
-                const float a = buf[tid], b = buf[tid + 32];
-                buf[tid] = a * cs - b * sn;
-                buf[tid + 32] = a * sn + b * cs;
-            }
-            __syncthreads();
+            qsa_norm_rope_256(k + kv * 256, k_norm, pos, buf, red, tid, lane, warp);
             const size_t base = static_cast<size_t>(kv) * context * 256u +
                                 static_cast<size_t>(pos) * 256u;
             const size_t off = base + static_cast<size_t>(tid & 31) * 8u +
@@ -126,24 +78,7 @@ namespace lajilao::models::qwen4::kernels
             {
                 const size_t off = kvbase + static_cast<size_t>(t) * 256u +
                                    static_cast<size_t>(lane) * 8u;
-                const uint4 kv = *reinterpret_cast<const uint4 *>(ck + off);
-                const uint4 vv = *reinterpret_cast<const uint4 *>(cv + off);
-                float prod = 0.0f;
-#pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    prod = fmaf(qv[j], half_word(kv, j), prod);
-#pragma unroll
-                for (int off = 16; off > 0; off >>= 1)
-                    prod += __shfl_xor_sync(0xffffffffu, prod, off);
-                prod *= 0.0625f; // 1/sqrt(256)
-                const float m_new = fmaxf(m, prod);
-                const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - m_new);
-                const float p = __expf(prod - m_new);
-                l = l * alpha + p;
-#pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    acc[j] = fmaf(acc[j], alpha, p * half_word(vv, j));
-                m = m_new;
+                qsa_attn8_step(qv, ck, cv, off, m, l, acc);
             }
             const float inv_l = 1.0f / l;
 #pragma unroll
@@ -188,24 +123,7 @@ namespace lajilao::models::qwen4::kernels
                 const int cell = (ids == nullptr) ? s : ids[s];
                 const size_t off = static_cast<size_t>(cell) * 256u +
                                    static_cast<size_t>(lane) * 8u;
-                const uint4 kv = *reinterpret_cast<const uint4 *>(ck + off);
-                const uint4 vv = *reinterpret_cast<const uint4 *>(cv + off);
-                float prod = 0.0f;
-#pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    prod = fmaf(qv[j], half_word(kv, j), prod);
-#pragma unroll
-                for (int r = 16; r > 0; r >>= 1)
-                    prod += __shfl_xor_sync(0xffffffffu, prod, r);
-                prod *= 0.0625f;
-                const float m_new = fmaxf(m, prod);
-                const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - m_new);
-                const float p = __expf(prod - m_new);
-                l = l * alpha + p;
-#pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    acc[j] = fmaf(acc[j], alpha, p * half_word(vv, j));
-                m = m_new;
+                qsa_attn8_step(qv, ck, cv, off, m, l, acc);
             }
             __shared__ float s_acc[2][8][8][32];
             __shared__ float s_m[2][8];
@@ -309,27 +227,8 @@ namespace lajilao::models::qwen4::kernels
             __syncthreads();
             if (warp == 0)
             {
-                float GM = -INFINITY;
-#pragma unroll
-                for (int w = 0; w < 16; ++w)
-                    if (s_l[w] > 0.0f && s_m[w] > GM)
-                        GM = s_m[w];
-                float GL = 0.0f;
-                float gacc[8];
-#pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    gacc[j] = 0.0f;
-#pragma unroll
-                for (int w = 0; w < 16; ++w)
-                {
-                    if (s_l[w] <= 0.0f)
-                        continue;
-                    const float ww = __expf(s_m[w] - GM);
-                    GL += ww * s_l[w];
-#pragma unroll
-                    for (int j = 0; j < 8; ++j)
-                        gacc[j] += ww * s_acc[w][j][lane];
-                }
+                float GM, GL, gacc[8];
+                qsa_merge_warp_partials<16>(s_acc, s_m, s_l, lane, GM, GL, gacc);
                 const float inv = 1.0f / GL;
 #pragma unroll
                 for (int j = 0; j < 8; ++j)
@@ -393,27 +292,8 @@ namespace lajilao::models::qwen4::kernels
             __syncthreads();
             if (warp == 0)
             {
-                float GM = -INFINITY;
-#pragma unroll
-                for (int w = 0; w < 8; ++w)
-                    if (s_l[w] > 0.0f && s_m[w] > GM)
-                        GM = s_m[w];
-                float GL = 0.0f;
-                float gacc[8];
-#pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    gacc[j] = 0.0f;
-#pragma unroll
-                for (int w = 0; w < 8; ++w)
-                {
-                    if (s_l[w] <= 0.0f)
-                        continue;
-                    const float ww = __expf(s_m[w] - GM);
-                    GL += ww * s_l[w];
-#pragma unroll
-                    for (int j = 0; j < 8; ++j)
-                        gacc[j] += ww * s_acc[w][j][lane];
-                }
+                float GM, GL, gacc[8];
+                qsa_merge_warp_partials<8>(s_acc, s_m, s_l, lane, GM, GL, gacc);
                 float *pb = partials + static_cast<size_t>(block) * 258u;
                 if (lane == 0)
                 {
@@ -593,24 +473,7 @@ namespace lajilao::models::qwen4::kernels
                 const int cell = idrow[s];
                 const size_t off = static_cast<size_t>(cell) * 256u +
                                    static_cast<size_t>(lane) * 8u;
-                const uint4 kv = *reinterpret_cast<const uint4 *>(ck + off);
-                const uint4 vv = *reinterpret_cast<const uint4 *>(cv + off);
-                float prod = 0.0f;
-#pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    prod = fmaf(qv[j], half_word(kv, j), prod);
-#pragma unroll
-                for (int r = 16; r > 0; r >>= 1)
-                    prod += __shfl_xor_sync(0xffffffffu, prod, r);
-                prod *= 0.0625f;
-                const float m_new = fmaxf(m, prod);
-                const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - m_new);
-                const float p = __expf(prod - m_new);
-                l = l * alpha + p;
-#pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    acc[j] = fmaf(acc[j], alpha, p * half_word(vv, j));
-                m = m_new;
+                qsa_attn8_step(qv, ck, cv, off, m, l, acc);
             }
             float *pb = part + static_cast<size_t>((t * kDecodeAttnSplitBatch + z) * 8 + h) * 258u;
             if (lane == 0)
@@ -869,31 +732,7 @@ namespace lajilao::models::qwen4::kernels
             float *gs = gate_sig_out + static_cast<size_t>(t) * 2048u;
             __shared__ float buf[256];
             __shared__ float red[8];
-            const float qv = qf[h * 512 + tid];
-            float ss = warp_sum(qv * qv);
-            if (lane == 0)
-                red[warp] = ss;
-            __syncthreads();
-            __shared__ float inv;
-            if (tid == 0)
-            {
-                float tsum = 0.0f;
-                for (int i = 0; i < 8; ++i)
-                    tsum += red[i];
-                inv = rsqrtf(tsum / 256.0f + 1e-6f);
-            }
-            __syncthreads();
-            buf[tid] = qv * inv * q_norm[tid];
-            __syncthreads();
-            if (tid < 32)
-            {
-                const float ang = static_cast<float>(pos) * rope_inv_freq(tid);
-                const float cs = cosf(ang), sn = sinf(ang);
-                const float a = buf[tid], b = buf[tid + 32];
-                buf[tid] = a * cs - b * sn;
-                buf[tid + 32] = a * sn + b * cs;
-            }
-            __syncthreads();
+            qsa_norm_rope_256(qf + h * 512, q_norm, pos, buf, red, tid, lane, warp);
             qo[h * 256 + tid] = buf[tid];
             gs[h * 256 + tid] = sigmoidf_dev(qf[h * 512 + 256 + tid]);
         }
@@ -914,31 +753,7 @@ namespace lajilao::models::qwen4::kernels
             const float *v = qf + 4352;
             __shared__ float buf[256];
             __shared__ float red[8];
-            const float kvv = k[tid];
-            float ss = warp_sum(kvv * kvv);
-            if (lane == 0)
-                red[warp] = ss;
-            __syncthreads();
-            __shared__ float inv;
-            if (tid == 0)
-            {
-                float sum = 0.0f;
-                for (int i = 0; i < 8; ++i)
-                    sum += red[i];
-                inv = rsqrtf(sum / 256.0f + 1e-6f);
-            }
-            __syncthreads();
-            buf[tid] = kvv * inv * k_norm[tid];
-            __syncthreads();
-            if (tid < 32)
-            {
-                const float ang = static_cast<float>(pos) * rope_inv_freq(tid);
-                const float cs = cosf(ang), sn = sinf(ang);
-                const float a = buf[tid], b = buf[tid + 32];
-                buf[tid] = a * cs - b * sn;
-                buf[tid + 32] = a * sn + b * cs;
-            }
-            __syncthreads();
+            qsa_norm_rope_256(k, k_norm, pos, buf, red, tid, lane, warp);
             const size_t off = static_cast<size_t>(pos) * 256u +
                                static_cast<size_t>(tid & 31) * 8u +
                                static_cast<size_t>(tid >> 5);
@@ -977,24 +792,7 @@ namespace lajilao::models::qwen4::kernels
             {
                 const size_t off = static_cast<size_t>(s) * 256u +
                                    static_cast<size_t>(lane) * 8u;
-                const uint4 kv = *reinterpret_cast<const uint4 *>(ck + off);
-                const uint4 vv = *reinterpret_cast<const uint4 *>(cv + off);
-                float prod = 0.0f;
-#pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    prod = fmaf(qv[j], half_word(kv, j), prod);
-#pragma unroll
-                for (int r = 16; r > 0; r >>= 1)
-                    prod += __shfl_xor_sync(0xffffffffu, prod, r);
-                prod *= 0.0625f;
-                const float m_new = fmaxf(m, prod);
-                const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - m_new);
-                const float p = __expf(prod - m_new);
-                l = l * alpha + p;
-#pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    acc[j] = fmaf(acc[j], alpha, p * half_word(vv, j));
-                m = m_new;
+                qsa_attn8_step(qv, ck, cv, off, m, l, acc);
             }
             const float inv_l = 1.0f / l;
 #pragma unroll

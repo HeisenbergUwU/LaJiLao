@@ -1,8 +1,8 @@
 // Shared Turing sm_75 helpers for Qwen4 kernels. No cp.async/TMA/BF16 math/TF32/FP8.
 #pragma once
 
-#include "qwen4_internal.hpp"
-#include "glimmer_internal.hpp"
+#include "lajilao/models/qwen4/qwen4_internal.hpp"
+#include "lajilao/models/glimmer_1_5/glimmer_internal.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -86,6 +86,38 @@ __device__ __forceinline__ uint32_t load_u32_unaligned2(const uint8_t *p)
     const uint32_t lo = *reinterpret_cast<const uint16_t *>(p);
     const uint32_t hi = *reinterpret_cast<const uint16_t *>(p + 2);
     return lo | (hi << 16);
+}
+
+__device__ __forceinline__ int dp4a_u4(const uint4 &w, const uint4 &a, int acc)
+{
+    acc = __dp4a(static_cast<int>(w.x), static_cast<int>(a.x), acc);
+    acc = __dp4a(static_cast<int>(w.y), static_cast<int>(a.y), acc);
+    acc = __dp4a(static_cast<int>(w.z), static_cast<int>(a.z), acc);
+    return __dp4a(static_cast<int>(w.w), static_cast<int>(a.w), acc);
+}
+
+__device__ __forceinline__ int dp4a_pair(const uint4 &w0, const uint4 &w1, const uint4 &a0,
+                                         const uint4 &a1, int acc = 0)
+{
+    return dp4a_u4(w1, a1, dp4a_u4(w0, a0, acc));
+}
+
+__device__ __forceinline__ int dp4a_abs_pair(const uint4 &a0, const uint4 &a1)
+{
+    const uint4 ones = make_uint4(0x01010101u, 0x01010101u, 0x01010101u, 0x01010101u);
+    return dp4a_pair(ones, ones, a0, a1);
+}
+
+// Decode the Q4_K 6-bit scale/min pair for sub-block `sb` from a block header.
+__device__ __forceinline__ void q4k_decode_scales(const uint4 &header, int sb, unsigned &sc,
+                                                  unsigned &mn)
+{
+    const int shift = 8 * (sb & 3);
+    const unsigned a = header.y >> shift;
+    const unsigned b = header.z >> shift;
+    const unsigned c = header.w >> shift;
+    sc = (sb < 4) ? (a & 63u) : ((c & 15u) | ((a & 192u) >> 2));
+    mn = (sb < 4) ? (b & 63u) : (((c >> 4) & 15u) | ((b & 192u) >> 2));
 }
 
 __device__ __forceinline__ float warp_sum(float v)
@@ -249,13 +281,9 @@ __device__ __forceinline__ Q4KBlockDot q4k_block_dot_direct(const uint8_t *blk, 
                                                             const int8_t *act, float d8)
 {
     const uint4 header = __ldg(reinterpret_cast<const uint4 *>(blk));
-    const int shift = 8 * (sb & 3);
     const unsigned dm = header.x;
-    const unsigned a = header.y >> shift;
-    const unsigned b = header.z >> shift;
-    const unsigned c = header.w >> shift;
-    const unsigned sc = (sb < 4) ? (a & 63u) : ((c & 15u) | ((a & 192u) >> 2));
-    const unsigned mn = (sb < 4) ? (b & 63u) : (((c >> 4) & 15u) | ((b & 192u) >> 2));
+    unsigned sc, mn;
+    q4k_decode_scales(header, sb, sc, mn);
     const float d_w = half_bits_to_float(static_cast<uint16_t>(dm & 0xffffu));
     const float dmin = half_bits_to_float(static_cast<uint16_t>(dm >> 16));
     const uint4 qpacked = __ldg(reinterpret_cast<const uint4 *>(blk) + 1 + sb);

@@ -1,6 +1,6 @@
 // Main CLI dispatcher: Qwen4 is the default backend.
 // Dependency: main_cli -> run_qwen4_cli (default) / run_glimmer_cli (explicit).
-#include "cli_backends.hpp"
+#include "lajilao/app/cli_backends.hpp"
 
 #include <iostream>
 #include <string>

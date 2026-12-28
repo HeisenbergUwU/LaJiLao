@@ -42,6 +42,33 @@ namespace lajilao::server
                     ": chat_template_codec must be 'auto', 'qwen4' or 'glimmer'");
         }
 
+        std::string optional_string(const nlohmann::ordered_json &entry, const std::string &name,
+                                    const char *key, const std::string &fallback)
+        {
+            if (!entry.contains(key))
+                return fallback;
+            const auto &value = entry.at(key);
+            if (!value.is_string())
+                throw std::invalid_argument("model '" + name + "': '" + key +
+                                            "' must be a string");
+            return value.get<std::string>();
+        }
+
+        std::string optional_nullable_string(const nlohmann::ordered_json &entry,
+                                             const std::string &name, const char *key,
+                                             const std::string &fallback)
+        {
+            if (!entry.contains(key))
+                return fallback;
+            const auto &value = entry.at(key);
+            if (value.is_null())
+                return {};
+            if (value.is_string())
+                return value.get<std::string>();
+            throw std::invalid_argument("model '" + name + "': '" + key +
+                                        "' must be a string or null");
+        }
+
         void validate_fallbacks(const std::vector<int> &gpus, int context)
         {
             if (gpus.empty() || gpus.size() > 2)
@@ -139,62 +166,15 @@ namespace lajilao::server
             {
                 spec.context = fallback_context;
             }
-            if (entry.contains("dflash"))
-            {
-                const auto &value = entry.at("dflash");
-                if (value.is_null())
-                    spec.dflash.clear();
-                else if (value.is_string())
-                    spec.dflash = value.get<std::string>();
-                else
-                    throw std::invalid_argument("model '" + name +
-                                                "': 'dflash' must be a string or null");
-            }
-            else
-            {
-                spec.dflash = fallback_dflash;
-            }
+            spec.dflash = optional_nullable_string(entry, name, "dflash", fallback_dflash);
+            spec.backend = optional_string(entry, name, "backend", fallback_backend);
             if (entry.contains("backend"))
-            {
-                const auto &value = entry.at("backend");
-                if (!value.is_string())
-                    throw std::invalid_argument("model '" + name + "': 'backend' must be a string");
-                spec.backend = value.get<std::string>();
                 validate_backend(spec.backend, "model '" + name + "'");
-            }
-            else
-            {
-                spec.backend = fallback_backend;
-            }
-            if (entry.contains("ple"))
-            {
-                const auto &value = entry.at("ple");
-                if (value.is_null())
-                    spec.ple.clear();
-                else if (value.is_string())
-                    spec.ple = value.get<std::string>();
-                else
-                    throw std::invalid_argument("model '" + name +
-                                                "': 'ple' must be a string or null");
-            }
-            else
-            {
-                spec.ple = fallback_ple;
-            }
+            spec.ple = optional_nullable_string(entry, name, "ple", fallback_ple);
+            spec.chat_template_codec = optional_string(entry, name, "chat_template_codec",
+                                                       fallback_chat_template_codec);
             if (entry.contains("chat_template_codec"))
-            {
-                const auto &value = entry.at("chat_template_codec");
-                if (!value.is_string())
-                    throw std::invalid_argument(
-                        "model '" + name + "': 'chat_template_codec' must be a string");
-                spec.chat_template_codec = value.get<std::string>();
-                validate_chat_template_codec(spec.chat_template_codec,
-                                             "model '" + name + "'");
-            }
-            else
-            {
-                spec.chat_template_codec = fallback_chat_template_codec;
-            }
+                validate_chat_template_codec(spec.chat_template_codec, "model '" + name + "'");
             if (entry.contains("spec"))
             {
                 if (!is_integer(entry.at("spec")) || entry.at("spec").get<int>() < 1 ||

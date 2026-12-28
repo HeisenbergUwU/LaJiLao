@@ -36,17 +36,13 @@ namespace lajilao::models::qwen4::kernels
                                                       const int *act)
         {
             (void)first;
-            const int shift = 8 * (sb & 3);
             const int nib = (sb & 1) ? 4 : 0;
             if constexpr (QT == 12)
             {
                 const uint4 header = __ldg(w);
                 const unsigned dm = header.x;
-                const unsigned a = header.y >> shift;
-                const unsigned b = header.z >> shift;
-                const unsigned c = header.w >> shift;
-                const unsigned sc = (sb < 4) ? (a & 63u) : ((c & 15u) | ((a & 192u) >> 2));
-                const unsigned mn = (sb < 4) ? (b & 63u) : (((c >> 4) & 15u) | ((b & 192u) >> 2));
+                unsigned sc, mn;
+                q4k_decode_scales(header, sb, sc, mn);
                 const float d_w = half_bits_to_float(static_cast<uint16_t>(dm & 0xffffu));
                 const float dmin = half_bits_to_float(static_cast<uint16_t>(dm >> 16));
                 const int g = sb >> 1;
@@ -77,11 +73,8 @@ namespace lajilao::models::qwen4::kernels
                 const uint4 qh0 = __ldg(w + 1);
                 const uint4 qh1 = __ldg(w + 2);
                 const unsigned dm = header.x;
-                const unsigned a = header.y >> shift;
-                const unsigned b = header.z >> shift;
-                const unsigned c = header.w >> shift;
-                const unsigned sc = (sb < 4) ? (a & 63u) : ((c & 15u) | ((a & 192u) >> 2));
-                const unsigned mn = (sb < 4) ? (b & 63u) : (((c >> 4) & 15u) | ((b & 192u) >> 2));
+                unsigned sc, mn;
+                q4k_decode_scales(header, sb, sc, mn);
                 const float d_w = half_bits_to_float(static_cast<uint16_t>(dm & 0xffffu));
                 const float dmin = half_bits_to_float(static_cast<uint16_t>(dm >> 16));
                 const int g = sb >> 1;
@@ -113,7 +106,6 @@ namespace lajilao::models::qwen4::kernels
                                                           const int *act, float &out_g,
                                                           float &out_u)
         {
-            const int shift = 8 * (sb & 3);
             const int nib = (sb & 1) ? 4 : 0;
             const unsigned ds = static_cast<unsigned>(act[0]);
             const float d8 = half_bits_to_float(static_cast<uint16_t>(ds & 0xffffu));
@@ -146,17 +138,9 @@ namespace lajilao::models::qwen4::kernels
                     dg = __dp4a(static_cast<int>(qg), av[i], dg);
                     du = __dp4a(static_cast<int>(qu), av[i], du);
                 }
-                auto scales = [&](const uint4 &h, unsigned &sc, unsigned &mn)
-                {
-                    const unsigned a = h.y >> shift;
-                    const unsigned b = h.z >> shift;
-                    const unsigned c = h.w >> shift;
-                    sc = (sb < 4) ? (a & 63u) : ((c & 15u) | ((a & 192u) >> 2));
-                    mn = (sb < 4) ? (b & 63u) : (((c >> 4) & 15u) | ((b & 192u) >> 2));
-                };
                 unsigned gsc, gmn, usc, umn;
-                scales(hg, gsc, gmn);
-                scales(hu, usc, umn);
+                q4k_decode_scales(hg, sb, gsc, gmn);
+                q4k_decode_scales(hu, sb, usc, umn);
                 const float gdw = half_bits_to_float(static_cast<uint16_t>(hg.x & 0xffffu));
                 const float gdmin = half_bits_to_float(static_cast<uint16_t>(hg.x >> 16));
                 const float udw = half_bits_to_float(static_cast<uint16_t>(hu.x & 0xffffu));
@@ -198,17 +182,9 @@ namespace lajilao::models::qwen4::kernels
                     dg = __dp4a(static_cast<int>(qg), av[i], dg);
                     du = __dp4a(static_cast<int>(qu), av[i], du);
                 }
-                auto scales = [&](const uint4 &h, unsigned &sc, unsigned &mn)
-                {
-                    const unsigned a = h.y >> shift;
-                    const unsigned b = h.z >> shift;
-                    const unsigned c = h.w >> shift;
-                    sc = (sb < 4) ? (a & 63u) : ((c & 15u) | ((a & 192u) >> 2));
-                    mn = (sb < 4) ? (b & 63u) : (((c >> 4) & 15u) | ((b & 192u) >> 2));
-                };
                 unsigned gsc, gmn, usc, umn;
-                scales(hg, gsc, gmn);
-                scales(hu, usc, umn);
+                q4k_decode_scales(hg, sb, gsc, gmn);
+                q4k_decode_scales(hu, sb, usc, umn);
                 const float gdw = half_bits_to_float(static_cast<uint16_t>(hg.x & 0xffffu));
                 const float gdmin = half_bits_to_float(static_cast<uint16_t>(hg.x >> 16));
                 const float udw = half_bits_to_float(static_cast<uint16_t>(hu.x & 0xffffu));

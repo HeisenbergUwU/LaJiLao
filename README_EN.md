@@ -74,6 +74,16 @@ Recommended downloads: base [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwe
 
 > The `pp10000 t/s` column is inflated for Qwen4 by the first SSE empty-delta `ttfr`; real prefill is based on `e2e_ttft`; `tg512` reference **206.66 tok/s**; fixed 10000-token model-only prefill ≈ **4073 tok/s**.
 
+### Fixed-prompt regression benchmark (2026-12-28)
+
+2×RTX2080Ti 22G, `sm_75`, 280W; fixed 3000-token prompt (`760,6511,314,9338,369` × 600) + 64-token decode with `--no-ple-preload --quiet --benchmark --spec 0 --no-lookup`:
+
+| Run | Prefill | Decode |
+|---|---:|---:|
+| 1 | 0.599 s / 5006.8 tok/s | 0.298 s / 211.3 tok/s |
+| 2 | 0.586 s / 5123.7 tok/s | 0.298 s / 211.7 tok/s |
+| 3 | 0.592 s / 5070.3 tok/s | 0.298 s / 211.1 tok/s |
+
 ### Implementation & limitations
 
 - Dual-GPU TP: GDN/QSA head split, intra-expert F/2 MoE split, half-vocab LM head; fused HC update/read, router, GDN conv/prepare and P2P double-buffered allreduce.

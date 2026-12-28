@@ -8,10 +8,10 @@
 //   norm/PLE -> HC read -> GDN/QSA mixer -> HC allreduce update -> HC read ->
 //   router/shared/MoE -> HC update -> LM head.
 #include "lajilao/models/qwen4/qwen4.hpp"
-#include "qwen4_forward_ops.hpp"
-#include "qwen4_internal.hpp"
-#include "qwen4_mtp.hpp"
-#include "qwen4_workspace.hpp"
+#include "lajilao/models/qwen4/qwen4_forward_ops.hpp"
+#include "lajilao/models/qwen4/qwen4_internal.hpp"
+#include "lajilao/models/qwen4/qwen4_mtp.hpp"
+#include "lajilao/models/qwen4/qwen4_workspace.hpp"
 
 #include "lajilao/core/device.hpp"
 #include "lajilao/core/gguf.hpp"
@@ -227,6 +227,64 @@ namespace lajilao::models::qwen4
                 fail(std::string("tensor '") + t->name + "' has GGUF type " +
                      std::to_string(t->type) + ", expected " + std::to_string(type) + " (" + what +
                      ")");
+        }
+
+        // Per-layer tensor suffixes shared by the layer-split and TP loaders.
+        std::vector<std::string> layer_tensor_suffixes(int l, bool full)
+        {
+            std::vector<std::string> names;
+            auto add = [&](const char *s) { names.emplace_back(s); };
+            add("hc_attn_down.weight");
+            add("hc_attn_inject.weight");
+            add("hc_attn_up.weight");
+            add("hc_attn_norm.weight");
+            add("hc_ffn_down.weight");
+            add("hc_ffn_inject.weight");
+            add("hc_ffn_up.weight");
+            add("hc_ffn_norm.weight");
+            if (!full)
+            {
+                add("attn_qkv.weight");
+                add("attn_gate.weight");
+                add("ssm_beta.weight");
+                add("ssm_alpha.weight");
+                add("ssm_out.weight");
+                add("ssm_conv1d.weight");
+                add("ssm_a");
+                add("ssm_dt.bias");
+                add("ssm_norm.weight");
+            }
+            else
+            {
+                add("attn_q.weight");
+                add("attn_k.weight");
+                add("attn_v.weight");
+                add("attn_output.weight");
+                add("attn_q_norm.weight");
+                add("attn_k_norm.weight");
+                add("indexer.q_proj.weight");
+                add("indexer.k_proj.weight");
+                add("indexer.q_norm.weight");
+                add("indexer.k_norm.weight");
+            }
+            add("ffn_gate_inp.weight");
+            add("ffn_gate_inp_shexp.weight");
+            add("ffn_gate_shexp.weight");
+            add("ffn_up_shexp.weight");
+            add("ffn_down_shexp.weight");
+            add("ffn_gate_exps.weight");
+            add("ffn_up_exps.weight");
+            add("ffn_down_exps.weight");
+            if (l == kPleLayer)
+            {
+                add("ple_key.weight");
+                add("ple_value.weight");
+                add("ple_conv1d.weight");
+                add("ple_norm_key.weight");
+                add("ple_norm_query.weight");
+                add("ple_norm_conv.weight");
+            }
+            return names;
         }
 
     } // namespace
@@ -480,6 +538,78 @@ namespace lajilao::models::qwen4
             }
         }
 
+        void load_ple_metadata(const gguf::ModelIndex &idx)
+        {
+            const auto mult = need_list_i64(idx, "qwen4exp.ple.layer_multipliers");
+            const auto head_off = need_list_i64(idx, "qwen4exp.ple.head_offsets");
+            const auto head_vocab = need_list_i64(idx, "qwen4exp.ple.head_vocab_sizes");
+            if (mult.size() < 3 || head_off.size() < kPleHeads || head_vocab.size() < kPleHeads)
+                fail("bad PLE metadata arrays");
+            for (int i = 0; i < 3; ++i)
+                ple_mult[i] = mult[i];
+            for (int i = 0; i < kPleHeads; ++i)
+            {
+                ple_head_off[i] = head_off[i];
+                ple_head_vocab[i] = head_vocab[i];
+            }
+        }
+
+        void load_embed_table(const gguf::ModelIndex &idx, const MappedFile &file,
+                              bool check_shape)
+        {
+            // Keep token embedding table in a host copy so the model mapping can be closed.
+            const gguf::Tensor *te = idx.tensor("token_embd.weight");
+            if (!te)
+                fail("missing token_embd.weight");
+            require_type(te, 20, "IQ4_NL");
+            if (check_shape &&
+                (te->dims.size() != 2 || te->dims[0] != kHidden || te->dims[1] != kVocab))
+                fail("unexpected token_embd shape");
+            embed_row_bytes = static_cast<size_t>(kHidden / 32) * 18u;
+            embed_table.resize(static_cast<size_t>(te->num_bytes));
+            std::memcpy(embed_table.data(), file.data() + idx.payload_offset + te->offset,
+                        static_cast<size_t>(te->num_bytes));
+        }
+
+        void load_ple_table()
+        {
+            ple_file = std::make_unique<MappedFile>(opt.ple_path);
+            const gguf::ModelIndex pidx =
+                gguf::load_gguf_index(ple_file->data(), ple_file->size(), opt.ple_path);
+            const gguf::Tensor *pt = pidx.tensor("per_layer_token_embd.weight");
+            if (!pt)
+                fail("PLE shard has no per_layer_token_embd.weight");
+            require_type(pt, 20, "IQ4_NL");
+            if (pt->dims.size() != 2 || pt->dims[0] != kPleHeadDim)
+                fail("unexpected PLE table shape");
+            ple_rows = pt->dims[1];
+            ple_row_bytes = static_cast<size_t>(kPleHeadDim / 32) * 18u;
+            ple_table = ple_file->data() + pidx.payload_offset + pt->offset;
+            ple_table_bytes = static_cast<size_t>(pt->num_bytes);
+            for (int h = 0; h < kPleHeads; ++h)
+            {
+                const uint64_t need = static_cast<uint64_t>(ple_head_off[h]) +
+                                      static_cast<uint64_t>(ple_head_vocab[h]);
+                if (need > ple_rows)
+                    fail("PLE head ranges exceed table rows");
+            }
+            if (!opt.preload_ple)
+                return;
+            const auto p0 = std::chrono::steady_clock::now();
+            (void)madvise(const_cast<uint8_t *>(ple_table), ple_table_bytes, MADV_WILLNEED);
+            volatile uint8_t sink = 0;
+            for (size_t off = 0; off < ple_table_bytes; off += 4096u)
+                sink ^= ple_table[off];
+            (void)sink;
+            if (opt.verbose)
+            {
+                const double sec =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - p0).count();
+                std::cerr << "Qwen4: PLE table preloaded (" << ple_table_bytes / (1u << 20)
+                          << " MiB) in " << sec << " s\n";
+            }
+        }
+
         void load()
         {
             auto t0 = std::chrono::steady_clock::now();
@@ -501,37 +631,11 @@ namespace lajilao::models::qwen4
                 fail("unexpected hyper-connection geometry");
             eps = need_f32(idx, "qwen4exp.attention.layer_norm_rms_epsilon");
 
-            const auto mult = need_list_i64(idx, "qwen4exp.ple.layer_multipliers");
-            const auto head_off = need_list_i64(idx, "qwen4exp.ple.head_offsets");
-            const auto head_vocab = need_list_i64(idx, "qwen4exp.ple.head_vocab_sizes");
-            if (mult.size() < 3 || head_off.size() < kPleHeads || head_vocab.size() < kPleHeads)
-                fail("bad PLE metadata arrays");
-            for (int i = 0; i < 3; ++i)
-                ple_mult[i] = mult[i];
-            for (int i = 0; i < kPleHeads; ++i)
-            {
-                ple_head_off[i] = head_off[i];
-                ple_head_vocab[i] = head_vocab[i];
-            }
-
+            load_ple_metadata(idx);
             const auto rec = need_list_i64(idx, "qwen4exp.attention.recurrent_layers");
             if (static_cast<int>(rec.size()) < kLayers)
                 fail("recurrent_layers length mismatch");
-
-            // Keep token embedding table in a host copy so the model mapping can be closed.
-            {
-                const gguf::Tensor *te = idx.tensor("token_embd.weight");
-                if (!te)
-                    fail("missing token_embd.weight");
-                require_type(te, 20, "IQ4_NL");
-                if (te->dims.size() != 2 || te->dims[0] != kHidden || te->dims[1] != kVocab)
-                    fail("unexpected token_embd shape");
-                embed_row_bytes = static_cast<size_t>(kHidden / 32) * 18u;
-                embed_table.resize(static_cast<size_t>(te->num_bytes));
-                std::memcpy(embed_table.data(),
-                            model_file.data() + idx.payload_offset + te->offset,
-                            static_cast<size_t>(te->num_bytes));
-            }
+            load_embed_table(idx, model_file, true);
 
             layers.resize(kLayers);
             states.resize(kLayers);
@@ -539,59 +643,10 @@ namespace lajilao::models::qwen4
             {
                 const bool full = rec[l] == 0;
                 const int dev = layer_device[l];
-                std::vector<std::string> names;
-                auto add = [&](const std::string &s) { names.push_back(s); };
                 const std::string p = "blk." + std::to_string(l) + ".";
-                add(p + "hc_attn_down.weight");
-                add(p + "hc_attn_inject.weight");
-                add(p + "hc_attn_up.weight");
-                add(p + "hc_attn_norm.weight");
-                add(p + "hc_ffn_down.weight");
-                add(p + "hc_ffn_inject.weight");
-                add(p + "hc_ffn_up.weight");
-                add(p + "hc_ffn_norm.weight");
-                if (!full)
-                {
-                    add(p + "attn_qkv.weight");
-                    add(p + "attn_gate.weight");
-                    add(p + "ssm_beta.weight");
-                    add(p + "ssm_alpha.weight");
-                    add(p + "ssm_out.weight");
-                    add(p + "ssm_conv1d.weight");
-                    add(p + "ssm_a");
-                    add(p + "ssm_dt.bias");
-                    add(p + "ssm_norm.weight");
-                }
-                else
-                {
-                    add(p + "attn_q.weight");
-                    add(p + "attn_k.weight");
-                    add(p + "attn_v.weight");
-                    add(p + "attn_output.weight");
-                    add(p + "attn_q_norm.weight");
-                    add(p + "attn_k_norm.weight");
-                    add(p + "indexer.q_proj.weight");
-                    add(p + "indexer.k_proj.weight");
-                    add(p + "indexer.q_norm.weight");
-                    add(p + "indexer.k_norm.weight");
-                }
-                add(p + "ffn_gate_inp.weight");
-                add(p + "ffn_gate_inp_shexp.weight");
-                add(p + "ffn_gate_shexp.weight");
-                add(p + "ffn_up_shexp.weight");
-                add(p + "ffn_down_shexp.weight");
-                add(p + "ffn_gate_exps.weight");
-                add(p + "ffn_up_exps.weight");
-                add(p + "ffn_down_exps.weight");
-                if (l == kPleLayer)
-                {
-                    add(p + "ple_key.weight");
-                    add(p + "ple_value.weight");
-                    add(p + "ple_conv1d.weight");
-                    add(p + "ple_norm_key.weight");
-                    add(p + "ple_norm_query.weight");
-                    add(p + "ple_norm_conv.weight");
-                }
+                std::vector<std::string> names;
+                for (const auto &suffix : layer_tensor_suffixes(l, full))
+                    names.push_back(p + suffix);
 
                 SlabLoad slab = load_slab(idx, model_file.data(), dev, names);
                 auto get = [&](const std::string &n) -> uint8_t *
@@ -848,47 +903,7 @@ namespace lajilao::models::qwen4
                                      nullptr);
             }
 
-            // PLE table (second shard, mmap + page-cache preload).
-            {
-                ple_file = std::make_unique<MappedFile>(opt.ple_path);
-                const gguf::ModelIndex pidx =
-                    gguf::load_gguf_index(ple_file->data(), ple_file->size(), opt.ple_path);
-                const gguf::Tensor *pt = pidx.tensor("per_layer_token_embd.weight");
-                if (!pt)
-                    fail("PLE shard has no per_layer_token_embd.weight");
-                require_type(pt, 20, "IQ4_NL");
-                if (pt->dims.size() != 2 || pt->dims[0] != kPleHeadDim)
-                    fail("unexpected PLE table shape");
-                ple_rows = pt->dims[1];
-                ple_row_bytes = static_cast<size_t>(kPleHeadDim / 32) * 18u;
-                ple_table = ple_file->data() + pidx.payload_offset + pt->offset;
-                ple_table_bytes = static_cast<size_t>(pt->num_bytes);
-                for (int h = 0; h < kPleHeads; ++h)
-                {
-                    const uint64_t need = static_cast<uint64_t>(ple_head_off[h]) +
-                                          static_cast<uint64_t>(ple_head_vocab[h]);
-                    if (need > ple_rows)
-                        fail("PLE head ranges exceed table rows");
-                }
-                if (opt.preload_ple)
-                {
-                    const auto p0 = std::chrono::steady_clock::now();
-                    (void)madvise(const_cast<uint8_t *>(ple_table), ple_table_bytes,
-                                  MADV_WILLNEED);
-                    volatile uint8_t sink = 0;
-                    for (size_t off = 0; off < ple_table_bytes; off += 4096u)
-                        sink ^= ple_table[off];
-                    (void)sink;
-                    if (opt.verbose)
-                    {
-                        const double sec = std::chrono::duration<double>(
-                                               std::chrono::steady_clock::now() - p0)
-                                               .count();
-                        std::cerr << "Qwen4: PLE table preloaded (" << ple_table_bytes / (1u << 20)
-                                  << " MiB) in " << sec << " s\n";
-                    }
-                }
-            }
+            load_ple_table();
 
             for (int l = 0; l < kLayers; ++l)
             {
@@ -978,32 +993,11 @@ namespace lajilao::models::qwen4
                 need_u64(idx, "qwen4exp.hyper_connection.count") != kHc)
                 fail("unexpected model geometry");
             eps = need_f32(idx, "qwen4exp.attention.layer_norm_rms_epsilon");
-            const auto mult = need_list_i64(idx, "qwen4exp.ple.layer_multipliers");
-            const auto head_off = need_list_i64(idx, "qwen4exp.ple.head_offsets");
-            const auto head_vocab = need_list_i64(idx, "qwen4exp.ple.head_vocab_sizes");
-            if (mult.size() < 3 || head_off.size() < kPleHeads || head_vocab.size() < kPleHeads)
-                fail("bad PLE metadata arrays");
-            for (int i = 0; i < 3; ++i)
-                ple_mult[i] = mult[i];
-            for (int i = 0; i < kPleHeads; ++i)
-            {
-                ple_head_off[i] = head_off[i];
-                ple_head_vocab[i] = head_vocab[i];
-            }
+            load_ple_metadata(idx);
             const auto rec = need_list_i64(idx, "qwen4exp.attention.recurrent_layers");
             if (static_cast<int>(rec.size()) < kLayers)
                 fail("recurrent_layers length mismatch");
-            {
-                const gguf::Tensor *te = idx.tensor("token_embd.weight");
-                if (!te)
-                    fail("missing token_embd.weight");
-                require_type(te, 20, "IQ4_NL");
-                embed_row_bytes = static_cast<size_t>(kHidden / 32) * 18u;
-                embed_table.resize(static_cast<size_t>(te->num_bytes));
-                std::memcpy(embed_table.data(),
-                            model_file.data() + idx.payload_offset + te->offset,
-                            static_cast<size_t>(te->num_bytes));
-            }
+            load_embed_table(idx, model_file, false);
 
             tp_layers.resize(kLayers);
             tp_states.resize(static_cast<size_t>(kLayers) * 2);
@@ -1060,57 +1054,8 @@ namespace lajilao::models::qwen4
                     return {};
                 };
                 std::vector<std::string> names;
-                auto add = [&](const std::string &n) { names.push_back(p + n); };
-                add("hc_attn_down.weight");
-                add("hc_attn_inject.weight");
-                add("hc_attn_up.weight");
-                add("hc_attn_norm.weight");
-                add("hc_ffn_down.weight");
-                add("hc_ffn_inject.weight");
-                add("hc_ffn_up.weight");
-                add("hc_ffn_norm.weight");
-                if (!full)
-                {
-                    add("attn_qkv.weight");
-                    add("attn_gate.weight");
-                    add("ssm_beta.weight");
-                    add("ssm_alpha.weight");
-                    add("ssm_out.weight");
-                    add("ssm_conv1d.weight");
-                    add("ssm_a");
-                    add("ssm_dt.bias");
-                    add("ssm_norm.weight");
-                }
-                else
-                {
-                    add("attn_q.weight");
-                    add("attn_k.weight");
-                    add("attn_v.weight");
-                    add("attn_output.weight");
-                    add("attn_q_norm.weight");
-                    add("attn_k_norm.weight");
-                    add("indexer.q_proj.weight");
-                    add("indexer.k_proj.weight");
-                    add("indexer.q_norm.weight");
-                    add("indexer.k_norm.weight");
-                }
-                add("ffn_gate_inp.weight");
-                add("ffn_gate_inp_shexp.weight");
-                add("ffn_gate_shexp.weight");
-                add("ffn_up_shexp.weight");
-                add("ffn_down_shexp.weight");
-                add("ffn_gate_exps.weight");
-                add("ffn_up_exps.weight");
-                add("ffn_down_exps.weight");
-                if (l == kPleLayer)
-                {
-                    add("ple_key.weight");
-                    add("ple_value.weight");
-                    add("ple_conv1d.weight");
-                    add("ple_norm_key.weight");
-                    add("ple_norm_query.weight");
-                    add("ple_norm_conv.weight");
-                }
+                for (const auto &suffix : layer_tensor_suffixes(l, full))
+                    names.push_back(p + suffix);
 
                 std::vector<std::string> q8_names, full_raw_names, exp_names;
                 for (const auto &n : names)
@@ -1614,47 +1559,7 @@ namespace lajilao::models::qwen4
                 }
             }
 
-            // PLE table (same setup as the layer-split loader).
-            {
-                ple_file = std::make_unique<MappedFile>(opt.ple_path);
-                const gguf::ModelIndex pidx =
-                    gguf::load_gguf_index(ple_file->data(), ple_file->size(), opt.ple_path);
-                const gguf::Tensor *pt = pidx.tensor("per_layer_token_embd.weight");
-                if (!pt)
-                    fail("PLE shard has no per_layer_token_embd.weight");
-                require_type(pt, 20, "IQ4_NL");
-                if (pt->dims.size() != 2 || pt->dims[0] != kPleHeadDim)
-                    fail("unexpected PLE table shape");
-                ple_rows = pt->dims[1];
-                ple_row_bytes = static_cast<size_t>(kPleHeadDim / 32) * 18u;
-                ple_table = ple_file->data() + pidx.payload_offset + pt->offset;
-                ple_table_bytes = static_cast<size_t>(pt->num_bytes);
-                for (int h = 0; h < kPleHeads; ++h)
-                {
-                    const uint64_t need = static_cast<uint64_t>(ple_head_off[h]) +
-                                          static_cast<uint64_t>(ple_head_vocab[h]);
-                    if (need > ple_rows)
-                        fail("PLE head ranges exceed table rows");
-                }
-                if (opt.preload_ple)
-                {
-                    const auto p0 = std::chrono::steady_clock::now();
-                    (void)madvise(const_cast<uint8_t *>(ple_table), ple_table_bytes,
-                                  MADV_WILLNEED);
-                    volatile uint8_t sink = 0;
-                    for (size_t off = 0; off < ple_table_bytes; off += 4096u)
-                        sink ^= ple_table[off];
-                    (void)sink;
-                    if (opt.verbose)
-                    {
-                        const double sec = std::chrono::duration<double>(
-                                               std::chrono::steady_clock::now() - p0)
-                                               .count();
-                        std::cerr << "Qwen4: PLE table preloaded (" << ple_table_bytes / (1u << 20)
-                                  << " MiB) in " << sec << " s\n";
-                    }
-                }
-            }
+            load_ple_table();
             for (int d = 0; d < 2; ++d)
             {
                 Device(devs[d]).set_current();
