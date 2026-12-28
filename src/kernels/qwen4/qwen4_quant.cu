@@ -6,6 +6,19 @@ namespace lajilao::models::qwen4::kernels
     namespace
     {
         // ---------------- Q8_0 repack + packed GEMV ----------------
+        __device__ __forceinline__ void store_repacked_q8_0_block(const uint8_t *blk,
+                                                                  int8_t *out_q,
+                                                                  uint16_t *out_d,
+                                                                  size_t dst_block)
+        {
+            out_d[dst_block] = *reinterpret_cast<const uint16_t *>(blk);
+            int8_t *dst = out_q + dst_block * 32u;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                *reinterpret_cast<uint32_t *>(dst + i * 4) =
+                    load_u32_unaligned2(blk + 2 + i * 4);
+        }
+
         // raw ggml Q8_0 block: fp16 d + int8 qs[32] (34 B).
         // packed layout: int8 q[N][K] then fp16 d[N][K/32].
         __global__ void repack_q8_0_kernel(const uint8_t *__restrict__ raw,
@@ -16,17 +29,8 @@ namespace lajilao::models::qwen4::kernels
             const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (idx >= nblocks)
                 return;
-            const int row = static_cast<int>(idx / static_cast<size_t>(blocks));
-            const int b = static_cast<int>(idx % static_cast<size_t>(blocks));
-            const uint8_t *blk = raw + idx * 34u;
-            out_d[idx] = *reinterpret_cast<const uint16_t *>(blk);
-            int8_t *dst = out_q + (static_cast<size_t>(row) * blocks + b) * 32u;
-#pragma unroll
-            for (int i = 0; i < 8; ++i)
-            {
-                const uint32_t v = load_u32_unaligned2(blk + 2 + i * 4);
-                *reinterpret_cast<uint32_t *>(dst + i * 4) = v;
-            }
+            store_repacked_q8_0_block(raw + idx * 34u, out_q, out_d, idx);
+            (void)blocks;
         }
 
         __global__ void repack_q8_0_slice_kernel(const uint8_t *__restrict__ raw,
@@ -45,12 +49,7 @@ namespace lajilao::models::qwen4::kernels
             const uint8_t *blk = raw + src_idx * 34u;
             const size_t dst_block =
                 static_cast<size_t>(dst_row_offset + row) * static_cast<size_t>(kout_blocks) + b;
-            out_d[dst_block] = *reinterpret_cast<const uint16_t *>(blk);
-            int8_t *dst = out_q + dst_block * 32u;
-#pragma unroll
-            for (int i = 0; i < 8; ++i)
-                *reinterpret_cast<uint32_t *>(dst + i * 4) =
-                    load_u32_unaligned2(blk + 2 + i * 4);
+            store_repacked_q8_0_block(blk, out_q, out_d, dst_block);
         }
 
         __global__ void repack_q8_0_slice2_kernel(const uint8_t *__restrict__ raw,
@@ -71,12 +70,7 @@ namespace lajilao::models::qwen4::kernels
             const uint8_t *blk = raw + src_idx * 34u;
             const size_t dst_block =
                 static_cast<size_t>(dst_row_offset + row) * static_cast<size_t>(kout_blocks) + b;
-            out_d[dst_block] = *reinterpret_cast<const uint16_t *>(blk);
-            int8_t *dst = out_q + dst_block * 32u;
-#pragma unroll
-            for (int i = 0; i < 8; ++i)
-                *reinterpret_cast<uint32_t *>(dst + i * 4) =
-                    load_u32_unaligned2(blk + 2 + i * 4);
+            store_repacked_q8_0_block(blk, out_q, out_d, dst_block);
         }
 
         __global__ void quantize_split_from_f32_kernel(const float *__restrict__ x,

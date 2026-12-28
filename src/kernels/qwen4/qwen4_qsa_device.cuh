@@ -121,6 +121,35 @@ namespace lajilao::models::qwen4::kernels
             m = m_new;
         }
 
+        // Accumulate a strided range of QSA partial-attention buffers into one
+        // warp's online-softmax state (8 values per lane).
+        __device__ __forceinline__ void qsa_merge_partial_range(const float *part, int h, int begin,
+                                                                int end, int step, int lane,
+                                                                float &M, float &L, float (&acc)[8])
+        {
+            for (int z = begin; z < end; z += step)
+            {
+                const float *pb = part + static_cast<size_t>(z * 8 + h) * 258u;
+                if (pb[1] <= 0.0f)
+                    continue;
+                const float mz = pb[0];
+                if (mz > M)
+                {
+                    const float sc = (M == -INFINITY) ? 0.0f : __expf(M - mz);
+                    L *= sc;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        acc[j] *= sc;
+                    M = mz;
+                }
+                const float w = __expf(mz - M);
+                L += w * pb[1];
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    acc[j] += w * pb[2 + j * 32 + lane];
+            }
+        }
+
         // 256-thread QSA head norm + interleaved RoPE prep shared by q/k kernels.
         __device__ __forceinline__ void qsa_norm_rope_256(const float *__restrict__ x,
                                                           const float *__restrict__ norm, int pos,

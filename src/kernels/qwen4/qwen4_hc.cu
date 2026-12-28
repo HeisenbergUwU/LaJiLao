@@ -37,6 +37,50 @@ namespace lajilao::models::qwen4::kernels
                 write_q8_block_from_warp(v, lane, x_q81 + b);
         }
 
+        template <bool WriteXn>
+        __device__ __forceinline__ void hc_batch_reduce4(float (&ss)[4], float (&red)[4][8],
+                                                         float (&inv)[4], int dim, float eps,
+                                                         int tid, int lane, int warp, int t,
+                                                         float *__restrict__ inv_out)
+        {
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+            {
+                const float ssum = warp_sum(ss[c]);
+                if (lane == 0)
+                    red[c][warp] = ssum;
+            }
+            __syncthreads();
+            if (tid < 4)
+            {
+                float tot = 0.0f;
+#pragma unroll
+                for (int w = 0; w < 8; ++w)
+                    tot += red[tid][w];
+                inv[tid] = rsqrtf(tot / static_cast<float>(dim) + eps);
+            }
+            __syncthreads();
+            if constexpr (!WriteXn)
+            {
+                if (tid < 4)
+                    inv_out[static_cast<size_t>(t) * 4 + tid] = inv[tid];
+            }
+        }
+
+        __device__ __forceinline__ void hc_finalize_emit(float v, int t, int d, int dim, int lane,
+                                                         int block_x, float *__restrict__ x_out,
+                                                         int8_t *__restrict__ xq,
+                                                         uint16_t *__restrict__ xd_out,
+                                                         Q81Block *__restrict__ xq81)
+        {
+            const size_t tok = static_cast<size_t>(t);
+            x_out[tok * dim + d] = v;
+            write_split_block_from_warp(v, lane, xq + tok * dim + block_x * 32,
+                                        xd_out + tok * (dim / 32) + block_x);
+            if (xq81 != nullptr)
+                write_q8_block_from_warp(v, lane, xq81 + tok * (dim / 32) + block_x);
+        }
+
         template <bool HasPeer>
         __global__ void hc_update_norm_kernel(float *__restrict__ h,
                                               const float *__restrict__ local_y,
@@ -192,28 +236,7 @@ namespace lajilao::models::qwen4::kernels
                         ss[c] = fmaf(v, v, ss[c]);
                     }
                 }
-#pragma unroll
-                for (int c = 0; c < 4; ++c)
-                {
-                    const float ssum = warp_sum(ss[c]);
-                    if (lane == 0)
-                        red[c][warp] = ssum;
-                }
-                __syncthreads();
-                if (tid < 4)
-                {
-                    float tot = 0.0f;
-#pragma unroll
-                    for (int w = 0; w < 8; ++w)
-                        tot += red[tid][w];
-                    inv[tid] = rsqrtf(tot / static_cast<float>(dim) + eps);
-                }
-                __syncthreads();
-                if constexpr (!WriteXn)
-                {
-                    if (tid < 4)
-                        inv_out[static_cast<size_t>(t) * 4 + tid] = inv[tid];
-                }
+                hc_batch_reduce4<WriteXn>(ss, red, inv, dim, eps, tid, lane, warp, t, inv_out);
                 const int blocks = dim >> 5;
 #pragma unroll
                 for (int j = 0; j < 8; ++j)
@@ -248,28 +271,7 @@ namespace lajilao::models::qwen4::kernels
                     ss[c] = fmaf(hv, hv, ss[c]);
                 }
             }
-#pragma unroll
-            for (int c = 0; c < 4; ++c)
-            {
-                const float ssum = warp_sum(ss[c]);
-                if (lane == 0)
-                    red[c][warp] = ssum;
-            }
-            __syncthreads();
-            if (tid < 4)
-            {
-                float tot = 0.0f;
-#pragma unroll
-                for (int w = 0; w < 8; ++w)
-                    tot += red[tid][w];
-                inv[tid] = rsqrtf(tot / static_cast<float>(dim) + eps);
-            }
-            __syncthreads();
-            if constexpr (!WriteXn)
-            {
-                if (tid < 4)
-                    inv_out[static_cast<size_t>(t) * 4 + tid] = inv[tid];
-            }
+            hc_batch_reduce4<WriteXn>(ss, red, inv, dim, eps, tid, lane, warp, t, inv_out);
             const int blocks = dim >> 5;
             for (int cb = warp; cb < 4 * blocks; cb += 8)
             {
@@ -404,12 +406,8 @@ namespace lajilao::models::qwen4::kernels
                 v += xn[base + static_cast<size_t>(c) * dim] *
                      sigmoidf_dev(pre[base + static_cast<size_t>(c) * dim]);
             v *= 0.25f;
-            const size_t tok = static_cast<size_t>(t);
-            x_out[tok * dim + d] = v;
-            write_split_block_from_warp(v, lane, xq + tok * dim + blockIdx.x * 32,
-                                        xd_out + tok * (dim / 32) + blockIdx.x);
-            if (xq81 != nullptr)
-                write_q8_block_from_warp(v, lane, xq81 + tok * (dim / 32) + blockIdx.x);
+            hc_finalize_emit(v, t, d, dim, lane, static_cast<int>(blockIdx.x), x_out, xq,
+                             xd_out, xq81);
         }
 
         __global__ void hc_finalize_norm_batch_kernel(const float *__restrict__ pre,
@@ -439,12 +437,8 @@ namespace lajilao::models::qwen4::kernels
                 v += xn * sigmoidf_dev(pre[base + static_cast<size_t>(c) * dim]);
             }
             v *= 0.25f;
-            const size_t tok = static_cast<size_t>(t);
-            x_out[tok * dim + d] = v;
-            write_split_block_from_warp(v, lane, xq + tok * dim + blockIdx.x * 32,
-                                        xd_out + tok * (dim / 32) + blockIdx.x);
-            if (xq81 != nullptr)
-                write_q8_block_from_warp(v, lane, xq81 + tok * (dim / 32) + blockIdx.x);
+            hc_finalize_emit(v, t, d, dim, lane, static_cast<int>(blockIdx.x), x_out, xq,
+                             xd_out, xq81);
         }
 
         __global__ void __launch_bounds__(512) hc_update_read_fused_kernel(

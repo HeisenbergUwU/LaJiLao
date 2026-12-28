@@ -192,27 +192,7 @@ namespace lajilao::models::qwen4::kernels
 #pragma unroll
             for (int j = 0; j < 8; ++j)
                 acc[j] = 0.0f;
-            for (int z = warp; z < kDecodeAttnSplit; z += 16)
-            {
-                const float *pb = part + static_cast<size_t>(z * 8 + h) * 258u;
-                if (pb[1] <= 0.0f)
-                    continue;
-                const float mz = pb[0];
-                if (mz > M)
-                {
-                    const float sc = (M == -INFINITY) ? 0.0f : __expf(M - mz);
-                    L *= sc;
-#pragma unroll
-                    for (int j = 0; j < 8; ++j)
-                        acc[j] *= sc;
-                    M = mz;
-                }
-                const float w = __expf(mz - M);
-                L += w * pb[1];
-#pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    acc[j] += w * pb[2 + j * 32 + lane];
-            }
+            qsa_merge_partial_range(part, h, warp, kDecodeAttnSplit, 16, lane, M, L, acc);
             __shared__ float s_acc[16][8][32];
             __shared__ float s_m[16];
             __shared__ float s_l[16];
@@ -257,27 +237,7 @@ namespace lajilao::models::qwen4::kernels
 #pragma unroll
             for (int j = 0; j < 8; ++j)
                 acc[j] = 0.0f;
-            for (int z = zbase + warp; z < zbase + 32; z += 8)
-            {
-                const float *pb = part + static_cast<size_t>(z * 8 + h) * 258u;
-                if (pb[1] <= 0.0f)
-                    continue;
-                const float mz = pb[0];
-                if (mz > M)
-                {
-                    const float sc = (M == -INFINITY) ? 0.0f : __expf(M - mz);
-                    L *= sc;
-#pragma unroll
-                    for (int j = 0; j < 8; ++j)
-                        acc[j] *= sc;
-                    M = mz;
-                }
-                const float w = __expf(mz - M);
-                L += w * pb[1];
-#pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    acc[j] += w * pb[2 + j * 32 + lane];
-            }
+            qsa_merge_partial_range(part, h, zbase + warp, zbase + 32, 8, lane, M, L, acc);
             __shared__ float s_acc[8][8][32];
             __shared__ float s_m[8];
             __shared__ float s_l[8];
