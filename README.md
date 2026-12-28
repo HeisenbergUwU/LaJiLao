@@ -1,18 +1,23 @@
-<p align="center">
-  <img src="docs/logo.png" alt="Lajilao logo" width="88" height="88">
-</p>
-
-# Lajilao（垃圾佬）
-
-**语言 / Language:** 中文 | [English](README_EN.md)
-
-面向 **2 × RTX 2080 Ti 22G（Turing `sm_75`）** 的纯 C++17 / CUDA 本地推理引擎，运行时零 Python 依赖；默认 Qwen4，支持 Muse-Glimmer 1.5 + DFlash2。
-
-## 约束
-
-- 固定 `sm_75`：仅 FP16 / INT8 / INT4 Tensor Core、`mma.sync`、`__dp4a`、`ldmatrix`、`__shfl*`、`__ldg`；禁用 BF16 / TF32 / FP8 / `cp.async` / TMA / `wgmma`
-- 单卡显存 ≤ 22GB；双卡 TP，P2P 不可用时支持 layer split / host 回退
-- Linux x86-64、CMake ≥ 3.24、CUDA 12.x/13.x；依赖仅 `third_party/nlohmann`
+<table>
+<tr>
+<td width="210" align="center" valign="middle">
+  <img src="docs/logo.png" alt="Lajilao logo" width="180" height="180">
+</td>
+<td valign="middle">
+  <h1>Lajilao（垃圾佬）</h1>
+  <p><strong>语言 / Language:</strong> 中文 | <a href="README_EN.md">English</a></p>
+  <p>面向 <strong>2 × RTX 2080 Ti 22G（Turing <code>sm_75</code>）</strong> 的纯 C++17 / CUDA 本地推理引擎，运行时零 Python 依赖；默认 Qwen4，支持 Muse-Glimmer 1.5 + DFlash2。</p>
+  <details>
+    <summary><strong>硬件能力</strong></summary>
+    <ul>
+      <li>固定 <code>sm_75</code>：仅 FP16 / INT8 / INT4 Tensor Core、<code>mma.sync</code>、<code>__dp4a</code>、<code>ldmatrix</code>、<code>__shfl*</code>、<code>__ldg</code>；禁用 BF16 / TF32 / FP8 / <code>cp.async</code> / TMA / <code>wgmma</code></li>
+      <li>单卡显存 ≤ 22GB；双卡 TP，P2P 不可用时支持 layer split / host 回退</li>
+      <li>Linux x86-64、CMake ≥ 3.24、CUDA 12.x/13.x；依赖仅 <code>third_party/nlohmann</code></li>
+    </ul>
+  </details>
+</td>
+</tr>
+</table>
 
 ## 模型（推荐下载）
 

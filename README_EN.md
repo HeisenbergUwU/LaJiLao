@@ -1,18 +1,23 @@
-<p align="center">
-  <img src="docs/logo.png" alt="Lajilao logo" width="88" height="88">
-</p>
-
-# Lajilao (垃圾佬)
-
-**Language:** [中文](README.md) | English
-
-Pure C++17 / CUDA local inference engine for **2 × RTX 2080 Ti 22G (Turing, `sm_75`)**, zero Python at runtime; defaults to Qwen4 and also supports Muse-Glimmer 1.5 + DFlash2.
-
-## Constraints
-
-- Fixed `sm_75`: FP16 / INT8 / INT4 Tensor Core, `mma.sync`, `__dp4a`, `ldmatrix`, `__shfl*`, `__ldg` only; no BF16 / TF32 / FP8 / `cp.async` / TMA / `wgmma`
-- ≤ 22GB VRAM per card; dual-GPU TP, with layer split / host fallback when P2P is unavailable
-- Linux x86-64, CMake ≥ 3.24, CUDA 12.x/13.x; dependency: `third_party/nlohmann`
+<table>
+<tr>
+<td width="210" align="center" valign="middle">
+  <img src="docs/logo.png" alt="Lajilao logo" width="180" height="180">
+</td>
+<td valign="middle">
+  <h1>Lajilao (垃圾佬)</h1>
+  <p><strong>Language:</strong> <a href="README.md">中文</a> | English</p>
+  <p>Pure C++17 / CUDA local inference engine for <strong>2 × RTX 2080 Ti 22G (Turing, <code>sm_75</code>)</strong>, zero Python at runtime; defaults to Qwen4 and also supports Muse-Glimmer 1.5 + DFlash2.</p>
+  <details>
+    <summary><strong>Hardware capabilities</strong></summary>
+    <ul>
+      <li>Fixed <code>sm_75</code>: FP16 / INT8 / INT4 Tensor Core, <code>mma.sync</code>, <code>__dp4a</code>, <code>ldmatrix</code>, <code>__shfl*</code>, <code>__ldg</code> only; no BF16 / TF32 / FP8 / <code>cp.async</code> / TMA / <code>wgmma</code></li>
+      <li>≤ 22GB VRAM per card; dual-GPU TP, with layer split / host fallback when P2P is unavailable</li>
+      <li>Linux x86-64, CMake ≥ 3.24, CUDA 12.x/13.x; dependency: <code>third_party/nlohmann</code></li>
+    </ul>
+  </details>
+</td>
+</tr>
+</table>
 
 ## Models (recommended downloads)
 
