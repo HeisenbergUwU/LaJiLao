@@ -54,7 +54,7 @@ ctest --test-dir build --output-on-failure
 
 ![Lajilao Qwen4 本地对话演示](docs/demo.gif)
 
-## Qwen4-35B-A3B（qwen4exp）
+## Qwen4-35B-A3B
 
 <details>
 <summary><b>Qwen4 模型卡片（下载 / pp-tg 对比）</b></summary>

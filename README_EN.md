@@ -54,7 +54,7 @@ ctest --test-dir build --output-on-failure
 
 ![Lajilao Qwen4 local chat demo](docs/demo.gif)
 
-## Qwen4-35B-A3B (qwen4exp)
+## Qwen4-35B-A3B
 
 <details>
 <summary><b>Qwen4 model card (downloads / pp-tg comparison)</b></summary>
