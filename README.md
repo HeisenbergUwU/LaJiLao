@@ -26,18 +26,6 @@
 | 默认模型 Qwen4 | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · `UD-Q4_K_XL` shard 1 + 2（直接使用，无需转换） |
 | 未审查 Qwen4（推荐） | [AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) · `AD-Q4_K_M` shard 1 + 2（直接使用，无需转换） |
 
-```bash
-# 将 $QWEN4_DIR / $QWEN4_UNCENSORED_DIR 替换为任意本地模型目录
-hf download unsloth/Qwen4-35B-A3B-GGUF \
-  UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
-  UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf \
-  --revision 252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c --local-dir "$QWEN4_DIR"
-hf download AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF \
-  Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf \
-  Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf \
-  --local-dir "$QWEN4_UNCENSORED_DIR"
-```
-
 ## 构建与测试
 
 ```bash
@@ -65,8 +53,6 @@ ctest --test-dir build --output-on-failure
 ## 演示
 
 ![Lajilao Qwen4 本地对话演示](docs/demo.gif)
-
-2 × RTX 2080 Ti 22G，本地 Qwen4-35B-A3B，实时录屏无加速。完整画质：[docs/demo.mp4](docs/demo.mp4)。
 
 ## Qwen4-35B-A3B（qwen4exp）
 

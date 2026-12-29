@@ -26,18 +26,6 @@
 | Default Qwen4 | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · `UD-Q4_K_XL` shard 1 + 2 (used directly, no conversion) |
 | Uncensored Qwen4 (recommended) | [AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) · `AD-Q4_K_M` shard 1 + 2 (used directly, no conversion) |
 
-```bash
-# Replace $QWEN4_DIR / $QWEN4_UNCENSORED_DIR with any local model directories
-hf download unsloth/Qwen4-35B-A3B-GGUF \
-  UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
-  UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf \
-  --revision 252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c --local-dir "$QWEN4_DIR"
-hf download AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF \
-  Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf \
-  Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf \
-  --local-dir "$QWEN4_UNCENSORED_DIR"
-```
-
 ## Build & test
 
 ```bash
@@ -65,8 +53,6 @@ ctest --test-dir build --output-on-failure
 ## Demo
 
 ![Lajilao Qwen4 local chat demo](docs/demo.gif)
-
-2 × RTX 2080 Ti 22G, local Qwen4-35B-A3B, real-time screen recording with no speed-up. Full-quality clip: [docs/demo.mp4](docs/demo.mp4).
 
 ## Qwen4-35B-A3B (qwen4exp)
 
