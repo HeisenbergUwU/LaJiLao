@@ -65,11 +65,11 @@ ctest --test-dir build --output-on-failure
 
 2×RTX2080Ti 22G，280W，`--no-cache --pp 10000 --tg 1000 --runs 2`，每次仅运行一个引擎：
 
-| 引擎 | decode `tg1000` | e2e TTFT (`pp10000`) | 真实 prefill | 相对 Qwen4 |
+| 引擎 | decode `tg1000` | e2e TTFT (`pp10000`) | 真实 prefill | 相对 Strata |
 |---|---:|---:|---:|---:|
-| **lajilao Qwen4 TP** | **200.68 ± 1.50 tok/s** | **2511.67 ± 97.31 ms** | **≈ 3.54k tok/s** | — |
-| **Strata 无 draft** | 95.01 ± 0.59 tok/s | 5039.70 ± 14.97 ms | ≈ 1.83k tok/s | 慢 2.11× |
-| **Strata MTP** | 136.63 ± 28.23 tok/s | 5433.37 ± 2.71 ms | ≈ 1.69k tok/s | 慢 1.47× |
+| **lajilao Qwen4 TP** | **200.68 ± 1.50 tok/s** | **2511.67 ± 97.31 ms** | **≈ 3.54k tok/s** | 比无 draft 快 2.11× / 比 MTP 快 1.47× |
+| **Strata 无 draft** | 95.01 ± 0.59 tok/s | 5039.70 ± 14.97 ms | ≈ 1.83k tok/s | — |
+| **Strata MTP** | 136.63 ± 28.23 tok/s | 5433.37 ± 2.71 ms | ≈ 1.69k tok/s | — |
 
 > `pp10000 t/s` 列受 Qwen4 首个 SSE 空 delta 的 `ttfr` 影响会虚高，真实 prefill 以 `e2e_ttft` 估算；`tg512` 参考值 **206.66 tok/s**；固定 10000 token 纯模型 prefill 约 **4073 tok/s**。
 
