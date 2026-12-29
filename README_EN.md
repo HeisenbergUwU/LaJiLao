@@ -57,7 +57,7 @@ ctest --test-dir build --output-on-failure
 ## Qwen4-35B-A3B (qwen4exp)
 
 <details>
-<summary><b>Qwen4 model card (downloads / pp-tg comparison / architecture / limitations)</b></summary>
+<summary><b>Qwen4 model card (downloads / pp-tg comparison)</b></summary>
 
 Recommended downloads: base [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B); GGUF [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · `UD-Q4_K_XL` (revision `252c8a4e...`); uncensored weights [AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) · `AD-Q4_K_M`. lajilao reads shard 1 directly as `--model` and shard 2 directly as `--ple`; no conversion or intermediate files are required.
 
@@ -72,27 +72,6 @@ Recommended downloads: base [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwe
 | **Strata MTP** | 136.63 ± 28.23 tok/s | 5433.37 ± 2.71 ms | ≈ 1.69k tok/s | — |
 
 > The `pp10000 t/s` column is inflated for Qwen4 by the first SSE empty-delta `ttfr`; real prefill is based on `e2e_ttft`; `tg512` reference **206.66 tok/s**; fixed 10000-token model-only prefill ≈ **4073 tok/s**.
-
-### Fixed-prompt regression benchmark (2026-12-28)
-
-2×RTX2080Ti 22G, `sm_75`, 280W; fixed 3000-token prompt (`760,6511,314,9338,369` × 600) + 64-token decode with `--no-ple-preload --quiet --benchmark --spec 0 --no-lookup`:
-
-| Run | Prefill | Decode |
-|---|---:|---:|
-| 1 | 0.599 s / 5006.8 tok/s | 0.298 s / 211.3 tok/s |
-| 2 | 0.586 s / 5123.7 tok/s | 0.298 s / 211.7 tok/s |
-| 3 | 0.592 s / 5070.3 tok/s | 0.298 s / 211.1 tok/s |
-
-### Implementation & limitations
-
-- Uncensored weights: supports AtomicChat `AD-Q4_K_M` (`token_embd/output` Q8_0, PLE table Q5_0, PLE layer Q8_0/BF16) alongside the Unsloth `UD-Q4_K_XL` quant layout.
-- Dual-GPU TP: GDN/QSA head split, intra-expert F/2 MoE split, half-vocab LM head; fused HC update/read, router, GDN conv/prepare and P2P double-buffered allreduce.
-- Prefill: `kPrefillChunk=1024`, INT8 Tensor Core dense/MoE/router, FP16 WMMA PLE/indexer, long-context QSA indexer.
-- Decode: Q4_K dense/PLE/LM-head copies, QSA top-k/split-KV/merge, eager aux-stream overlap, page-cache-resident PLE, cross-request prefix cache.
-- Correctness: first 5 fixed-prompt tokens match Strata (`11751 13 561 6511 314`, `lajilao_qwen4_test` PASS); near-tie tokens 6/8 diverge to `9564 ... 19241` from quantization.
-- Limits: PP/serial long-context QSA (>2048) unsupported (TP batch supports `--context`); CLI greedy-only; MTP not production-ready; context 262144 uses ~18596 MiB/card, 524288 OOMs.
-
-- Full optimization tutorial: [docs/qwen4_optimization_tutorial.md](docs/qwen4_optimization_tutorial.md); source snapshot under `playground/qwen4_optimization/`.
 
 </details>
 
