@@ -9,6 +9,7 @@
 //   router/shared/MoE -> HC update -> LM head.
 #include "lajilao/models/qwen4/qwen4.hpp"
 #include "lajilao/models/qwen4/qwen4_forward_ops.hpp"
+#include "lajilao/models/qwen4/qwen4_host_dequant.hpp"
 #include "lajilao/models/qwen4/qwen4_internal.hpp"
 #include "lajilao/models/qwen4/qwen4_mtp.hpp"
 #include "lajilao/models/qwen4/qwen4_workspace.hpp"
@@ -65,72 +66,6 @@ namespace lajilao::models::qwen4
             check_cuda(_q4m_err, #expr, (op), (device), __FILE__, __LINE__);                        \
     } while (0)
 
-        float half_to_float_host(uint16_t h)
-        {
-            const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
-            uint32_t exp = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
-            uint32_t mant = static_cast<uint32_t>(h) & 0x3FFu;
-            uint32_t out = 0;
-            if (exp == 0)
-            {
-                if (mant == 0)
-                {
-                    out = sign;
-                }
-                else
-                {
-                    exp = 127 - 15 + 1;
-                    while ((mant & 0x400u) == 0)
-                    {
-                        mant <<= 1;
-                        --exp;
-                    }
-                    mant &= 0x3FFu;
-                    out = sign | (exp << 23) | (mant << 13);
-                }
-            }
-            else if (exp == 31)
-            {
-                out = sign | 0x7F800000u | (mant << 13);
-            }
-            else
-            {
-                out = sign | ((exp + 127 - 15) << 23) | (mant << 13);
-            }
-            float f = 0.0f;
-            std::memcpy(&f, &out, 4);
-            return f;
-        }
-
-        float bf16_to_float_host(uint16_t b)
-        {
-            const uint32_t u = static_cast<uint32_t>(b) << 16;
-            float f = 0.0f;
-            std::memcpy(&f, &u, 4);
-            return f;
-        }
-
-        const int8_t kIq4Table[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
-                                      1,    13,   25,  38,  53,  69,  89,  113};
-
-        // Dequantize n (multiple of 32) IQ4_NL values from a row pointer.
-        void dequant_iq4_nl_row(const uint8_t *src, int n, float *dst)
-        {
-            const int blocks = n / 32;
-            for (int b = 0; b < blocks; ++b)
-            {
-                const uint8_t *blk = src + static_cast<size_t>(b) * 18u;
-                const uint16_t dbits = *reinterpret_cast<const uint16_t *>(blk);
-                const float d = half_to_float_host(dbits);
-                const uint8_t *qs = blk + 2;
-                for (int j = 0; j < 16; ++j)
-                {
-                    dst[b * 32 + j] = d * static_cast<float>(kIq4Table[qs[j] & 0x0Fu]);
-                    dst[b * 32 + 16 + j] = d * static_cast<float>(kIq4Table[qs[j] >> 4]);
-                }
-            }
-        }
-
         int64_t value_i64(const gguf::Value &v, const std::string &key)
         {
             if (!v.numeric())
@@ -169,14 +104,74 @@ namespace lajilao::models::qwen4
             return out;
         }
 
-        const uint8_t *tensor_host_ptr(const gguf::ModelIndex &idx, const uint8_t *base,
-                                       const std::string &name, const gguf::Tensor *&out)
+        struct TensorSlice
         {
-            const gguf::Tensor *t = idx.tensor(name);
-            if (!t)
-                fail("missing tensor '" + name + "'");
-            out = t;
-            return base + idx.payload_offset + t->offset;
+            const gguf::Tensor *t = nullptr;
+            int row_start = 0;
+            int rows = 0;
+        };
+
+        TensorSlice resolve_layer_slice(const gguf::ModelIndex &idx, const std::string &name,
+                                        bool direct_merged)
+        {
+            if (const gguf::Tensor *t = idx.tensor(name))
+            {
+                const int rows = t->dims.size() > 1 ? static_cast<int>(t->dims[1]) : 1;
+                return {t, 0, rows};
+            }
+            if (!direct_merged || name.rfind("blk.", 0) != 0)
+                return {};
+            const size_t dot = name.find('.', 4);
+            if (dot == std::string::npos)
+                return {};
+            const std::string pfx = name.substr(0, dot + 1);
+            const std::string suffix = name.substr(dot + 1);
+            auto merged = [&](const char *src_suffix, int r0, int rows) -> TensorSlice
+            {
+                const gguf::Tensor *t = idx.tensor(pfx + src_suffix);
+                if (!t)
+                    return {};
+                return {t, r0, rows};
+            };
+            if (suffix == "hc_attn_down.weight")
+                return merged("hc_attn_down_inject.weight", 0, kHcRank);
+            if (suffix == "hc_attn_inject.weight")
+                return merged("hc_attn_down_inject.weight", kHcRank, kHc);
+            if (suffix == "hc_ffn_down.weight")
+                return merged("hc_ffn_down_inject.weight", 0, kHcRank);
+            if (suffix == "hc_ffn_inject.weight")
+                return merged("hc_ffn_down_inject.weight", kHcRank, kHc);
+            if (suffix == "attn_qkv.weight")
+                return merged("attn_qkv_gate.weight", 0, kGdnConvDim);
+            if (suffix == "attn_gate.weight")
+                return merged("attn_qkv_gate.weight", kGdnConvDim, kGdnValDim);
+            if (suffix == "ssm_beta.weight")
+                return merged("ssm_beta_alpha.weight", 0, kGdnVHeads);
+            if (suffix == "ssm_alpha.weight")
+                return merged("ssm_beta_alpha.weight", kGdnVHeads, kGdnVHeads);
+            return {};
+        }
+
+        void copy_tensor_to_device(const gguf::Tensor *t, const std::string &name,
+                                   const uint8_t *host, size_t bytes, void *dst, int device,
+                                   const char *op)
+        {
+            if (t->type == 30 && name.find("ple_conv1d.weight") != std::string::npos)
+            {
+                const size_t count = bytes / 2u;
+                std::vector<uint16_t> converted(count);
+                for (size_t i = 0; i < count; ++i)
+                {
+                    uint16_t bits = 0;
+                    std::memcpy(&bits, host + i * 2u, 2u);
+                    converted[i] = host_dequant::float_to_half(host_dequant::bf16_to_float(bits));
+                }
+                QWEN4_MODEL_CHECK(cudaMemcpy(dst, converted.data(), bytes,
+                                             cudaMemcpyHostToDevice),
+                                  op, device);
+                return;
+            }
+            QWEN4_MODEL_CHECK(cudaMemcpy(dst, host, bytes, cudaMemcpyHostToDevice), op, device);
         }
 
         struct SlabLoad
@@ -188,35 +183,44 @@ namespace lajilao::models::qwen4
 
         // Loads the named tensors into one device slab in order, 256-byte aligned.
         SlabLoad load_slab(const gguf::ModelIndex &idx, const uint8_t *base, int device,
-                           const std::vector<std::string> &names)
+                           const std::vector<std::string> &names, bool direct_merged = false)
         {
             SlabLoad out;
             std::vector<std::pair<std::string, size_t>> plan;
-            std::vector<const gguf::Tensor *> metas;
+            std::vector<TensorSlice> metas;
+            std::vector<size_t> host_offsets;
+            std::vector<size_t> item_bytes;
             size_t cur = 0;
             for (const auto &name : names)
             {
-                const gguf::Tensor *t = nullptr;
-                const uint8_t *host = tensor_host_ptr(idx, base, name, t);
-                (void)host;
+                const TensorSlice rs = resolve_layer_slice(idx, name, direct_merged);
+                if (!rs.t)
+                    fail("missing tensor '" + name + "'");
+                const int full_rows =
+                    rs.t->dims.size() > 1 ? static_cast<int>(rs.t->dims[1]) : 1;
+                const size_t full_bytes = static_cast<size_t>(rs.t->num_bytes);
+                const size_t row_bytes = full_bytes / static_cast<size_t>(full_rows);
+                const size_t host_off = static_cast<size_t>(rs.row_start) * row_bytes;
+                const size_t bytes = static_cast<size_t>(rs.rows) * row_bytes;
                 cur = (cur + 255u) & ~static_cast<size_t>(255u);
                 plan.emplace_back(name, cur);
-                metas.push_back(t);
+                metas.push_back(rs);
+                host_offsets.push_back(host_off);
+                item_bytes.push_back(bytes);
                 out.offsets[name] = cur;
-                out.bytes[name] = static_cast<size_t>(t->num_bytes);
-                cur += static_cast<size_t>(t->num_bytes);
+                out.bytes[name] = bytes;
+                cur += bytes;
             }
             cur = (cur + 255u) & ~static_cast<size_t>(255u);
             out.buffer = std::make_unique<DeviceBuffer>(device, cur);
             Device(device).set_current();
             for (size_t i = 0; i < names.size(); ++i)
             {
-                const gguf::Tensor *t = metas[i];
-                const uint8_t *host = base + idx.payload_offset + t->offset;
+                const TensorSlice &rs = metas[i];
+                const uint8_t *host = base + idx.payload_offset + rs.t->offset + host_offsets[i];
                 void *dst = static_cast<uint8_t *>(out.buffer->data()) + plan[i].second;
-                QWEN4_MODEL_CHECK(cudaMemcpy(dst, host, static_cast<size_t>(t->num_bytes),
-                                             cudaMemcpyHostToDevice),
-                                  "load_slab memcpy", device);
+                copy_tensor_to_device(rs.t, names[i], host, item_bytes[i], dst, device,
+                                      "load_slab memcpy");
             }
             return out;
         }
@@ -301,9 +305,11 @@ namespace lajilao::models::qwen4
         size_t ple_table_bytes = 0;
         size_t ple_row_bytes = 72;
         uint64_t ple_rows = 0;
+        int ple_table_quant = 20; // IQ4_NL or Q5_0
 
-        std::vector<uint8_t> embed_table; // 286 MB host copy of token_embd IQ4_NL
+        std::vector<uint8_t> embed_table; // host copy of token_embd (IQ4_NL or Q8_0)
         size_t embed_row_bytes = 1152;
+        int embed_quant = 20; // IQ4_NL or Q8_0
 
         int64_t ple_mult[3] = {0, 0, 0};
         int64_t ple_head_off[kPleHeads] = {};
@@ -316,6 +322,7 @@ namespace lajilao::models::qwen4
         std::vector<std::unique_ptr<DeviceBuffer>> layer_packed_slabs;
         std::vector<std::unique_ptr<LayerState>> states;
         std::unique_ptr<DeviceBuffer> head_slab;
+        std::unique_ptr<DeviceBuffer> out_weight_slab;
         std::unique_ptr<DeviceBuffer> head_packed_slab;
         Q8Packed out_hc_down_p;
         Q8Packed out_hc_up_p;
@@ -323,6 +330,8 @@ namespace lajilao::models::qwen4
         const float *out_hc_down = nullptr;
         const float *out_hc_up = nullptr;
         const void *out_weight = nullptr;
+        Q8Packed out_weight_q8;
+        int output_quant = 14; // Q6_K or Q8_0
 
         // Tensor-parallel (2 GPU) shards: [layer][rank].
         bool tp_mode = false;
@@ -333,6 +342,7 @@ namespace lajilao::models::qwen4
         std::vector<std::unique_ptr<DeviceBuffer>> tp_tc_slabs;
         std::vector<std::unique_ptr<DeviceBuffer>> tp_q4_slabs;
         std::vector<std::unique_ptr<DeviceBuffer>> ple_q4_slabs;
+        std::vector<std::unique_ptr<DeviceBuffer>> ple_q8_slabs;
         std::vector<std::unique_ptr<LayerState>> tp_states;
         std::array<std::unique_ptr<DeviceBuffer>, 2> tp_head_raw_slabs;
         std::array<std::unique_ptr<DeviceBuffer>, 2> tp_head_pack_slabs;
@@ -342,7 +352,9 @@ namespace lajilao::models::qwen4
         std::array<const float *, 2> tp_out_hc_norm{};
         std::array<const void *, 2> tp_out_weight{};
         std::array<const void *, 2> tp_out_weight_q4{};
+        std::array<Q8Packed, 2> tp_out_weight_q8;
         std::array<std::unique_ptr<DeviceBuffer>, 2> tp_head_q4_slabs;
+        std::array<std::unique_ptr<DeviceBuffer>, 2> tp_head_q8_slabs;
         std::array<std::unique_ptr<GraphExec>, 2> tp_graphs;
         bool tp_graph_on = false;
         std::array<std::vector<std::unique_ptr<GraphExec>>, 2> layer_graph_a;
@@ -561,11 +573,15 @@ namespace lajilao::models::qwen4
             const gguf::Tensor *te = idx.tensor("token_embd.weight");
             if (!te)
                 fail("missing token_embd.weight");
-            require_type(te, 20, "IQ4_NL");
+            if (te->type != 20 && te->type != 8)
+                fail("token_embd.weight has GGUF type " + std::to_string(te->type) +
+                     ", expected IQ4_NL or Q8_0");
             if (check_shape &&
                 (te->dims.size() != 2 || te->dims[0] != kHidden || te->dims[1] != kVocab))
                 fail("unexpected token_embd shape");
-            embed_row_bytes = static_cast<size_t>(kHidden / 32) * 18u;
+            embed_quant = static_cast<int>(te->type);
+            embed_row_bytes =
+                static_cast<size_t>(kHidden / 32) * (te->type == 20 ? 18u : 34u);
             embed_table.resize(static_cast<size_t>(te->num_bytes));
             std::memcpy(embed_table.data(), file.data() + idx.payload_offset + te->offset,
                         static_cast<size_t>(te->num_bytes));
@@ -579,11 +595,15 @@ namespace lajilao::models::qwen4
             const gguf::Tensor *pt = pidx.tensor("per_layer_token_embd.weight");
             if (!pt)
                 fail("PLE shard has no per_layer_token_embd.weight");
-            require_type(pt, 20, "IQ4_NL");
+            if (pt->type != 20 && pt->type != 6)
+                fail("per_layer_token_embd.weight has GGUF type " +
+                     std::to_string(pt->type) + ", expected IQ4_NL or Q5_0");
             if (pt->dims.size() != 2 || pt->dims[0] != kPleHeadDim)
                 fail("unexpected PLE table shape");
             ple_rows = pt->dims[1];
-            ple_row_bytes = static_cast<size_t>(kPleHeadDim / 32) * 18u;
+            ple_table_quant = static_cast<int>(pt->type);
+            ple_row_bytes =
+                static_cast<size_t>(kPleHeadDim / 32) * (pt->type == 20 ? 18u : 22u);
             ple_table = ple_file->data() + pidx.payload_offset + pt->offset;
             ple_table_bytes = static_cast<size_t>(pt->num_bytes);
             for (int h = 0; h < kPleHeads; ++h)
@@ -619,8 +639,14 @@ namespace lajilao::models::qwen4
             const std::string arch(idx.text("general.architecture").value_or(std::string_view{}));
             if (arch != "qwen4exp")
                 fail("unsupported architecture '" + arch + "' (expected qwen4exp)");
-            if (need_u64(idx, "qwen4exp.block_count") != kLayers)
-                fail("block_count is not 40");
+            const uint64_t block_count = need_u64(idx, "qwen4exp.block_count");
+            int n_mtp = 0;
+            if (const gguf::Value *nv = idx.attribute("qwen4exp.nextn_predict_layers"))
+                if (nv->numeric())
+                    n_mtp = static_cast<int>(nv->as_i64());
+            if (!(block_count == kLayers ||
+                  (n_mtp > 0 && block_count == static_cast<uint64_t>(kLayers + n_mtp))))
+                fail("unexpected block_count");
             if (need_u64(idx, "qwen4exp.embedding_length") != kHidden)
                 fail("embedding_length is not 2048");
             if (need_u64(idx, "qwen4exp.expert_count") != kExperts ||
@@ -632,6 +658,7 @@ namespace lajilao::models::qwen4
             eps = need_f32(idx, "qwen4exp.attention.layer_norm_rms_epsilon");
 
             load_ple_metadata(idx);
+            const bool direct_merged = idx.tensor("blk.0.attn_qkv_gate.weight") != nullptr;
             const auto rec = need_list_i64(idx, "qwen4exp.attention.recurrent_layers");
             if (static_cast<int>(rec.size()) < kLayers)
                 fail("recurrent_layers length mismatch");
@@ -648,13 +675,18 @@ namespace lajilao::models::qwen4
                 for (const auto &suffix : layer_tensor_suffixes(l, full))
                     names.push_back(p + suffix);
 
-                SlabLoad slab = load_slab(idx, model_file.data(), dev, names);
+                SlabLoad slab = load_slab(idx, model_file.data(), dev, names, direct_merged);
                 auto get = [&](const std::string &n) -> uint8_t *
                 {
                     return static_cast<uint8_t *>(slab.buffer->data()) + slab.offsets.at(n);
                 };
                 auto tget = [&](const std::string &n) -> const gguf::Tensor *
-                { return idx.tensor(n); };
+                {
+                    const TensorSlice rs = resolve_layer_slice(idx, n, direct_merged);
+                    if (!rs.t)
+                        fail("missing tensor '" + n + "'");
+                    return rs.t;
+                };
 
                 // Validate adjacency assumptions for fused GEMVs.
                 auto require_adjacent = [&](const std::string &a, const std::string &b)
@@ -775,8 +807,9 @@ namespace lajilao::models::qwen4
 
                 if (l == kPleLayer)
                 {
-                    lw.ple_key = reinterpret_cast<const uint16_t *>(get(p + "ple_key.weight"));
-                    lw.ple_value = reinterpret_cast<const uint16_t *>(get(p + "ple_value.weight"));
+                    const gguf::Tensor *tple_key = tget(p + "ple_key.weight");
+                    const gguf::Tensor *tple_value = tget(p + "ple_value.weight");
+                    const gguf::Tensor *tple_conv = tget(p + "ple_conv1d.weight");
                     lw.ple_conv1d =
                         reinterpret_cast<const uint16_t *>(get(p + "ple_conv1d.weight"));
                     lw.ple_norm_key =
@@ -785,13 +818,29 @@ namespace lajilao::models::qwen4
                         reinterpret_cast<const float *>(get(p + "ple_norm_query.weight"));
                     lw.ple_norm_conv =
                         reinterpret_cast<const float *>(get(p + "ple_norm_conv.weight"));
-                    require_type(tget(p + "ple_key.weight"), 30, "BF16");
-                    require_type(tget(p + "ple_value.weight"), 30, "BF16");
-                    require_type(tget(p + "ple_conv1d.weight"), 1, "F16");
                     require_type(tget(p + "ple_norm_key.weight"), 0, "F32");
                     require_type(tget(p + "ple_norm_query.weight"), 0, "F32");
                     require_type(tget(p + "ple_norm_conv.weight"), 0, "F32");
-                    build_ple_q4(lw, dev);
+                    if (tple_conv->type != 1 && tple_conv->type != 30)
+                        fail("ple_conv1d.weight has unsupported GGUF type " +
+                             std::to_string(tple_conv->type));
+                    if (tple_key->type == 8 && tple_value->type == 8)
+                    {
+                        lw.ple_key = nullptr;
+                        lw.ple_value = nullptr;
+                        build_ple_q8(lw, get(p + "ple_key.weight"), get(p + "ple_value.weight"),
+                                     dev);
+                    }
+                    else
+                    {
+                        require_type(tple_key, 30, "BF16");
+                        require_type(tple_value, 30, "BF16");
+                        lw.ple_key =
+                            reinterpret_cast<const uint16_t *>(get(p + "ple_key.weight"));
+                        lw.ple_value =
+                            reinterpret_cast<const uint16_t *>(get(p + "ple_value.weight"));
+                        build_ple_q4(lw, dev);
+                    }
                 }
 
                 // Build packed Q8_0 weight groups from the raw slab on the GPU.
@@ -862,8 +911,17 @@ namespace lajilao::models::qwen4
             // Final hyper-connection + LM head on the last layer's GPU.
             {
                 const int dev = layer_device[kLayers - 1];
+                const gguf::Tensor *tw = idx.tensor("output.weight");
+                if (!tw)
+                    fail("missing output.weight");
+                if (tw->type != 14 && tw->type != 8)
+                    fail("output.weight has GGUF type " + std::to_string(tw->type) +
+                         ", expected Q6_K or Q8_0");
+                output_quant = static_cast<int>(tw->type);
                 std::vector<std::string> names = {"output_hc_down.weight", "output_hc_up.weight",
-                                                  "output_hc_norm.weight", "output.weight"};
+                                                  "output_hc_norm.weight"};
+                if (tw->type == 14)
+                    names.push_back("output.weight");
                 SlabLoad slab = load_slab(idx, model_file.data(), dev, names);
                 auto get = [&](const std::string &n) -> uint8_t *
                 {
@@ -872,11 +930,41 @@ namespace lajilao::models::qwen4
                 out_hc_down = reinterpret_cast<const float *>(get("output_hc_down.weight"));
                 out_hc_up = reinterpret_cast<const float *>(get("output_hc_up.weight"));
                 out_hc_norm = reinterpret_cast<const float *>(get("output_hc_norm.weight"));
-                out_weight = get("output.weight");
                 require_type(idx.tensor("output_hc_down.weight"), 8, "Q8_0");
                 require_type(idx.tensor("output_hc_up.weight"), 8, "Q8_0");
                 require_type(idx.tensor("output_hc_norm.weight"), 0, "F32");
-                require_type(idx.tensor("output.weight"), 14, "Q6_K");
+                if (tw->type == 14)
+                {
+                    require_type(tw, 14, "Q6_K");
+                    out_weight = get("output.weight");
+                }
+                else
+                {
+                    if (tw->dims.size() != 2 || tw->dims[0] != kHidden ||
+                        tw->dims[1] != kVocab)
+                        fail("unexpected output.weight shape");
+                    Device(dev).set_current();
+                    auto raw = std::make_unique<DeviceBuffer>(dev, tw->num_bytes + 256u);
+                    QWEN4_MODEL_CHECK(
+                        cudaMemcpy(raw->data(), model_file.data() + idx.payload_offset + tw->offset,
+                                   static_cast<size_t>(tw->num_bytes), cudaMemcpyHostToDevice),
+                        "load head q8 raw", dev);
+                    const size_t qbytes = static_cast<size_t>(kVocab) * kHidden;
+                    const size_t dbytes = static_cast<size_t>(kVocab) * (kHidden / 32) * 2u;
+                    const size_t off_d = (qbytes + 255u) & ~static_cast<size_t>(255u);
+                    auto packed = std::make_unique<DeviceBuffer>(dev, off_d + dbytes + 256u);
+                    uint8_t *base = static_cast<uint8_t *>(packed->data());
+                    int8_t *q = reinterpret_cast<int8_t *>(base);
+                    uint16_t *d = reinterpret_cast<uint16_t *>(base + off_d);
+                    kernels::repack_q8_0(raw->data(), q, d, kHidden, kVocab, dev, nullptr);
+                    QWEN4_MODEL_CHECK(cudaDeviceSynchronize(), "head q8 build sync", dev);
+                    out_weight_q8.q = q;
+                    out_weight_q8.d = d;
+                    out_weight_q8.q4 = nullptr;
+                    out_weight_q8.K = kHidden;
+                    out_weight_q8.N = kVocab;
+                    out_weight_slab = std::move(packed);
+                }
                 head_slab = std::move(slab.buffer);
 
                 const size_t bytes_down = static_cast<size_t>(256) * 8192 +
@@ -918,6 +1006,51 @@ namespace lajilao::models::qwen4
                           << split_layer << "/" << (kLayers - split_layer) << ")\n";
             }
             // model_file mapping is closed here; embed_table and PLE mapping remain.
+        }
+
+        void build_ple_q8(LayerWeights &lw, const uint8_t *key_raw, const uint8_t *val_raw,
+                          int dev)
+        {
+            struct Mat
+            {
+                const uint8_t *raw;
+                int K;
+                int N;
+                Q8Packed *dst;
+            };
+            Mat mats[2] = {
+                {key_raw, kPleDim, kHcDim, &lw.ple_key_q},
+                {val_raw, kPleDim, kHidden, &lw.ple_value_q},
+            };
+            size_t off_q[2]{}, off_d[2]{};
+            size_t total = 0;
+            for (int i = 0; i < 2; ++i)
+            {
+                total = (total + 255u) & ~static_cast<size_t>(255u);
+                off_q[i] = total;
+                total += static_cast<size_t>(mats[i].N) * mats[i].K;
+                off_d[i] = total;
+                total += static_cast<size_t>(mats[i].N) * (mats[i].K / 32) * 2u;
+            }
+            auto slab = std::make_unique<DeviceBuffer>(dev, total + 256u);
+            uint8_t *base = static_cast<uint8_t *>(slab->data());
+            Device(dev).set_current();
+            for (int i = 0; i < 2; ++i)
+            {
+                const int K = mats[i].K;
+                const int N = mats[i].N;
+                int8_t *q = reinterpret_cast<int8_t *>(base + off_q[i]);
+                uint16_t *d = reinterpret_cast<uint16_t *>(base + off_d[i]);
+                kernels::repack_q8_0(mats[i].raw, q, d, K, N, dev, nullptr);
+                mats[i].dst->q = q;
+                mats[i].dst->d = d;
+                mats[i].dst->K = K;
+                mats[i].dst->N = N;
+                mats[i].dst->tc = nullptr;
+                mats[i].dst->q4 = nullptr;
+            }
+            QWEN4_MODEL_CHECK(cudaDeviceSynchronize(), "PLE Q8 build sync", dev);
+            ple_q8_slabs.push_back(std::move(slab));
         }
 
         void build_ple_q4(LayerWeights &lw, int dev)
@@ -1019,39 +1152,8 @@ namespace lajilao::models::qwen4
                 };
                 auto resolve_tensor = [&](const std::string &n) -> ResolvedTensor
                 {
-                    if (const gguf::Tensor *t = idx.tensor(n))
-                    {
-                        const int rows =
-                            t->dims.size() > 1 ? static_cast<int>(t->dims[1]) : 1;
-                        return {t, 0, rows};
-                    }
-                    if (!tp_direct_unsloth)
-                        return {};
-                    const std::string suffix = n.substr(p.size());
-                    auto merged = [&](const char *src_suffix, int r0, int rows) -> ResolvedTensor
-                    {
-                        const gguf::Tensor *t = idx.tensor(p + src_suffix);
-                        if (!t)
-                            return {};
-                        return {t, r0, rows};
-                    };
-                    if (suffix == "hc_attn_down.weight")
-                        return merged("hc_attn_down_inject.weight", 0, kHcRank);
-                    if (suffix == "hc_attn_inject.weight")
-                        return merged("hc_attn_down_inject.weight", kHcRank, kHc);
-                    if (suffix == "hc_ffn_down.weight")
-                        return merged("hc_ffn_down_inject.weight", 0, kHcRank);
-                    if (suffix == "hc_ffn_inject.weight")
-                        return merged("hc_ffn_down_inject.weight", kHcRank, kHc);
-                    if (suffix == "attn_qkv.weight")
-                        return merged("attn_qkv_gate.weight", 0, kGdnConvDim);
-                    if (suffix == "attn_gate.weight")
-                        return merged("attn_qkv_gate.weight", kGdnConvDim, kGdnValDim);
-                    if (suffix == "ssm_beta.weight")
-                        return merged("ssm_beta_alpha.weight", 0, kGdnVHeads);
-                    if (suffix == "ssm_alpha.weight")
-                        return merged("ssm_beta_alpha.weight", kGdnVHeads, kGdnVHeads);
-                    return {};
+                    const TensorSlice rs = resolve_layer_slice(idx, n, tp_direct_unsloth);
+                    return {rs.t, rs.row_start, rs.rows};
                 };
                 std::vector<std::string> names;
                 for (const auto &suffix : layer_tensor_suffixes(l, full))
@@ -1156,9 +1258,9 @@ namespace lajilao::models::qwen4
                         {
                             const PermItem &pi = pitem[ci++];
                             void *dst = static_cast<uint8_t *>(rawbuf->data()) + poff[n];
-                            QWEN4_MODEL_CHECK(cudaMemcpy(dst, pi.host, pi.bytes,
-                                                         cudaMemcpyHostToDevice),
-                                              "load_tp raw", dev);
+                            const gguf::Tensor *t = idx.tensor(n);
+                            copy_tensor_to_device(t, n, pi.host, pi.bytes, dst, dev,
+                                                  "load_tp raw");
                         }
                         for (const auto &n : exp_names)
                         {
@@ -1251,9 +1353,13 @@ namespace lajilao::models::qwen4
                     lw.down_quant = static_cast<int>(dq);
                     if (l == kPleLayer)
                     {
-                        lw.ple_key = reinterpret_cast<const uint16_t *>(rget(p + "ple_key.weight"));
-                        lw.ple_value =
-                            reinterpret_cast<const uint16_t *>(rget(p + "ple_value.weight"));
+                        const gguf::Tensor *tple_key = idx.tensor(p + "ple_key.weight");
+                        const gguf::Tensor *tple_value = idx.tensor(p + "ple_value.weight");
+                        const gguf::Tensor *tple_conv = idx.tensor(p + "ple_conv1d.weight");
+                        const bool ple_q8 = tple_key && tple_value &&
+                                            tple_key->type == 8 && tple_value->type == 8;
+                        if (!tple_conv || (tple_conv->type != 1 && tple_conv->type != 30))
+                            fail("ple_conv1d.weight has unsupported GGUF type");
                         lw.ple_conv1d =
                             reinterpret_cast<const uint16_t *>(rget(p + "ple_conv1d.weight"));
                         lw.ple_norm_key =
@@ -1262,7 +1368,14 @@ namespace lajilao::models::qwen4
                             reinterpret_cast<const float *>(rget(p + "ple_norm_query.weight"));
                         lw.ple_norm_conv =
                             reinterpret_cast<const float *>(rget(p + "ple_norm_conv.weight"));
-                        build_ple_q4(lw, dev);
+                        if (!ple_q8)
+                        {
+                            lw.ple_key =
+                                reinterpret_cast<const uint16_t *>(rget(p + "ple_key.weight"));
+                            lw.ple_value =
+                                reinterpret_cast<const uint16_t *>(rget(p + "ple_value.weight"));
+                            build_ple_q4(lw, dev);
+                        }
                     }
                     tp_raw_slabs.push_back(std::move(rawbuf));
 
@@ -1335,6 +1448,16 @@ namespace lajilao::models::qwen4
                                {pfx + "ffn_up_shexp.weight", 0, 512, kHidden, 0, 512}});
                     add_group(&lw.shared_down, kSharedFfn, kHidden,
                               {{pfx + "ffn_down_shexp.weight", 0, kHidden, kSharedFfn, 0, 0}});
+                    if (l == kPleLayer && idx.tensor(p + "ple_key.weight") &&
+                        idx.tensor(p + "ple_value.weight") &&
+                        idx.tensor(p + "ple_key.weight")->type == 8 &&
+                        idx.tensor(p + "ple_value.weight")->type == 8)
+                    {
+                        add_group(&lw.ple_key_q, kPleDim, kHcDim,
+                                  {{pfx + "ple_key.weight", 0, kHcDim, kPleDim, 0, 0}});
+                        add_group(&lw.ple_value_q, kPleDim, kHidden,
+                                  {{pfx + "ple_value.weight", 0, kHidden, kPleDim, 0, 0}});
+                    }
                     size_t pcur = 0;
                     for (auto &g : groups)
                     {
@@ -1420,9 +1543,20 @@ namespace lajilao::models::qwen4
                         Device(dev).set_current();
                         QWEN4_MODEL_CHECK(cudaDeviceSynchronize(), "q4 pre sync rank",
                                           dev);
+                        const bool ple_q8_layer =
+                            l == kPleLayer && idx.tensor(p + "ple_key.weight") &&
+                            idx.tensor(p + "ple_value.weight") &&
+                            idx.tensor(p + "ple_key.weight")->type == 8 &&
+                            idx.tensor(p + "ple_value.weight")->type == 8;
                         for (size_t gi = 0; gi < groups.size(); ++gi)
                         {
                             auto &g = groups[gi];
+                            if (ple_q8_layer &&
+                                (g.dst == &lw.ple_key_q || g.dst == &lw.ple_value_q))
+                            {
+                                g.dst->q4 = nullptr;
+                                continue;
+                            }
                             uint8_t *dst = q4base + qoff[gi];
                             kernels::quantize_q8_to_q4k(g.dst->q, g.dst->d, dst, g.K, g.N, dev,
                                                         nullptr);
@@ -1506,53 +1640,107 @@ namespace lajilao::models::qwen4
                     if (!tn || !tw)
                         fail("missing head tensors");
                     require_type(tn, 0, "F32");
-                    require_type(tw, 14, "Q6_K");
+                    if (tw->type != 14 && tw->type != 8)
+                        fail("output.weight has GGUF type " + std::to_string(tw->type) +
+                             ", expected Q6_K or Q8_0");
+                    output_quant = static_cast<int>(tw->type);
                     const size_t norm_b = static_cast<size_t>(tn->num_bytes);
-                    const size_t half_w = static_cast<size_t>(tw->num_bytes) / 2u;
                     const int head_rows = kVocab / 2;
                     const int head_nb = kHidden / 256;
-                    const size_t padded_half =
-                        static_cast<size_t>(head_rows) * static_cast<size_t>(head_nb) * 224u;
-                    const size_t off_w = (norm_b + 255u) & ~static_cast<size_t>(255u);
-                    const size_t total_h = (off_w + padded_half + 255u) & ~static_cast<size_t>(255u);
-                    auto hb = std::make_unique<DeviceBuffer>(dev, total_h);
-                    uint8_t *hbase = static_cast<uint8_t *>(hb->data());
                     Device(dev).set_current();
-                    QWEN4_MODEL_CHECK(cudaMemcpy(hbase,
-                                                 model_file.data() + idx.payload_offset + tn->offset,
-                                                 norm_b, cudaMemcpyHostToDevice),
-                                      "load_tp head norm", dev);
-                    const uint8_t *whost = model_file.data() + idx.payload_offset + tw->offset +
-                                           static_cast<size_t>(rank) * half_w;
+                    if (tw->type == 14)
                     {
-                        std::vector<uint8_t> hpad(padded_half);
-                        const size_t nblk = static_cast<size_t>(head_rows) *
-                                            static_cast<size_t>(head_nb);
-                        for (size_t b = 0; b < nblk; ++b)
-                            std::memcpy(hpad.data() + b * 224u, whost + b * 210u, 210u);
-                        QWEN4_MODEL_CHECK(cudaMemcpy(hbase + off_w, hpad.data(), padded_half,
-                                                     cudaMemcpyHostToDevice),
-                                          "load_tp head weight", dev);
+                        const size_t half_w = static_cast<size_t>(tw->num_bytes) / 2u;
+                        const size_t padded_half =
+                            static_cast<size_t>(head_rows) * static_cast<size_t>(head_nb) * 224u;
+                        const size_t off_w = (norm_b + 255u) & ~static_cast<size_t>(255u);
+                        const size_t total_h =
+                            (off_w + padded_half + 255u) & ~static_cast<size_t>(255u);
+                        auto hb = std::make_unique<DeviceBuffer>(dev, total_h);
+                        uint8_t *hbase = static_cast<uint8_t *>(hb->data());
+                        QWEN4_MODEL_CHECK(
+                            cudaMemcpy(hbase,
+                                       model_file.data() + idx.payload_offset + tn->offset,
+                                       norm_b, cudaMemcpyHostToDevice),
+                            "load_tp head norm", dev);
+                        const uint8_t *whost = model_file.data() + idx.payload_offset + tw->offset +
+                                               static_cast<size_t>(rank) * half_w;
+                        {
+                            std::vector<uint8_t> hpad(padded_half);
+                            const size_t nblk = static_cast<size_t>(head_rows) *
+                                                static_cast<size_t>(head_nb);
+                            for (size_t b = 0; b < nblk; ++b)
+                                std::memcpy(hpad.data() + b * 224u, whost + b * 210u, 210u);
+                            QWEN4_MODEL_CHECK(cudaMemcpy(hbase + off_w, hpad.data(), padded_half,
+                                                         cudaMemcpyHostToDevice),
+                                              "load_tp head weight", dev);
+                        }
+                        tp_out_hc_norm[rank] = reinterpret_cast<const float *>(hbase);
+                        tp_out_weight[rank] = hbase + off_w;
+                        tp_head_raw_slabs[rank] = std::move(hb);
+                        {
+                            const size_t q6bytes = static_cast<size_t>(head_rows) *
+                                                   static_cast<size_t>(head_nb) * 210u;
+                            const size_t q4bytes = static_cast<size_t>(head_rows) *
+                                                   static_cast<size_t>(head_nb) * 144u;
+                            auto rawq6 = std::make_unique<DeviceBuffer>(dev, q6bytes + 256u);
+                            auto q4slab = std::make_unique<DeviceBuffer>(dev, q4bytes + 256u);
+                            Device(dev).set_current();
+                            QWEN4_MODEL_CHECK(cudaMemcpy(rawq6->data(), whost, q6bytes,
+                                                         cudaMemcpyHostToDevice),
+                                              "load_tp head q6 raw", dev);
+                            kernels::convert_q6k_to_q4k(
+                                rawq6->data(), static_cast<uint8_t *>(q4slab->data()), kHidden,
+                                head_rows, dev, nullptr);
+                            QWEN4_MODEL_CHECK(cudaDeviceSynchronize(), "head q4 convert sync",
+                                              dev);
+                            tp_out_weight_q4[rank] = q4slab->data();
+                            tp_head_q4_slabs[rank] = std::move(q4slab);
+                        }
                     }
-                    tp_out_hc_norm[rank] = reinterpret_cast<const float *>(hbase);
-                    tp_out_weight[rank] = hbase + off_w;
-                    tp_head_raw_slabs[rank] = std::move(hb);
+                    else
                     {
-                        const size_t q6bytes = static_cast<size_t>(head_rows) *
-                                               static_cast<size_t>(head_nb) * 210u;
-                        const size_t q4bytes = static_cast<size_t>(head_rows) *
-                                               static_cast<size_t>(head_nb) * 144u;
-                        auto rawq6 = std::make_unique<DeviceBuffer>(dev, q6bytes + 256u);
-                        auto q4slab = std::make_unique<DeviceBuffer>(dev, q4bytes + 256u);
-                        Device(dev).set_current();
-                        QWEN4_MODEL_CHECK(cudaMemcpy(rawq6->data(), whost, q6bytes,
+                        if (tw->dims.size() != 2 || tw->dims[0] != kHidden ||
+                            tw->dims[1] != kVocab)
+                            fail("unexpected output.weight shape");
+                        auto normbuf = std::make_unique<DeviceBuffer>(dev, norm_b + 256u);
+                        QWEN4_MODEL_CHECK(
+                            cudaMemcpy(normbuf->data(),
+                                       model_file.data() + idx.payload_offset + tn->offset,
+                                       norm_b, cudaMemcpyHostToDevice),
+                            "load_tp head norm", dev);
+                        tp_out_hc_norm[rank] = reinterpret_cast<const float *>(normbuf->data());
+                        tp_head_raw_slabs[rank] = std::move(normbuf);
+
+                        const size_t row_bytes = static_cast<size_t>(kHidden / 32) * 34u;
+                        const size_t raw_half =
+                            static_cast<size_t>(head_rows) * row_bytes;
+                        const size_t qbytes = static_cast<size_t>(head_rows) * kHidden;
+                        const size_t dbytes =
+                            static_cast<size_t>(head_rows) * (kHidden / 32) * 2u;
+                        const size_t off_d = (qbytes + 255u) & ~static_cast<size_t>(255u);
+                        auto packslab =
+                            std::make_unique<DeviceBuffer>(dev, off_d + dbytes + 256u);
+                        uint8_t *pbase = static_cast<uint8_t *>(packslab->data());
+                        int8_t *q = reinterpret_cast<int8_t *>(pbase);
+                        uint16_t *d = reinterpret_cast<uint16_t *>(pbase + off_d);
+                        auto rawtmp = std::make_unique<DeviceBuffer>(dev, raw_half + 256u);
+                        const uint8_t *whost =
+                            model_file.data() + idx.payload_offset + tw->offset +
+                            static_cast<size_t>(rank) * raw_half;
+                        QWEN4_MODEL_CHECK(cudaMemcpy(rawtmp->data(), whost, raw_half,
                                                      cudaMemcpyHostToDevice),
-                                          "load_tp head q6 raw", dev);
-                        kernels::convert_q6k_to_q4k(rawq6->data(), static_cast<uint8_t *>(q4slab->data()),
-                                                    kHidden, head_rows, dev, nullptr);
-                        QWEN4_MODEL_CHECK(cudaDeviceSynchronize(), "head q4 convert sync", dev);
-                        tp_out_weight_q4[rank] = q4slab->data();
-                        tp_head_q4_slabs[rank] = std::move(q4slab);
+                                          "load_tp head q8 raw", dev);
+                        kernels::repack_q8_0(rawtmp->data(), q, d, kHidden, head_rows, dev,
+                                             nullptr);
+                        QWEN4_MODEL_CHECK(cudaDeviceSynchronize(), "head q8 build sync", dev);
+                        Q8Packed &hp = tp_out_weight_q8[rank];
+                        hp.q = q;
+                        hp.d = d;
+                        hp.q4 = nullptr;
+                        hp.K = kHidden;
+                        hp.N = head_rows;
+                        tp_head_q8_slabs[rank] = std::move(packslab);
                     }
                     tp_head_logits[rank] = std::make_unique<DeviceBuffer>(
                         dev, static_cast<size_t>(kVocab / 2) * sizeof(float));
@@ -1793,7 +1981,10 @@ namespace lajilao::models::qwen4
                     const uint64_t row = mixed % static_cast<uint64_t>(ple_head_vocab[h]) +
                                          static_cast<uint64_t>(ple_head_off[h]);
                     const uint8_t *src = ple_table + row * ple_row_bytes;
-                    dequant_iq4_nl_row(src, kPleHeadDim, out + h * kPleHeadDim);
+                    if (ple_table_quant == 6)
+                        host_dequant::q5_0_row(src, kPleHeadDim, out + h * kPleHeadDim);
+                    else
+                        host_dequant::iq4_nl_row(src, kPleHeadDim, out + h * kPleHeadDim);
                 }
             }
         }
@@ -1814,7 +2005,10 @@ namespace lajilao::models::qwen4
         void compute_token_embedding(int32_t token, float *out)
         {
             const uint8_t *row = embed_table.data() + static_cast<size_t>(token) * embed_row_bytes;
-            dequant_iq4_nl_row(row, kHidden, out);
+            if (embed_quant == 8)
+                host_dequant::q8_0_row(row, kHidden, out);
+            else
+                host_dequant::iq4_nl_row(row, kHidden, out);
         }
 
         void init_residual_from_token(int32_t token, float *h_host)
@@ -2189,7 +2383,11 @@ namespace lajilao::models::qwen4
             kernels::hc_up_finalize(tp_out_hc_up_p[rank], w.lo_raw, w.xn, w.x, w.xq_x_q,
                                     w.xq_x_d, w.xq_x, kHidden, dev, s);
             float *dst = tp_head_logits[rank]->as<float>();
-            if (tp_out_weight_q4[rank] != nullptr)
+            if (tp_out_weight_q8[rank].q != nullptr)
+            {
+                kernels::gemv_q8_0(tp_out_weight_q8[rank], w.xq_x_q, w.xq_x_d, dst, dev, s);
+            }
+            else if (tp_out_weight_q4[rank] != nullptr)
             {
                 Q8Packed hp;
                 hp.q4 = const_cast<uint8_t *>(static_cast<const uint8_t *>(tp_out_weight_q4[rank]));
@@ -2441,6 +2639,14 @@ namespace lajilao::models::qwen4
                 fail("spec depth must be in [1, 15]");
             if (embed_table.empty())
                 fail("MTP: token embedding table is empty");
+            if (embed_quant != 20 || output_quant != 14)
+            {
+                mtp_warn_once("MTP sidecar requires IQ4_NL token_embd + Q6_K output; falling back "
+                              "to normal decode");
+                if (tp_mode && opt.lookup)
+                    setup_snapshots();
+                return;
+            }
             const int ctx = std::min(opt.context, kQsaSelectionWidth);
             try
             {
@@ -2762,8 +2968,13 @@ namespace lajilao::models::qwen4
                         kernels::hc_finalize_batch(b.ple_buf, b.xn, b.x, b.xq_x_q, b.xq_x_d,
                                                    b.xq_x, kHidden, T, dev, s);
                         float *logits_b = tp_verify_logits[rank]->as<float>();
-                        kernels::gemv_q6_k_rows_padded(tp_out_weight[rank], b.xq_x, logits_b,
-                                                    kHidden, kVocab / 2, T, dev, s);
+                        if (tp_out_weight_q8[rank].q != nullptr)
+                            kernels::gemv_q8_0_batch(tp_out_weight_q8[rank], b.xq_x_q,
+                                                     b.xq_x_d, logits_b, T, dev, s);
+                        else
+                            kernels::gemv_q6_k_rows_padded(tp_out_weight[rank], b.xq_x,
+                                                           logits_b, kHidden, kVocab / 2, T,
+                                                           dev, s);
                         kernels::argmax_f32_rows(logits_b, T, kVocab / 2,
                                                  tp_verify_idx[rank]->as<int32_t>(),
                                                  tp_verify_val[rank]->as<float>(), dev, s);
@@ -2786,9 +2997,13 @@ namespace lajilao::models::qwen4
                             tp_out_hc_up_p[rank], w.lo_raw,
                             b.xn + static_cast<size_t>(tt) * kHcDim, w.x, w.xq_x_q, w.xq_x_d,
                             w.xq_x, kHidden, dev, s);
-                        kernels::gemv_q6_k_padded(tp_out_weight[rank], w.xq_x,
-                                                  tp_head_logits[rank]->as<float>(), kHidden,
-                                                  kVocab / 2, dev, s);
+                        if (tp_out_weight_q8[rank].q != nullptr)
+                            kernels::gemv_q8_0(tp_out_weight_q8[rank], w.xq_x_q, w.xq_x_d,
+                                               tp_head_logits[rank]->as<float>(), dev, s);
+                        else
+                            kernels::gemv_q6_k_padded(tp_out_weight[rank], w.xq_x,
+                                                      tp_head_logits[rank]->as<float>(),
+                                                      kHidden, kVocab / 2, dev, s);
                         kernels::argmax_f32_val(tp_head_logits[rank]->as<float>(), kVocab / 2,
                                                 w.head_idx, w.head_val, dev, s);
                     }
@@ -3150,7 +3365,12 @@ namespace lajilao::models::qwen4
                 kernels::gemv_q8_0(out_hc_down_p, w.xq_xn_q, w.xq_xn_d, w.lo_raw, dev, s);
                 kernels::hc_up_finalize(out_hc_up_p, w.lo_raw, w.xn, w.x, w.xq_x_q, w.xq_x_d,
                                         w.xq_x, kHidden, dev, s);
-                kernels::gemv_q6_k(out_weight, w.xq_x, w.head_logits, kHidden, kVocab, dev, s);
+                if (out_weight_q8.q != nullptr)
+                    kernels::gemv_q8_0(out_weight_q8, w.xq_x_q, w.xq_x_d, w.head_logits, dev,
+                                       s);
+                else
+                    kernels::gemv_q6_k(out_weight, w.xq_x, w.head_logits, kHidden, kVocab, dev,
+                                       s);
                 kernels::argmax_f32(w.head_logits, kVocab, w.argmax, dev, s);
             }
             stream(dev).synchronize();

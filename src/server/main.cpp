@@ -5,6 +5,7 @@
 #include "lajilao/server/web_assets.hpp"
 
 #include "lajilao/server/chat_template.hpp"
+#include "lajilao/server/gpu_control.hpp"
 #include "lajilao/server/http.hpp"
 #include "lajilao/server/model_config.hpp"
 #include "lajilao/server/openai.hpp"
@@ -14,6 +15,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +28,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <sys/wait.h>
 #include <thread>
 #include <vector>
 
@@ -250,6 +253,19 @@ namespace
                                       nvmlGpuTopologyLevel_t *) = nullptr;
         nvmlReturn_t (*nvlink_state)(nvmlDevice_t, unsigned int, nvmlEnableState_t *) = nullptr;
         nvmlReturn_t (*nvlink_remote_pci)(nvmlDevice_t, unsigned int, nvmlPciInfo_t *) = nullptr;
+        const char *(*error_string)(nvmlReturn_t) = nullptr;
+        nvmlReturn_t (*power_limit)(nvmlDevice_t, unsigned int *) = nullptr;
+        nvmlReturn_t (*power_default_limit)(nvmlDevice_t, unsigned int *) = nullptr;
+        nvmlReturn_t (*power_limit_constraints)(nvmlDevice_t, unsigned int *, unsigned int *) = nullptr;
+        nvmlReturn_t (*set_power_limit)(nvmlDevice_t, unsigned int) = nullptr;
+        nvmlReturn_t (*clock_info)(nvmlDevice_t, nvmlClockType_t, unsigned int *) = nullptr;
+        nvmlReturn_t (*max_clock_info)(nvmlDevice_t, nvmlClockType_t, unsigned int *) = nullptr;
+        nvmlReturn_t (*set_gpu_locked_clocks)(nvmlDevice_t, unsigned int, unsigned int) = nullptr;
+        nvmlReturn_t (*reset_gpu_locked_clocks)(nvmlDevice_t) = nullptr;
+        nvmlReturn_t (*fan_speed)(nvmlDevice_t, unsigned int *) = nullptr;
+        nvmlReturn_t (*num_fans)(nvmlDevice_t, unsigned int *) = nullptr;
+        nvmlReturn_t (*set_fan_speed)(nvmlDevice_t, unsigned int, unsigned int) = nullptr;
+        nvmlReturn_t (*set_default_fan_speed)(nvmlDevice_t, unsigned int) = nullptr;
     };
 
     NvmlApi &nvml_api()
@@ -287,6 +303,30 @@ namespace
                 reinterpret_cast<decltype(out.nvlink_state)>(sym("nvmlDeviceGetNvLinkState"));
             out.nvlink_remote_pci = reinterpret_cast<decltype(out.nvlink_remote_pci)>(
                 sym("nvmlDeviceGetNvLinkRemotePciInfo_v2"));
+            out.error_string =
+                reinterpret_cast<decltype(out.error_string)>(sym("nvmlErrorString"));
+            out.power_limit =
+                reinterpret_cast<decltype(out.power_limit)>(sym("nvmlDeviceGetPowerManagementLimit"));
+            out.power_default_limit = reinterpret_cast<decltype(out.power_default_limit)>(
+                sym("nvmlDeviceGetPowerManagementDefaultLimit"));
+            out.power_limit_constraints = reinterpret_cast<decltype(out.power_limit_constraints)>(
+                sym("nvmlDeviceGetPowerManagementLimitConstraints"));
+            out.set_power_limit = reinterpret_cast<decltype(out.set_power_limit)>(
+                sym("nvmlDeviceSetPowerManagementLimit"));
+            out.clock_info = reinterpret_cast<decltype(out.clock_info)>(
+                sym("nvmlDeviceGetClockInfo"));
+            out.max_clock_info = reinterpret_cast<decltype(out.max_clock_info)>(
+                sym("nvmlDeviceGetMaxClockInfo"));
+            out.set_gpu_locked_clocks = reinterpret_cast<decltype(out.set_gpu_locked_clocks)>(
+                sym("nvmlDeviceSetGpuLockedClocks"));
+            out.reset_gpu_locked_clocks = reinterpret_cast<decltype(out.reset_gpu_locked_clocks)>(
+                sym("nvmlDeviceResetGpuLockedClocks"));
+            out.fan_speed = reinterpret_cast<decltype(out.fan_speed)>(sym("nvmlDeviceGetFanSpeed"));
+            out.num_fans = reinterpret_cast<decltype(out.num_fans)>(sym("nvmlDeviceGetNumFans"));
+            out.set_fan_speed =
+                reinterpret_cast<decltype(out.set_fan_speed)>(sym("nvmlDeviceSetFanSpeed_v2"));
+            out.set_default_fan_speed = reinterpret_cast<decltype(out.set_default_fan_speed)>(
+                sym("nvmlDeviceSetDefaultFanSpeed_v2"));
             if (!out.init || !out.device_count || !out.handle_by_index || !out.utilization ||
                 !out.temperature || !out.power || out.init() != NVML_SUCCESS)
                 return NvmlApi{};
@@ -350,6 +390,34 @@ namespace
                     unsigned int power_mw = 0;
                     if (nvml.power(handle, &power_mw) == NVML_SUCCESS)
                         gpu["power_w"] = static_cast<double>(power_mw) / 1000.0;
+                    unsigned int power_limit_mw = 0;
+                    if (nvml.power_limit &&
+                        nvml.power_limit(handle, &power_limit_mw) == NVML_SUCCESS)
+                        gpu["power_limit_w"] = static_cast<double>(power_limit_mw) / 1000.0;
+                    unsigned int power_default_mw = 0;
+                    if (nvml.power_default_limit &&
+                        nvml.power_default_limit(handle, &power_default_mw) == NVML_SUCCESS)
+                        gpu["power_default_w"] = static_cast<double>(power_default_mw) / 1000.0;
+                    unsigned int power_min_mw = 0, power_max_mw = 0;
+                    if (nvml.power_limit_constraints &&
+                        nvml.power_limit_constraints(handle, &power_min_mw, &power_max_mw) ==
+                            NVML_SUCCESS)
+                    {
+                        gpu["power_min_w"] = static_cast<double>(power_min_mw) / 1000.0;
+                        gpu["power_max_w"] = static_cast<double>(power_max_mw) / 1000.0;
+                    }
+                    unsigned int clock_mhz = 0;
+                    if (nvml.clock_info &&
+                        nvml.clock_info(handle, NVML_CLOCK_GRAPHICS, &clock_mhz) == NVML_SUCCESS)
+                        gpu["clock_mhz"] = clock_mhz;
+                    unsigned int clock_max_mhz = 0;
+                    if (nvml.max_clock_info &&
+                        nvml.max_clock_info(handle, NVML_CLOCK_GRAPHICS, &clock_max_mhz) ==
+                            NVML_SUCCESS)
+                        gpu["clock_max_mhz"] = clock_max_mhz;
+                    unsigned int fan_percent = 0;
+                    if (nvml.fan_speed && nvml.fan_speed(handle, &fan_percent) == NVML_SUCCESS)
+                        gpu["fan_percent"] = fan_percent;
                     unsigned int link_val = 0;
                     if (nvml.pcie_gen && nvml.pcie_gen(handle, &link_val) == NVML_SUCCESS)
                         gpu["pcie_gen"] = link_val;
@@ -488,6 +556,202 @@ namespace
             }
         }
         return out;
+    }
+
+    std::string nvml_error_text(const NvmlApi &nvml, nvmlReturn_t rc)
+    {
+        if (nvml.error_string)
+        {
+            const char *text = nvml.error_string(rc);
+            if (text && text[0] != '\0')
+                return text;
+        }
+        return "NVML error " + std::to_string(static_cast<int>(rc));
+    }
+
+    bool run_command_capture(const std::string &cmd, std::string &output)
+    {
+        output.clear();
+        FILE *pipe = ::popen((cmd + " 2>&1").c_str(), "r");
+        if (!pipe)
+        {
+            output = "failed to start command";
+            return false;
+        }
+        char buf[256];
+        while (std::fgets(buf, sizeof(buf), pipe))
+            output += buf;
+        const int status = ::pclose(pipe);
+        const bool exited_ok = status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        while (!output.empty() &&
+               (output.back() == '\n' || output.back() == '\r' || output.back() == ' '))
+            output.pop_back();
+        return exited_ok;
+    }
+
+    bool smi_query_number(int gpu, const char *field, double &out)
+    {
+        std::ostringstream cmd;
+        cmd << "nvidia-smi -i " << gpu << " --query-gpu=" << field
+            << " --format=csv,noheader,nounits";
+        std::string output;
+        if (!run_command_capture(cmd.str(), output))
+            return false;
+        try
+        {
+            size_t used = 0;
+            const double value = std::stod(output, &used);
+            if (used == 0 || !std::isfinite(value))
+                return false;
+            out = value;
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    bool apply_gpu_control(int index, const lajilao::server::GpuControlRequest &req,
+                           std::string &error)
+    {
+        NvmlApi &nvml = nvml_api();
+        if (!nvml.ok)
+        {
+            error = "NVML is not available";
+            return false;
+        }
+        nvmlDevice_t handle = nullptr;
+        if (nvml.handle_by_index(static_cast<unsigned>(index), &handle) != NVML_SUCCESS ||
+            !handle)
+        {
+            error = "GPU " + std::to_string(index) + ": handle unavailable";
+            return false;
+        }
+        const std::string prefix = "GPU " + std::to_string(index) + ": ";
+
+        if (req.power.present)
+        {
+            unsigned int limit_mw = 0;
+            if (req.power.automatic)
+            {
+                if (!nvml.power_default_limit ||
+                    nvml.power_default_limit(handle, &limit_mw) != NVML_SUCCESS)
+                {
+                    double default_w = 0.0;
+                    if (!smi_query_number(index, "power.default_limit", default_w))
+                    {
+                        error = prefix + "cannot query default power limit";
+                        return false;
+                    }
+                    limit_mw = static_cast<unsigned int>(
+                        std::llround(default_w * 1000.0));
+                }
+            }
+            else
+            {
+                limit_mw = static_cast<unsigned int>(
+                    std::llround(req.power.value * 1000.0));
+                unsigned int min_mw = 0, max_mw = 0;
+                if (nvml.power_limit_constraints &&
+                    nvml.power_limit_constraints(handle, &min_mw, &max_mw) == NVML_SUCCESS &&
+                    (limit_mw < min_mw || limit_mw > max_mw))
+                {
+                    error = prefix + "power_limit_w out of range (" +
+                            std::to_string(min_mw / 1000) + ".." +
+                            std::to_string(max_mw / 1000) + " W)";
+                    return false;
+                }
+            }
+            const bool nvml_ok =
+                nvml.set_power_limit && nvml.set_power_limit(handle, limit_mw) == NVML_SUCCESS;
+            if (!nvml_ok)
+            {
+                std::ostringstream cmd;
+                cmd << "nvidia-smi -i " << index << " -pl "
+                    << static_cast<long long>(std::llround(static_cast<double>(limit_mw) / 1000.0));
+                std::string output;
+                if (!run_command_capture(cmd.str(), output))
+                {
+                    error = prefix + "set power limit failed: " +
+                            (output.empty() ? "NVML/nvidia-smi error" : output);
+                    return false;
+                }
+            }
+        }
+
+        if (req.clock.present)
+        {
+            if (req.clock.automatic)
+            {
+                const bool nvml_ok = nvml.reset_gpu_locked_clocks &&
+                                     nvml.reset_gpu_locked_clocks(handle) == NVML_SUCCESS;
+                if (!nvml_ok)
+                {
+                    std::ostringstream cmd;
+                    cmd << "nvidia-smi -i " << index << " -rgc";
+                    std::string output;
+                    if (!run_command_capture(cmd.str(), output))
+                    {
+                        error = prefix + "reset clock failed: " +
+                                (output.empty() ? "NVML/nvidia-smi error" : output);
+                        return false;
+                    }
+                }
+            }
+            else
+            {
+                const unsigned int mhz = static_cast<unsigned int>(
+                    std::llround(req.clock.value));
+                const bool nvml_ok =
+                    nvml.set_gpu_locked_clocks &&
+                    nvml.set_gpu_locked_clocks(handle, mhz, mhz) == NVML_SUCCESS;
+                if (!nvml_ok)
+                {
+                    std::ostringstream cmd;
+                    cmd << "nvidia-smi -i " << index << " -lgc " << mhz << "," << mhz;
+                    std::string output;
+                    if (!run_command_capture(cmd.str(), output))
+                    {
+                        error = prefix + "set clock failed: " +
+                                (output.empty() ? "NVML/nvidia-smi error" : output);
+                        return false;
+                    }
+                }
+            }
+        }
+
+        if (req.fan.present)
+        {
+            if (!nvml.set_fan_speed || (req.fan.automatic && !nvml.set_default_fan_speed))
+            {
+                error = prefix + "fan control not supported by NVML";
+                return false;
+            }
+            unsigned int fan_count = 1;
+            if (nvml.num_fans)
+            {
+                unsigned int reported = 0;
+                if (nvml.num_fans(handle, &reported) == NVML_SUCCESS && reported > 0)
+                    fan_count = reported;
+            }
+            const unsigned int speed = req.fan.automatic
+                                           ? 0
+                                           : static_cast<unsigned int>(
+                                                 std::llround(req.fan.value));
+            for (unsigned int fan = 0; fan < fan_count; ++fan)
+            {
+                const nvmlReturn_t rc =
+                    req.fan.automatic ? nvml.set_default_fan_speed(handle, fan)
+                                      : nvml.set_fan_speed(handle, fan, speed);
+                if (rc != NVML_SUCCESS)
+                {
+                    error = prefix + "set fan failed: " + nvml_error_text(nvml, rc);
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     std::string query_param(const std::string &query, const std::string &key)
@@ -761,6 +1025,70 @@ namespace
             out["gpus"] = collect_gpu_info();
             out["gpu_topology"] = collect_gpu_topology();
             w.send_json(200, out.dump());
+            return;
+        }
+
+        if (req.path == "/api/gpu/control")
+        {
+            if (req.method != "POST")
+            {
+                w.send_error(405, "method not allowed");
+                return;
+            }
+            lajilao::server::GpuControlRequest control;
+            std::string error;
+            if (!lajilao::server::parse_gpu_control_request(req.body, control, error))
+            {
+                w.send_error(400, error);
+                return;
+            }
+            int count = 0;
+            if (cudaGetDeviceCount(&count) != cudaSuccess)
+            {
+                (void)cudaGetLastError();
+                w.send_error(503, "CUDA device count unavailable");
+                return;
+            }
+            std::vector<int> targets;
+            if (control.all)
+            {
+                for (int i = 0; i < count; ++i)
+                    targets.push_back(i);
+            }
+            else
+            {
+                if (control.gpu >= count)
+                {
+                    w.send_error(400, "gpu index out of range");
+                    return;
+                }
+                targets.push_back(control.gpu);
+            }
+            nlohmann::json results = nlohmann::json::array();
+            bool all_ok = true;
+            std::string first_error;
+            for (int index : targets)
+            {
+                std::string apply_error;
+                const bool ok = apply_gpu_control(index, control, apply_error);
+                nlohmann::json result;
+                result["gpu"] = index;
+                result["ok"] = ok;
+                if (!ok)
+                {
+                    result["error"] = apply_error;
+                    if (all_ok)
+                        first_error = apply_error;
+                    all_ok = false;
+                }
+                results.push_back(std::move(result));
+            }
+            nlohmann::json response;
+            response["ok"] = all_ok;
+            response["results"] = std::move(results);
+            if (!all_ok)
+                response["error"] = first_error;
+            w.send_json(all_ok ? 200 : 500, response.dump());
             return;
         }
 

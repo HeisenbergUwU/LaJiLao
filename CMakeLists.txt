@@ -226,6 +226,7 @@ lajilao_add_program(lajilao-server
   src/server/inference_service.cpp
   src/server/monitor.cpp
   src/server/system_monitor.cpp
+  src/server/gpu_control.cpp
   src/server/web_assets.cpp
   src/server/logo_assets.cpp
 )
@@ -278,6 +279,13 @@ if(BUILD_TESTING)
     lajilao_qwen4
   )
 
+  lajilao_add_unit_test(qwen4_host_dequant_test lajilao_qwen4_host_dequant_test
+    tests/qwen4_host_dequant_test.cpp
+  )
+  target_include_directories(lajilao_qwen4_host_dequant_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  )
+
   lajilao_add_unit_test(chat_template_test lajilao_chat_template_test
     tests/chat_template_test.cpp
     lajilao_chat_template
@@ -288,5 +296,5 @@ if(BUILD_TESTING)
     lajilao_openai
     Threads::Threads
   )
-  target_sources(lajilao_server_test PRIVATE src/server/monitor.cpp)
+  target_sources(lajilao_server_test PRIVATE src/server/monitor.cpp src/server/gpu_control.cpp)
 endif()
