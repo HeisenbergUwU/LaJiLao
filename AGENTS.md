@@ -68,6 +68,7 @@ Directives from the user (must be preserved while iterating):
 - **Error handling**: check every CUDA call via a unified macro such as `CUDA_CHECK` / `TORCH_CHECK` style (project-local `LAJILAO_CUDA_CHECK`); never fail silently.
 - **Device context**: never rely on implicit `cudaSetDevice` state. Multi-GPU functions must take an explicit `device_id` or `Device` object, and ensure every launch/allocation runs on the right device.
 - **Streams & sync**: no unjustified `cudaDeviceSynchronize()`; use per-device streams and explicit event dependencies for cross-GPU transfers.
+- **Readability first**: write code for clarity and easy review; avoid over-encapsulation or over-abstraction, and do not compress code just to reduce line count. Extract a helper or macro only when it removes meaningful duplication or makes intent clearer; keep kernel math and control flow straightforward to inspect.
 - **Kernels**: watch coalesced access, vectorization (`float4`/`int4`), shared-memory bank conflicts, and register pressure; every new kernel needs a numerical correctness test.
 - **Formatting**: follow `.clang-format` if present; otherwise 4-space indent, 100-column width. Keep diffs minimal; do not reformat unrelated code.
 - **Logging**: use the unified log macros; no logging on hot paths; error messages include device id, size, and operation type.
@@ -92,6 +93,7 @@ When changing cross-module interfaces, update related headers and docs in sync; 
 
 - `src/models/<model_dir>/` and `include/lajilao/models/<model_dir>/` group by model family with matching names (`src/models/<model_dir>/<model>_model.cpp`, `include/lajilao/models/<model_dir>/<model>.hpp`). Shared tokenizer stays in `src/core/tokenizer.cpp`.
 - `src/kernels/<model_dir>/` mirrors `src/models/<model_dir>/` and holds model-specific CUDA kernels only (`<model>_*.cu` / `*.cuh`); model-agnostic primitives belong in `src/core/`; every new kernel needs a numerical correctness test under `tests/`.
+- **Split operator files finely**: organize `src/kernels/<model_dir>/` by operator/domain into focused, reasonably small `.cu` files (e.g., attention, GEMM/GEMV, quantization, MoE, HC, GDN, QSA/indexer, PLE, sampling, MTP/DFlash); avoid catch-all mega-files. Launch declarations `.hpp` live under `include/lajilao/kernels/<model_dir>/`, while device-only helpers stay in `.cuh` next to the kernels.
 - **No Markdown files inside code directories** (`src/`, `include/`, `tests/`, `web/`, etc.). Directory conventions live in this `AGENTS.md`; long-form docs belong under `docs/`.
 
 ## Build and Test

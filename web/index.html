@@ -1190,6 +1190,213 @@
         margin: 10px 0 0;
         line-height: 1.5;
       }
+      .gpu-ctl-btn {
+        font-size: 11px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        border: 1px solid var(--line);
+        background: var(--surface-2);
+        color: var(--ink-soft);
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .gpu-ctl-btn:hover {
+        border-color: var(--accent);
+        color: var(--ink);
+      }
+      .gpu-modal {
+        position: fixed;
+        inset: 0;
+        z-index: 60;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+        background: rgba(0, 0, 0, 0.62);
+        backdrop-filter: blur(4px);
+      }
+      .gpu-modal[hidden] {
+        display: none;
+      }
+      .gpu-modal__card {
+        width: min(440px, 100%);
+        max-height: calc(100vh - 32px);
+        overflow: auto;
+        background: var(--bg);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        padding: 16px;
+        box-shadow: 0 22px 60px rgba(0, 0, 0, 0.5);
+      }
+      .gpu-modal__head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+        margin-bottom: 8px;
+      }
+      .gpu-modal__head h3 {
+        margin: 0;
+        font-size: 14px;
+      }
+      .gpu-modal__close {
+        border: 0;
+        background: transparent;
+        color: var(--ink-muted);
+        font-size: 16px;
+        cursor: pointer;
+      }
+      .gpu-ctl-row {
+        border-top: 1px solid var(--line-soft);
+        padding: 10px 0;
+      }
+      .gpu-ctl-row:first-of-type {
+        border-top: 0;
+      }
+      .gpu-ctl-label {
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 12px;
+        margin-bottom: 6px;
+      }
+      .gpu-ctl-inputs {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .gpu-ctl-inputs input[type="range"] {
+        flex: 1;
+        min-width: 0;
+        accent-color: var(--accent);
+      }
+      .gpu-ctl-inputs input[type="number"] {
+        width: 84px;
+        font-size: 12px;
+      }
+      .gpu-ctl-inputs input#gpu-clock {
+        width: 160px;
+      }
+      .gpu-ctl-inputs button {
+        font-size: 11px;
+        padding: 3px 8px;
+      }
+      .gpu-modal__actions {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin-top: 12px;
+      }
+      .gpu-modal__msg {
+        margin-top: 10px;
+        min-height: 16px;
+      }
+      .gpu-modal__msg.error {
+        color: #ef4444;
+      }
+      .chat-shell {
+        position: relative;
+      }
+      .chat-history {
+        position: absolute;
+        top: 64px;
+        right: 22px;
+        bottom: 16px;
+        width: min(320px, calc(100% - 44px));
+        z-index: 20;
+        display: flex;
+        flex-direction: column;
+        background: var(--bg);
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
+        overflow: hidden;
+      }
+      .chat-history[hidden] {
+        display: none;
+      }
+      .chat-history__head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding: 10px 12px;
+        border-bottom: 1px solid var(--line);
+        font-size: 12px;
+        font-weight: 600;
+      }
+      .chat-history__list {
+        overflow-y: auto;
+        padding: 6px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .chat-history__row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        width: 100%;
+        text-align: left;
+        padding: 8px 9px;
+        border: 1px solid transparent;
+        border-radius: 8px;
+        background: transparent;
+        color: var(--ink);
+        cursor: pointer;
+      }
+      .chat-history__row:hover {
+        background: var(--surface-2);
+      }
+      .chat-history__row.active {
+        border-color: var(--accent);
+        background: var(--surface-2);
+      }
+      .chat-history__main {
+        min-width: 0;
+        flex: 1;
+      }
+      .chat-history__title {
+        font-size: 12px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .chat-history__meta {
+        font-size: 10px;
+        color: var(--ink-muted);
+        margin-top: 2px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .chat-history__del {
+        border: 0;
+        background: transparent;
+        color: var(--ink-muted);
+        cursor: pointer;
+        font-size: 14px;
+        padding: 2px 5px;
+        border-radius: 6px;
+      }
+      .chat-history__del:hover {
+        color: #ef4444;
+        background: rgba(239, 68, 68, 0.12);
+      }
+      .chat-history__empty {
+        padding: 18px 12px;
+        color: var(--ink-muted);
+        font-size: 12px;
+        text-align: center;
+      }
+      @media (max-width: 720px) {
+        .chat-history {
+          top: 56px;
+          right: 10px;
+          left: 10px;
+          bottom: 12px;
+          width: auto;
+        }
+      }
       .sys-grid {
         display: grid;
         grid-template-columns: repeat(4, 1fr);
@@ -2486,6 +2693,46 @@
       <p class="small" id="auth-note" data-i18n="auth_note">保存在 sessionStorage，仅当前标签页使用；请求通过 Authorization: Bearer 发送。</p>
     </div>
 
+    <div class="gpu-modal" id="gpu-control" hidden role="dialog" aria-modal="true" aria-labelledby="gpu-control-title">
+      <div class="gpu-modal__card">
+        <div class="gpu-modal__head">
+          <h3 id="gpu-control-title">GPU 调节</h3>
+          <button type="button" class="gpu-modal__close" id="gpu-control-close" data-i18n-aria-label="close" aria-label="关闭">✕</button>
+        </div>
+        <div class="gpu-ctl-row">
+          <div class="gpu-ctl-label"><span data-i18n="gpu_power_limit">功耗上限</span><span class="small" id="gpu-power-hint"></span></div>
+          <div class="gpu-ctl-inputs">
+            <input id="gpu-power" type="range" step="5" />
+            <input id="gpu-power-num" type="number" step="1" />
+            <button id="gpu-power-default" type="button" data-i18n="gpu_use_default">默认</button>
+          </div>
+        </div>
+        <div class="gpu-ctl-row">
+          <div class="gpu-ctl-label"><span data-i18n="gpu_clock">核心锁频 (MHz)</span><span class="small" id="gpu-clock-hint"></span></div>
+          <div class="gpu-ctl-inputs">
+            <input id="gpu-clock" type="number" min="1" step="15" data-i18n-placeholder="gpu_clock_placeholder" placeholder="自动（留空不锁频）" />
+            <button id="gpu-clock-auto" type="button" data-i18n="gpu_auto">自动</button>
+          </div>
+        </div>
+        <div class="gpu-ctl-row">
+          <div class="gpu-ctl-label"><span data-i18n="gpu_fan">风扇转速 (%)</span><span class="small" id="gpu-fan-hint"></span></div>
+          <div class="gpu-ctl-inputs">
+            <input id="gpu-fan" type="range" min="0" max="100" step="1" />
+            <input id="gpu-fan-num" type="number" min="0" max="100" step="1" />
+            <button id="gpu-fan-auto" type="button" data-i18n="gpu_auto">自动</button>
+          </div>
+        </div>
+        <label class="small" style="display: flex; align-items: center; gap: 6px; margin-top: 8px">
+          <input id="gpu-apply-all" type="checkbox" /> <span data-i18n="gpu_apply_all">应用到全部 GPU</span>
+        </label>
+        <div class="gpu-modal__actions">
+          <button id="gpu-save" class="primary" type="button" data-i18n="gpu_apply">应用</button>
+          <span class="small" data-i18n="gpu_control_hint">立即生效；留空/自动表示恢复默认策略。</span>
+        </div>
+        <div class="gpu-modal__msg small" id="gpu-control-msg"></div>
+      </div>
+    </div>
+
     <main>
       <section class="view" id="view-monitor" role="tabpanel">
         <div class="page">
@@ -2726,6 +2973,7 @@
               <p id="chat-sub" class="small" hidden></p>
             </div>
             <div class="chat-actions">
+              <button id="chat-history-btn" type="button" data-i18n="chat_history">历史</button>
               <button id="new-chat" type="button" data-i18n="new_chat">新对话</button>
             </div>
           </div>
@@ -2739,6 +2987,13 @@
               </div>
             </form>
           </div>
+          <aside class="chat-history" id="chat-history" hidden>
+            <div class="chat-history__head">
+              <span data-i18n="chat_history_title">历史对话</span>
+              <button type="button" id="chat-history-close" class="gpu-ctl-btn" data-i18n="close">关闭</button>
+            </div>
+            <div class="chat-history__list" id="chat-history-list"></div>
+          </aside>
         </div>
       </section>
 
@@ -2771,6 +3026,7 @@
                   <tr><td>GET</td><td><code>/api/status</code></td><td data-i18n="api_desc_status">完整状态：模型、GPU、CPU/内存/硬盘、推理阶段与速度、状态机</td></tr>
                   <tr><td>GET</td><td><code>/api/requests</code></td><td data-i18n="api_desc_requests">最近 100 条 API 请求列表与汇总</td></tr>
                   <tr><td>GET</td><td><code>/api/requests?id=&lt;id&gt;</code></td><td data-i18n="api_desc_request_detail">单条请求详情：输入、思考、输出、请求体、响应、错误</td></tr>
+                  <tr><td>POST</td><td><code>/api/gpu/control</code></td><td data-i18n="api_desc_gpu_control">调节 GPU 功耗上限、核心锁频、风扇转速（null 恢复自动）</td></tr>
                   <tr><td>GET</td><td><code>/v1/models</code></td><td data-i18n="api_desc_models">OpenAI 兼容模型列表</td></tr>
                   <tr><td>POST</td><td><code>/v1/chat/completions</code></td><td data-i18n-html="api_desc_chat">OpenAI 兼容对话，支持 SSE 与 <code>reasoning_content</code></td></tr>
                   <tr><td>POST</td><td><code>/v1/completions</code></td><td data-i18n="api_desc_completions">OpenAI 兼容文本补全</td></tr>
@@ -2821,6 +3077,9 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           streaming: !1,
           abort: null,
           messages: [],
+          chatId: null,
+          conversations: [],
+          gpuControl: null,
           listStamp: "",
           detailStamp: "",
           modelOptionsStamp: "",
@@ -2922,6 +3181,13 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           chat_title: "对话",
           chat_model_weights: "模型权重：{name}",
           new_chat: "新对话",
+          chat_history: "历史",
+          chat_history_title: "历史对话",
+          chat_history_empty: "还没有历史对话。",
+          chat_history_delete: "删除",
+          chat_history_count: "{n} 条消息",
+          chat_untitled: "未命名对话",
+          close: "关闭",
           message_placeholder: "输入消息…（Enter 发送，Shift+Enter 换行）",
           message_aria: "消息",
           stop: "停止",
@@ -2942,6 +3208,8 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           api_desc_requests: "最近 100 条 API 请求列表与汇总",
           api_desc_request_detail:
             "单条请求详情：输入、思考、输出、请求体、响应、错误",
+          api_desc_gpu_control:
+            "调节 GPU 功耗上限、核心锁频、风扇转速（null 恢复自动）",
           api_desc_models: "OpenAI 兼容模型列表",
           api_desc_chat:
             "OpenAI 兼容对话，支持 SSE 与 <code>reasoning_content</code>",
@@ -2980,6 +3248,26 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           gpu_count: "{n} 张卡 · CUDA + NVML",
           gpu_vram_meta: "显存 {used} / {total} MiB · 空闲 {free} MiB · sm_{cc}",
           gpu_vram_pct: "显存 {pct}%",
+          gpu_adjust: "调节",
+          gpu_control_title: "GPU {id} 调节",
+          gpu_power_limit: "功耗上限",
+          gpu_use_default: "默认",
+          gpu_power_range: "{min}–{max} W · 默认 {def} W",
+          gpu_clock: "核心锁频 (MHz)",
+          gpu_clock_placeholder: "自动（留空不锁频）",
+          gpu_clock_current: "当前 {mhz} MHz · 最大 {max} MHz",
+          gpu_fan: "风扇转速 (%)",
+          gpu_fan_auto_hint: "自动",
+          gpu_fan_manual_hint: "手动 {pct}%",
+          gpu_auto: "自动",
+          gpu_apply_all: "应用到全部 GPU",
+          gpu_apply: "应用",
+          gpu_applying: "正在应用…",
+          gpu_control_hint: "立即生效；留空/自动表示恢复默认策略。",
+          gpu_control_ok: "已应用",
+          gpu_control_failed: "调节失败：{msg}",
+          gpu_limit_suffix: "上限 {w}W",
+          gpu_fan_suffix: "风扇 {pct}%",
           model_count: "{n} 个",
           status_standby: "待命",
           enabled: "启用",
@@ -3112,6 +3400,13 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           chat_title: "Chat",
           chat_model_weights: "Model weights: {name}",
           new_chat: "New chat",
+          chat_history: "History",
+          chat_history_title: "Chat history",
+          chat_history_empty: "No past conversations yet.",
+          chat_history_delete: "Delete",
+          chat_history_count: "{n} messages",
+          chat_untitled: "Untitled chat",
+          close: "Close",
           message_placeholder:
             "Type a message… (Enter to send, Shift+Enter for newline)",
           message_aria: "Message",
@@ -3133,6 +3428,8 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           api_desc_requests: "Last 100 API requests and summary",
           api_desc_request_detail:
             "Single request detail: input, reasoning, output, request body, response, error",
+          api_desc_gpu_control:
+            "Adjust GPU power limit, core clock lock, and fan speed (null restores auto)",
           api_desc_models: "OpenAI-compatible model list",
           api_desc_chat:
             "OpenAI-compatible chat with SSE and <code>reasoning_content</code>",
@@ -3171,6 +3468,27 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           gpu_count: "{n} GPUs · CUDA + NVML",
           gpu_vram_meta: "VRAM {used} / {total} MiB · free {free} MiB · sm_{cc}",
           gpu_vram_pct: "VRAM {pct}%",
+          gpu_adjust: "Controls",
+          gpu_control_title: "GPU {id} controls",
+          gpu_power_limit: "Power limit",
+          gpu_use_default: "Default",
+          gpu_power_range: "{min}–{max} W · default {def} W",
+          gpu_clock: "Core clock lock (MHz)",
+          gpu_clock_placeholder: "Auto (leave empty to unlock)",
+          gpu_clock_current: "Current {mhz} MHz · max {max} MHz",
+          gpu_fan: "Fan speed (%)",
+          gpu_fan_auto_hint: "Auto",
+          gpu_fan_manual_hint: "Manual {pct}%",
+          gpu_auto: "Auto",
+          gpu_apply_all: "Apply to all GPUs",
+          gpu_apply: "Apply",
+          gpu_applying: "Applying…",
+          gpu_control_hint:
+            "Applies immediately; Auto/empty restores the default policy.",
+          gpu_control_ok: "Applied",
+          gpu_control_failed: "Failed: {msg}",
+          gpu_limit_suffix: "limit {w}W",
+          gpu_fan_suffix: "fan {pct}%",
           model_count: "{n} models",
           status_standby: "Standby",
           enabled: "Enabled",
@@ -3267,6 +3585,8 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
         renderChatSub();
         renderApiExample();
         renderChat();
+        renderChatHistory();
+        if (state.gpuControl) openGpuControl(state.gpuControl.id);
         const gpuGrid = $("gpu-grid");
         if (gpuGrid) delete gpuGrid.dataset.stamp;
         const modelsBody = $("models-body");
@@ -4724,6 +5044,186 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
         root.append(left, right);
         host.append(root);
       }
+      function setGpuFanHint() {
+        const fanNum = $("gpu-fan-num");
+        const auto = !!(state.gpuControl && state.gpuControl.fanAuto);
+        text(
+          "gpu-fan-hint",
+          auto
+            ? tr("gpu_fan_auto_hint")
+            : tr("gpu_fan_manual_hint", {
+                pct: fanNum && fanNum.value !== "" ? fanNum.value : "0",
+              }),
+        );
+      }
+      function markGpuFanManual() {
+        if (!state.gpuControl) return;
+        state.gpuControl.fanAuto = false;
+        setGpuFanHint();
+      }
+      function openGpuControl(id) {
+        const gpu = ((state.serverStatus && state.serverStatus.gpus) || []).find(
+          (g) => g.id === id,
+        );
+        if (!gpu) return;
+        state.gpuControl = { id, fanAuto: false };
+        text("gpu-control-title", tr("gpu_control_title", { id }));
+        const minW = Number.isFinite(gpu.power_min_w)
+          ? Math.round(gpu.power_min_w)
+          : 50;
+        const maxW = Number.isFinite(gpu.power_max_w)
+          ? Math.round(gpu.power_max_w)
+          : 350;
+        const defW = Number.isFinite(gpu.power_default_w)
+          ? Math.round(gpu.power_default_w)
+          : Number.isFinite(gpu.power_limit_w)
+            ? Math.round(gpu.power_limit_w)
+            : maxW;
+        const curW = Number.isFinite(gpu.power_limit_w)
+          ? Math.round(gpu.power_limit_w)
+          : defW;
+        const powerRange = $("gpu-power"),
+          powerNum = $("gpu-power-num");
+        powerRange.min = String(minW);
+        powerRange.max = String(maxW);
+        powerRange.value = String(curW);
+        powerRange.dataset.default = String(defW);
+        powerNum.min = String(minW);
+        powerNum.max = String(maxW);
+        powerNum.value = String(curW);
+        text(
+          "gpu-power-hint",
+          tr("gpu_power_range", { min: minW, max: maxW, def: defW }),
+        );
+        $("gpu-clock").value = "";
+        text(
+          "gpu-clock-hint",
+          tr("gpu_clock_current", {
+            mhz: typeof gpu.clock_mhz === "number" ? gpu.clock_mhz : "—",
+            max: typeof gpu.clock_max_mhz === "number" ? gpu.clock_max_mhz : "—",
+          }),
+        );
+        const fanRange = $("gpu-fan"),
+          fanNum = $("gpu-fan-num");
+        const fanCur = Number.isFinite(gpu.fan_percent)
+          ? Math.round(gpu.fan_percent)
+          : 0;
+        state.gpuControl.fanAuto = !Number.isFinite(gpu.fan_percent);
+        fanRange.value = String(fanCur);
+        fanNum.value = Number.isFinite(gpu.fan_percent) ? String(fanCur) : "";
+        setGpuFanHint();
+        $("gpu-apply-all").checked = false;
+        const msg = $("gpu-control-msg");
+        msg.textContent = "";
+        msg.classList.remove("error");
+        $("gpu-save").disabled = false;
+        $("gpu-control").hidden = false;
+      }
+      function closeGpuControl() {
+        $("gpu-control").hidden = true;
+        state.gpuControl = null;
+      }
+      async function applyGpuControl() {
+        const ctl = state.gpuControl;
+        if (!ctl) return;
+        const powerW = Number($("gpu-power-num").value);
+        const clockRaw = $("gpu-clock").value.trim();
+        const fanRaw = $("gpu-fan-num").value.trim();
+        const payload = {
+          gpu: $("gpu-apply-all").checked ? "all" : ctl.id,
+          power_limit_w: Number.isFinite(powerW) && powerW > 0 ? powerW : null,
+          clock_mhz: clockRaw === "" ? null : Number(clockRaw),
+          fan_percent:
+            state.gpuControl.fanAuto || fanRaw === "" ? null : Number(fanRaw),
+        };
+        const msg = $("gpu-control-msg");
+        msg.classList.remove("error");
+        msg.textContent = tr("gpu_applying");
+        $("gpu-save").disabled = true;
+        try {
+          const res = await apiFetch("/api/gpu/control", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          let data = null;
+          try {
+            data = await res.json();
+          } catch {}
+          if (!res.ok || !data || !data.ok) {
+            throw new Error(
+              (data && (data.error || data.message)) || "HTTP " + res.status,
+            );
+          }
+          msg.textContent = tr("gpu_control_ok");
+          await pollMonitor();
+          setTimeout(() => {
+            if (state.gpuControl) closeGpuControl();
+          }, 600);
+        } catch (err) {
+          msg.classList.add("error");
+          msg.textContent = tr("gpu_control_failed", {
+            msg: (err && err.message) || String(err),
+          });
+        } finally {
+          $("gpu-save").disabled = false;
+        }
+      }
+      function bindGpuControl() {
+        const syncPair = (rangeId, numId) => {
+          const range = $(rangeId),
+            num = $(numId);
+          if (!range || !num) return;
+          range.addEventListener("input", () => {
+            num.value = range.value;
+            if (rangeId === "gpu-fan") markGpuFanManual();
+          });
+          num.addEventListener("input", () => {
+            const v = Number(num.value);
+            if (Number.isFinite(v)) {
+              const lo = Number(range.min) || 0,
+                hi = Number(range.max) || 100;
+              range.value = String(Math.max(lo, Math.min(hi, v)));
+            }
+            if (rangeId === "gpu-fan") markGpuFanManual();
+          });
+        };
+        syncPair("gpu-power", "gpu-power-num");
+        syncPair("gpu-fan", "gpu-fan-num");
+        const grid = $("gpu-grid");
+        grid &&
+          grid.addEventListener("click", (ev) => {
+            const btn =
+              ev.target && ev.target.closest
+                ? ev.target.closest("[data-gpu-ctl]")
+                : null;
+            if (btn) openGpuControl(Number(btn.dataset.gpuCtl));
+          });
+        $("gpu-control-close").onclick = closeGpuControl;
+        $("gpu-control").onclick = (ev) => {
+          if (ev.target === $("gpu-control")) closeGpuControl();
+        };
+        $("gpu-save").onclick = applyGpuControl;
+        $("gpu-power-default").onclick = () => {
+          const range = $("gpu-power"),
+            num = $("gpu-power-num");
+          const def = range.dataset.default || range.value;
+          range.value = def;
+          num.value = def;
+        };
+        $("gpu-clock-auto").onclick = () => {
+          $("gpu-clock").value = "";
+        };
+        $("gpu-fan-auto").onclick = () => {
+          if (!state.gpuControl) return;
+          state.gpuControl.fanAuto = true;
+          $("gpu-fan-num").value = "";
+          setGpuFanHint();
+        };
+        document.addEventListener("keydown", (ev) => {
+          if (ev.key === "Escape" && !$("gpu-control").hidden) closeGpuControl();
+        });
+      }
       function renderGpu() {
         const e = (state.serverStatus && state.serverStatus.gpus) || [],
           n = $("gpu-grid");
@@ -4766,7 +5266,12 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
             const stat = document.createElement("span");
             stat.className = "small";
             stat.dataset.gpuStat = "";
-            head.append(name, stat);
+            const ctl = document.createElement("button");
+            ctl.type = "button";
+            ctl.className = "gpu-ctl-btn";
+            ctl.dataset.gpuCtl = String(a.id);
+            ctl.textContent = tr("gpu_adjust");
+            head.append(name, stat, ctl);
             const meta = document.createElement("div");
             meta.className = "gpu-meta";
             meta.dataset.gpuMeta = "";
@@ -4800,9 +5305,17 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
             free: Number(a.free_mb || 0).toFixed(0),
             cc: String(a.cc || "").replace(".", ""),
           });
+          const limit =
+            typeof a.power_limit_w == "number"
+              ? " · " + tr("gpu_limit_suffix", { w: Math.round(a.power_limit_w) })
+              : "";
+          const fan =
+            typeof a.fan_percent == "number"
+              ? " · " + tr("gpu_fan_suffix", { pct: Math.round(a.fan_percent) })
+              : "";
           const stat = card.querySelector("[data-gpu-stat]");
           if (stat) {
-            stat.textContent = `${o != null ? o + "% util · " : ""}${i} · ${r}`;
+            stat.textContent = `${o != null ? o + "% util · " : ""}${i} · ${r}${limit}${fan}`;
           }
           const metaEl = card.querySelector("[data-gpu-meta]");
           if (metaEl) metaEl.textContent = meta;
@@ -5090,13 +5603,133 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
         const e = $("messages");
         e && (e.scrollTop = e.scrollHeight);
       }
-      function saveChat() {
+      const CHAT_HISTORY_KEY = "lajilao.chatHistory.v1";
+      function normalizeChatMessages(list) {
+        return (Array.isArray(list) ? list : [])
+          .filter(
+            (t) =>
+              t &&
+              (t.role === "user" || t.role === "assistant") &&
+              (typeof t.content === "string" || Array.isArray(t.tool_calls)),
+          )
+          .map((t) => {
+            const m = {
+              ...t,
+              content: typeof t.content === "string" ? t.content : "",
+              reasoning: typeof t.reasoning === "string" ? t.reasoning : "",
+              tool_calls: Array.isArray(t.tool_calls) ? t.tool_calls : [],
+            };
+            if (m.error === "已停止生成" || m.error === "Generation stopped") {
+              m.error = "";
+              m.stopped = true;
+            }
+            return m;
+          });
+      }
+      function newChatId() {
+        return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+      }
+      function chatTitle(messages) {
+        const first = (messages || []).find(
+          (m) => m.role === "user" && m.content && m.content.trim(),
+        );
+        const line = first ? first.content.trim().split(/\r?\n/)[0].trim() : "";
+        return line
+          ? line.length > 60
+            ? line.slice(0, 60) + "…"
+            : line
+          : tr("chat_untitled");
+      }
+      function persistChatHistory() {
         try {
           localStorage.setItem(
-            "lajilao.chat",
-            JSON.stringify(state.messages.filter((e) => !e.streaming)),
+            CHAT_HISTORY_KEY,
+            JSON.stringify({
+              activeId: state.chatId,
+              conversations: state.conversations,
+            }),
           );
         } catch {}
+      }
+      function saveChat() {
+        const messages = state.messages.filter((m) => !m.streaming);
+        if (!state.chatId) state.chatId = newChatId();
+        const now = Date.now();
+        const index = state.conversations.findIndex((c) => c.id === state.chatId);
+        if (messages.length) {
+          const entry = {
+            id: state.chatId,
+            title: chatTitle(messages),
+            createdAt: index >= 0 ? state.conversations[index].createdAt : now,
+            updatedAt: now,
+            messages,
+          };
+          if (index >= 0) state.conversations[index] = entry;
+          else state.conversations.push(entry);
+        } else if (index >= 0) {
+          state.conversations.splice(index, 1);
+        }
+        persistChatHistory();
+        renderChatHistory();
+      }
+      function formatChatTime(ts) {
+        const d = new Date(ts);
+        if (isNaN(d.getTime())) return "";
+        const now = new Date();
+        const pad = (n) => String(n).padStart(2, "0");
+        const hm = pad(d.getHours()) + ":" + pad(d.getMinutes());
+        if (d.toDateString() === now.toDateString()) return hm;
+        return pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + hm;
+      }
+      function renderChatHistory() {
+        const list = $("chat-history-list");
+        if (!list) return;
+        list.replaceChildren();
+        const sorted = state.conversations
+          .slice()
+          .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        if (!sorted.length) {
+          const empty = document.createElement("div");
+          empty.className = "chat-history__empty";
+          empty.textContent = tr("chat_history_empty");
+          list.append(empty);
+          return;
+        }
+        for (const conv of sorted) {
+          const row = document.createElement("div");
+          row.className =
+            "chat-history__row" + (conv.id === state.chatId ? " active" : "");
+          row.dataset.chatId = conv.id;
+          const main = document.createElement("div");
+          main.className = "chat-history__main";
+          const title = document.createElement("div");
+          title.className = "chat-history__title";
+          title.textContent = conv.title || chatTitle(conv.messages);
+          const meta = document.createElement("div");
+          meta.className = "chat-history__meta";
+          const count = Array.isArray(conv.messages) ? conv.messages.length : 0;
+          meta.textContent =
+            formatChatTime(conv.updatedAt) +
+            " · " +
+            tr("chat_history_count", { n: count });
+          main.append(title, meta);
+          const del = document.createElement("button");
+          del.type = "button";
+          del.className = "chat-history__del";
+          del.dataset.chatDelete = conv.id;
+          del.title = tr("chat_history_delete");
+          del.setAttribute("aria-label", tr("chat_history_delete"));
+          del.textContent = "×";
+          row.append(main, del);
+          list.append(row);
+        }
+      }
+      function openChatHistory() {
+        renderChatHistory();
+        $("chat-history").hidden = false;
+      }
+      function closeChatHistory() {
+        $("chat-history").hidden = true;
       }
       function fillToolCalls(box, list) {
         if (!box) return;
@@ -5142,31 +5775,71 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
         return box;
       }
       function loadChat() {
+        state.conversations = [];
+        state.chatId = null;
+        state.messages = [];
+        let loaded = false;
         try {
-          const e = localStorage.getItem("lajilao.chat"),
-            n = e ? JSON.parse(e) : [];
-          Array.isArray(n) &&
-            (state.messages = n
-              .filter(
-                (t) =>
-                  t &&
-                  (t.role === "user" || t.role === "assistant") &&
-                  (typeof t.content === "string" || Array.isArray(t.tool_calls)),
-              )
-              .map((t) => {
-                const m = {
-                  ...t,
-                  content: typeof t.content === "string" ? t.content : "",
-                  reasoning: typeof t.reasoning === "string" ? t.reasoning : "",
-                  tool_calls: Array.isArray(t.tool_calls) ? t.tool_calls : [],
+          const raw = localStorage.getItem(CHAT_HISTORY_KEY);
+          if (raw) {
+            const data = JSON.parse(raw);
+            const list =
+              data && Array.isArray(data.conversations) ? data.conversations : [];
+            state.conversations = list
+              .filter((c) => c && typeof c.id === "string" && Array.isArray(c.messages))
+              .map((c) => {
+                const messages = normalizeChatMessages(c.messages);
+                return {
+                  id: c.id,
+                  title: typeof c.title === "string" ? c.title : chatTitle(messages),
+                  createdAt: Number(c.createdAt) || Date.now(),
+                  updatedAt: Number(c.updatedAt) || Number(c.createdAt) || Date.now(),
+                  messages,
                 };
-                if (m.error === "已停止生成" || m.error === "Generation stopped") {
-                  m.error = "";
-                  m.stopped = true;
-                }
-                return m;
-              }));
+              })
+              .filter((c) => c.messages.length);
+            const active =
+              (typeof data.activeId === "string" &&
+                state.conversations.find((c) => c.id === data.activeId)) ||
+              state.conversations[0] ||
+              null;
+            if (active) {
+              state.chatId = active.id;
+              state.messages = active.messages;
+            }
+            loaded = true;
+          }
         } catch {
+          state.conversations = [];
+          state.chatId = null;
+          state.messages = [];
+        }
+        if (loaded) return;
+        try {
+          const legacy = localStorage.getItem("lajilao.chat");
+          const messages = legacy
+            ? normalizeChatMessages(JSON.parse(legacy))
+            : [];
+          if (messages.length) {
+            const id = newChatId();
+            const now = Date.now();
+            state.conversations = [
+              {
+                id,
+                title: chatTitle(messages),
+                createdAt: now,
+                updatedAt: now,
+                messages,
+              },
+            ];
+            state.chatId = id;
+            state.messages = messages;
+            persistChatHistory();
+            localStorage.removeItem("lajilao.chat");
+          }
+        } catch {
+          state.conversations = [];
+          state.chatId = null;
           state.messages = [];
         }
       }
@@ -5319,6 +5992,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
         };
         (state.messages.push(r),
           renderChat(),
+          saveChat(),
           (state.streaming = !0),
           ($("send-btn").disabled = !0),
           ($("stop-btn").hidden = !1));
@@ -5495,6 +6169,7 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           .catch(() => {});
       }
       function init() {
+        bindGpuControl();
         (document
           .querySelectorAll(".st-tab")
           .forEach((t) => (t.onclick = () => setTab(t.dataset.tab))),
@@ -5540,11 +6215,59 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
             state.abort && state.abort.abort();
           }),
           ($("new-chat").onclick = () => {
-            state.streaming ||
-              ((state.messages = []),
-              saveChat(),
-              renderChat(),
-              $("input").focus());
+            if (state.streaming) return;
+            saveChat();
+            state.messages = [];
+            state.chatId = null;
+            persistChatHistory();
+            renderChat();
+            renderChatHistory();
+            closeChatHistory();
+            $("input").focus();
+          }),
+          ($("chat-history-btn").onclick = () => {
+            const aside = $("chat-history");
+            if (aside.hidden) openChatHistory();
+            else closeChatHistory();
+          }),
+          ($("chat-history-close").onclick = closeChatHistory),
+          $("chat-history-list").addEventListener("click", (ev) => {
+            const del =
+              ev.target && ev.target.closest
+                ? ev.target.closest("[data-chat-delete]")
+                : null;
+            if (del) {
+              const id = del.dataset.chatDelete;
+              if (id === state.chatId && state.streaming) return;
+              state.conversations = state.conversations.filter((c) => c.id !== id);
+              if (state.chatId === id) {
+                state.chatId = null;
+                state.messages = [];
+                renderChat();
+              }
+              persistChatHistory();
+              renderChatHistory();
+              return;
+            }
+            const row =
+              ev.target && ev.target.closest
+                ? ev.target.closest("[data-chat-id]")
+                : null;
+            if (!row) return;
+            const id = row.dataset.chatId;
+            if (id === state.chatId) {
+              closeChatHistory();
+              return;
+            }
+            if (state.streaming) return;
+            const conv = state.conversations.find((c) => c.id === id);
+            if (!conv) return;
+            state.chatId = conv.id;
+            state.messages = normalizeChatMessages(conv.messages);
+            persistChatHistory();
+            renderChat();
+            renderChatHistory();
+            closeChatHistory();
           }),
           ($("model-select").onchange = (t) => {
             state.model = t.target.value;

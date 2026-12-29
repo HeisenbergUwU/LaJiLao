@@ -1,6 +1,7 @@
 #include "lajilao/server/model_cache.hpp"
 #include "lajilao/server/monitor.hpp"
 
+#include "lajilao/server/gpu_control.hpp"
 #include "lajilao/server/job_queue.hpp"
 #include "lajilao/server/model_config.hpp"
 #include "lajilao/server/openai.hpp"
@@ -840,6 +841,39 @@ namespace
         }
         CHECK(threw);
     }
+
+    void test_gpu_control_request()
+    {
+        using lajilao::server::GpuControlRequest;
+        using lajilao::server::parse_gpu_control_request;
+        GpuControlRequest req;
+        std::string error;
+
+        CHECK(parse_gpu_control_request(
+            R"({"gpu":0,"power_limit_w":280,"clock_mhz":1800,"fan_percent":60})", req, error));
+        CHECK(!req.all && req.gpu == 0);
+        CHECK(req.power.present && !req.power.automatic && req.power.value == 280.0);
+        CHECK(req.clock.present && !req.clock.automatic && req.clock.value == 1800.0);
+        CHECK(req.fan.present && !req.fan.automatic && req.fan.value == 60.0);
+
+        CHECK(parse_gpu_control_request(R"({"gpu":"all","power_limit_w":null})", req, error));
+        CHECK(req.all && req.power.present && req.power.automatic);
+        CHECK(!req.clock.present && !req.fan.present);
+
+        CHECK(parse_gpu_control_request(R"({"gpu":1,"fan_percent":0})", req, error));
+        CHECK(req.fan.present && req.fan.value == 0.0 && !req.clock.present);
+
+        CHECK(!parse_gpu_control_request("not json", req, error));
+        CHECK(!error.empty());
+        CHECK(!parse_gpu_control_request(R"({"power_limit_w":200})", req, error));
+        CHECK(!parse_gpu_control_request(R"({"gpu":"0","power_limit_w":200})", req, error));
+        CHECK(!parse_gpu_control_request(R"({"gpu":-1,"power_limit_w":200})", req, error));
+        CHECK(!parse_gpu_control_request(R"({"gpu":0})", req, error));
+        CHECK(!parse_gpu_control_request(R"({"gpu":0,"fan_percent":101})", req, error));
+        CHECK(!parse_gpu_control_request(R"({"gpu":0,"fan_percent":-1})", req, error));
+        CHECK(!parse_gpu_control_request(R"({"gpu":0,"power_limit_w":"high"})", req, error));
+        CHECK(!parse_gpu_control_request(R"({"gpu":0,"clock_mhz":12.5})", req, error));
+    }
 }
 
 int main()
@@ -861,6 +895,7 @@ int main()
     test_qwen4_chat_template_and_parser();
     test_monitor_prefill_progress();
     test_parse_params();
+    test_gpu_control_request();
     std::cout << (g_failures == 0 ? "OK" : "FAILED") << " (" << g_checks << " checks, "
               << g_failures << " failures)\n";
     return g_failures == 0 ? 0 : 1;

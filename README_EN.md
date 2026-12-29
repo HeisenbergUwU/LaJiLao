@@ -6,7 +6,7 @@
 <td valign="middle">
   <h1>Lajilao (垃圾佬)</h1>
   <p><strong>Language:</strong> <a href="README.md">中文</a> | English</p>
-  <p>Pure C++17 / CUDA local inference engine for <strong>2 × RTX 2080 Ti 22G (Turing, <code>sm_75</code>)</strong>, zero Python at runtime; defaults to Qwen4 and also supports Muse-Glimmer 1.5 + DFlash2.</p>
+  <p>Pure C++17 / CUDA local inference engine for <strong>2 × RTX 2080 Ti 22G (Turing, <code>sm_75</code>)</strong>, zero Python at runtime; defaults to Qwen4-35B-A3B and supports both official and AtomicChat uncensored weights.</p>
   <details>
     <summary><strong>Hardware capabilities</strong></summary>
     <ul>
@@ -24,17 +24,18 @@
 | Purpose | Repository / file |
 |---|---|
 | Default Qwen4 | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · `UD-Q4_K_XL` shard 1 + 2 (used directly, no conversion) |
-| Muse-Glimmer 1.5 main | [unsloth/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` |
-| Muse-Glimmer 1.5 DFlash2 | [ggml-org/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/ggml-org/Muse-Glimmer-1.5-30B-GGUF) · `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` |
+| Uncensored Qwen4 (recommended) | [AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) · `AD-Q4_K_M` shard 1 + 2 (used directly, no conversion) |
 
 ```bash
-# Replace $QWEN4_DIR / $GLIMMER_DIR with any local model directories
+# Replace $QWEN4_DIR / $QWEN4_UNCENSORED_DIR with any local model directories
 hf download unsloth/Qwen4-35B-A3B-GGUF \
   UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
   UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf \
   --revision 252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c --local-dir "$QWEN4_DIR"
-hf download unsloth/Muse-Glimmer-1.5-30B-GGUF Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --local-dir "$GLIMMER_DIR"
-hf download ggml-org/Muse-Glimmer-1.5-30B-GGUF dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf --local-dir "$GLIMMER_DIR"
+hf download AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF \
+  Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf \
+  Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf \
+  --local-dir "$QWEN4_UNCENSORED_DIR"
 ```
 
 ## Build & test
@@ -48,6 +49,13 @@ ctest --test-dir build --output-on-failure
 ## Quick start
 
 ```bash
+# Uncensored weights (AtomicChat AD-Q4_K_M)
+./build/bin/lajilao-server --host 0.0.0.0 --port 7999 \
+  --model "$QWEN4_UNCENSORED_DIR/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf" \
+  --ple "$QWEN4_UNCENSORED_DIR/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf" \
+  --gpus 0,1 --context 4096 --api-key "$LAJILAO_API_KEY"
+
+# Official weights (Unsloth UD-Q4_K_XL)
 ./build/bin/lajilao-server --host 0.0.0.0 --port 7999 \
   --model "$QWEN4_DIR/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf" \
   --ple "$QWEN4_DIR/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf" \
@@ -65,7 +73,7 @@ ctest --test-dir build --output-on-failure
 <details>
 <summary><b>Qwen4 model card (downloads / pp-tg comparison / architecture / limitations)</b></summary>
 
-Recommended downloads: base [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B); GGUF [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · `UD-Q4_K_XL` (revision `252c8a4e...`). lajilao reads Unsloth shard 1 directly as `--model` and shard 2 directly as `--ple`; no conversion or intermediate files are required.
+Recommended downloads: base [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B); GGUF [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · `UD-Q4_K_XL` (revision `252c8a4e...`); uncensored weights [AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) · `AD-Q4_K_M`. lajilao reads shard 1 directly as `--model` and shard 2 directly as `--ple`; no conversion or intermediate files are required.
 
 ### llama-benchy pp / tg comparison (2026-12-27)
 
@@ -91,6 +99,7 @@ Recommended downloads: base [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwe
 
 ### Implementation & limitations
 
+- Uncensored weights: supports AtomicChat `AD-Q4_K_M` (`token_embd/output` Q8_0, PLE table Q5_0, PLE layer Q8_0/BF16) alongside the Unsloth `UD-Q4_K_XL` quant layout.
 - Dual-GPU TP: GDN/QSA head split, intra-expert F/2 MoE split, half-vocab LM head; fused HC update/read, router, GDN conv/prepare and P2P double-buffered allreduce.
 - Prefill: `kPrefillChunk=1024`, INT8 Tensor Core dense/MoE/router, FP16 WMMA PLE/indexer, long-context QSA indexer.
 - Decode: Q4_K dense/PLE/LM-head copies, QSA top-k/split-KV/merge, eager aux-stream overlap, page-cache-resident PLE, cross-request prefix cache.
@@ -98,28 +107,6 @@ Recommended downloads: base [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwe
 - Limits: PP/serial long-context QSA (>2048) unsupported (TP batch supports `--context`); CLI greedy-only; MTP not production-ready; context 262144 uses ~18596 MiB/card, 524288 OOMs.
 
 - Full optimization tutorial: [docs/qwen4_optimization_tutorial.md](docs/qwen4_optimization_tutorial.md); source snapshot under `playground/qwen4_optimization/`.
-
-</details>
-
-## Glimmer 1.5
-
-<details>
-<summary><b>Glimmer 1.5 model card (performance / implementation / limitations)</b></summary>
-
-2 × RTX 2080 Ti 22G, Muse-Glimmer 1.5 30B UD-Q4_K_XL + DFlash2 Q4_K, dual-GPU TP, concurrency 1.
-
-| Metric | Baseline | Current lajilao | vs. baseline |
-|---|---:|---:|---:|
-| Single-token decode (short context, greedy) | 3.65 tok/s | 46.5 tok/s | 12.7× |
-| DFlash2 decode (short context, high acceptance, 128 tokens) | — | ~288 tok/s | — |
-| e2e TTFT (`pp=10240`, llama.cpp TP) | 15.92 s | 9.50–9.86 s | 1.62–1.68× faster |
-| Prefill throughput (llama.cpp TP) | ~638.5 t/s | ~1039–1079 t/s | ~1.6–1.7× |
-
-### Implementation & limitations
-
-- Dual-GPU layer-split PP + P2P (pinned-host fallback); Q4_K/Q8_1 DP4A decode, Turing INT8 Tensor Core batched prefill, GQA HMMA attention, dual-GPU pipeline.
-- DFlash2 speculative decoding: target-layer taps + draft sidecar (drafter on single GPU1); fixed-prompt greedy output is token-identical to baseline/Strata.
-- Limits: interactive chat has no DFlash2; drafter is not layer-split and does not overlap asynchronously with target verify; baseline context=4096.
 
 </details>
 

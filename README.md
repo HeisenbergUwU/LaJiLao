@@ -6,7 +6,7 @@
 <td valign="middle">
   <h1>Lajilao（垃圾佬）</h1>
   <p><strong>语言 / Language:</strong> 中文 | <a href="README_EN.md">English</a></p>
-  <p>面向 <strong>2 × RTX 2080 Ti 22G（Turing <code>sm_75</code>）</strong> 的纯 C++17 / CUDA 本地推理引擎，运行时零 Python 依赖；默认 Qwen4，支持 Muse-Glimmer 1.5 + DFlash2。</p>
+  <p>面向 <strong>2 × RTX 2080 Ti 22G（Turing <code>sm_75</code>）</strong> 的纯 C++17 / CUDA 本地推理引擎，运行时零 Python 依赖；默认 Qwen4-35B-A3B，支持官方与 AtomicChat 未审查权重。</p>
   <details>
     <summary><strong>硬件能力</strong></summary>
     <ul>
@@ -24,17 +24,18 @@
 | 用途 | 仓库 / 文件 |
 |---|---|
 | 默认模型 Qwen4 | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · `UD-Q4_K_XL` shard 1 + 2（直接使用，无需转换） |
-| Glimmer 1.5 主模型 | [unsloth/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` |
-| Glimmer 1.5 DFlash2 | [ggml-org/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/ggml-org/Muse-Glimmer-1.5-30B-GGUF) · `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` |
+| 未审查 Qwen4（推荐） | [AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) · `AD-Q4_K_M` shard 1 + 2（直接使用，无需转换） |
 
 ```bash
-# 将 $QWEN4_DIR / $GLIMMER_DIR 替换为任意本地模型目录
+# 将 $QWEN4_DIR / $QWEN4_UNCENSORED_DIR 替换为任意本地模型目录
 hf download unsloth/Qwen4-35B-A3B-GGUF \
   UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
   UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf \
   --revision 252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c --local-dir "$QWEN4_DIR"
-hf download unsloth/Muse-Glimmer-1.5-30B-GGUF Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --local-dir "$GLIMMER_DIR"
-hf download ggml-org/Muse-Glimmer-1.5-30B-GGUF dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf --local-dir "$GLIMMER_DIR"
+hf download AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF \
+  Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf \
+  Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf \
+  --local-dir "$QWEN4_UNCENSORED_DIR"
 ```
 
 ## 构建与测试
@@ -48,6 +49,13 @@ ctest --test-dir build --output-on-failure
 ## 快速开始
 
 ```bash
+# 未审查权重（AtomicChat AD-Q4_K_M）
+./build/bin/lajilao-server --host 0.0.0.0 --port 7999 \
+  --model "$QWEN4_UNCENSORED_DIR/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf" \
+  --ple "$QWEN4_UNCENSORED_DIR/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf" \
+  --gpus 0,1 --context 4096 --api-key "$LAJILAO_API_KEY"
+
+# 官方权重（Unsloth UD-Q4_K_XL）
 ./build/bin/lajilao-server --host 0.0.0.0 --port 7999 \
   --model "$QWEN4_DIR/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf" \
   --ple "$QWEN4_DIR/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf" \
@@ -65,7 +73,7 @@ ctest --test-dir build --output-on-failure
 <details>
 <summary><b>Qwen4 模型卡片（下载 / pp-tg 对比 / 架构 / 限制）</b></summary>
 
-推荐下载：基座 [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)；GGUF [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · `UD-Q4_K_XL`（revision `252c8a4e...`）。lajilao 直接读取 shard 1 作为 `--model`，shard 2 直接作为 `--ple`，无需转换或其他中间文件。
+推荐下载：基座 [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)；GGUF [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · `UD-Q4_K_XL`（revision `252c8a4e...`）；未审查权重 [AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) · `AD-Q4_K_M`。lajilao 直接读取 shard 1 作为 `--model`，shard 2 直接作为 `--ple`，无需转换或其他中间文件。
 
 ### llama-benchy pp / tg 对比（2026-12-27）
 
@@ -91,6 +99,7 @@ ctest --test-dir build --output-on-failure
 
 ### 实现与限制
 
+- 未审查权重：支持 AtomicChat `AD-Q4_K_M`（`token_embd/output` Q8_0、PLE 表 Q5_0、PLE 层 Q8_0/BF16），与 Unsloth `UD-Q4_K_XL` 量化布局并存。
 - 双卡 TP：GDN/QSA 按头切分、MoE 按专家内 F/2 切分、LM head 词表对半；融合 HC update/read、router、GDN conv/prepare 与 P2P 双缓冲 allreduce。
 - Prefill：`kPrefillChunk=1024`，INT8 Tensor Core 稠密/MoE/router，FP16 WMMA PLE/indexer，QSA indexer 支持长上下文。
 - Decode：Q4_K 稠密/PLE/LM head 副本，QSA top-k/split-KV/merge，eager aux stream overlap，PLE 页缓存常驻；跨请求 prefix cache 可用。
@@ -98,28 +107,6 @@ ctest --test-dir build --output-on-failure
 - 限制：PP/串行路径长上下文 QSA（>2048）未支持，TP 批量路径支持到 `--context`；CLI 仅贪心；MTP 尚未达标；context 262144 常驻约 18596 MiB/card，524288 会 OOM。
 
 - 完整优化教程：[docs/qwen4_optimization_tutorial.md](docs/qwen4_optimization_tutorial.md)；源码快照在 `playground/qwen4_optimization/`。
-
-</details>
-
-## Glimmer 1.5
-
-<details>
-<summary><b>Glimmer 1.5 模型卡片（性能 / 实现 / 限制）</b></summary>
-
-2 × RTX 2080 Ti 22G，Muse-Glimmer 1.5 30B UD-Q4_K_XL + DFlash2 Q4_K，双卡 TP，单并发。
-
-| 指标 | 基线 | lajilao 当前 | 相对基线 |
-|---|---:|---:|---:|
-| 单 token decode（短上下文，贪心） | 3.65 tok/s | 46.5 tok/s | 12.7× |
-| DFlash2 decode（短上下文，高接受率，128 token） | — | ~288 tok/s | — |
-| e2e TTFT（pp=10240，llama.cpp TP） | 15.92 s | 9.50–9.86 s | 快 1.62–1.68× |
-| prefill 吞吐（llama.cpp TP） | ~638.5 t/s | ~1039–1079 t/s | 约 1.6–1.7× |
-
-### 实现与限制
-
-- 双卡按层 PP + P2P（不可用时 pinned host 回退）；Q4_K/Q8_1 DP4A decode、Turing INT8 Tensor Core 批量 prefill、GQA HMMA attention、双卡流水线。
-- DFlash2 投机解码：目标层 tap + draft sidecar（drafter 单卡 GPU1）；固定 prompt 贪心输出与 baseline/Strata 逐 token 一致。
-- 限制：交互式 chat 未接 DFlash2；drafter 未做层切分、与 target verify 未异步 overlap；基准 context=4096。
 
 </details>
 
