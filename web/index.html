@@ -3030,6 +3030,9 @@
                   <tr><td>GET</td><td><code>/v1/models</code></td><td data-i18n="api_desc_models">OpenAI 兼容模型列表</td></tr>
                   <tr><td>POST</td><td><code>/v1/chat/completions</code></td><td data-i18n-html="api_desc_chat">OpenAI 兼容对话，支持 SSE 与 <code>reasoning_content</code></td></tr>
                   <tr><td>POST</td><td><code>/v1/completions</code></td><td data-i18n="api_desc_completions">OpenAI 兼容文本补全</td></tr>
+                  <tr><td>POST</td><td><code>/v1/duplex/session</code></td><td data-i18n="api_desc_duplex_session">创建 MiniCPM-o 全双工会话（仅 minicpm_o 后端）</td></tr>
+                  <tr><td>POST</td><td><code>/v1/duplex/unit?session_id=&lt;id&gt;</code></td><td data-i18n="api_desc_duplex_unit">提交 1 秒 16kHz mono PCM16，返回文本、语音码与 24kHz PCM16</td></tr>
+                  <tr><td>POST</td><td><code>/v1/duplex/close?session_id=&lt;id&gt;</code></td><td data-i18n="api_desc_duplex_close">关闭全双工会话并释放序列状态</td></tr>
                 </tbody>
               </table>
             </div>
@@ -3040,6 +3043,32 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer YOUR_API_KEY' \
   -d '{"model":"glimmer","messages":[{"role":"user","content":"Hello"}],"temperature":1,"stream":true}'</pre>
+            </div>
+            <div class="about-row">
+              <h2 data-i18n="api_duplex_title">MiniCPM-o 全双工</h2>
+              <div>
+                <p data-i18n-html="api_duplex_html">仅当服务以 <code>--backend minicpm_o</code> 启动，或 models 配置中存在 <code>backend: "minicpm_o"</code> 的模型时可用。每个 unit 输入 1 秒 16kHz mono PCM16 原始字节；响应包含 <code>is_listen</code>、<code>p_speak</code>、<code>text</code>、<code>audio_codes</code>、<code>pcm24k_base64</code>。处理较长音频时在末尾追加几秒静音 unit，便于模型结束 turn 并刷新 Token2Wav。</p>
+                <p data-i18n-html="api_auth_html"><code>/v1/*</code> 与 <code>/api/*</code> 接口需要 <code>Authorization: Bearer &lt;API_KEY&gt;</code> 请求头（<code>/</code> 与 <code>/health</code> 除外）。</p>
+                <pre id="api-duplex-example"># 1) 创建会话（多模型配置可用 {"model":"minicpm_o"} 指定模型；单模型可传 {}）
+SID=$(curl -sS http://127.0.0.1:7999/v1/duplex/session \
+  -H 'Authorization: Bearer YOUR_API_KEY' -H 'Content-Type: application/json' \
+  -d '{}' | python3 -c 'import sys,json; print(json.load(sys.stdin)["session_id"])')
+
+# 2) 提交 1 秒 16kHz mono PCM16 原始字节（32000 bytes）
+python3 -c 'import wave; w=wave.open("/tmp/unit.wav"); assert w.getframerate()==16000 and w.getnchannels()==1; d=w.readframes(w.getnframes())[:32000]; open("/tmp/unit.pcm","wb").write(d.ljust(32000, b"\0"))'
+curl -sS -X POST "http://127.0.0.1:7999/v1/duplex/unit?session_id=$SID" \
+  -H 'Authorization: Bearer YOUR_API_KEY' -H 'Content-Type: application/octet-stream' \
+  --data-binary @/tmp/unit.pcm
+
+# 3) 响应示例
+# {"unit_index":0,"is_listen":false,"end_of_turn":false,"p_speak":0.9771,
+#  "text":"好呀，","tokens":[...],"audio_codes":[1468,...],
+#  "sample_rate":24000,"pcm_samples":24000,"pcm24k_base64":"..."}
+
+# 4) 关闭会话
+curl -sS -X POST "http://127.0.0.1:7999/v1/duplex/close?session_id=$SID" \
+  -H 'Authorization: Bearer YOUR_API_KEY'</pre>
+              </div>
             </div>
             <div class="about-row">
               <h2 data-i18n="api_stream_title">流式字段</h2>
@@ -3213,6 +3242,15 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           api_desc_models: "OpenAI 兼容模型列表",
           api_desc_chat:
             "OpenAI 兼容对话，支持 SSE 与 <code>reasoning_content</code>",
+          api_desc_duplex_session: "创建 MiniCPM-o 全双工会话（仅 minicpm_o 后端）",
+          api_desc_duplex_unit:
+            "提交 1 秒 16kHz mono PCM16，返回文本、语音码与 24kHz PCM16",
+          api_desc_duplex_close: "关闭全双工会话并释放序列状态",
+          api_duplex_title: "MiniCPM-o 全双工",
+          api_duplex_html:
+            "仅当服务以 <code>--backend minicpm_o</code> 启动，或 models 配置中存在 <code>backend: \"minicpm_o\"</code> 的模型时可用。每个 unit 输入 1 秒 16kHz mono PCM16 原始字节；响应包含 <code>is_listen</code>、<code>p_speak</code>、<code>text</code>、<code>audio_codes</code>、<code>pcm24k_base64</code>。处理较长音频时在末尾追加几秒静音 unit，便于模型结束 turn 并刷新 Token2Wav。",
+          api_auth_html:
+            "<code>/v1/*</code> 与 <code>/api/*</code> 接口需要 <code>Authorization: Bearer &lt;API_KEY&gt;</code> 请求头（<code>/</code> 与 <code>/health</code> 除外）。",
           api_desc_completions: "OpenAI 兼容文本补全",
           api_example_title: "对话示例",
           api_stream_title: "流式字段",
@@ -3433,6 +3471,16 @@ curl -sS http://127.0.0.1:7999/v1/chat/completions \
           api_desc_models: "OpenAI-compatible model list",
           api_desc_chat:
             "OpenAI-compatible chat with SSE and <code>reasoning_content</code>",
+          api_desc_duplex_session:
+            "Create a MiniCPM-o full-duplex session (minicpm_o backend only)",
+          api_desc_duplex_unit:
+            "Submit 1 s of 16 kHz mono PCM16; returns text, audio codes and 24 kHz PCM16",
+          api_desc_duplex_close: "Close a full-duplex session and release sequence state",
+          api_duplex_title: "MiniCPM-o full-duplex",
+          api_duplex_html:
+            "Available only when the server is started with <code>--backend minicpm_o</code>, or when models config contains a model with <code>backend: \"minicpm_o\"</code>. Each unit is 1 second of raw 16 kHz mono PCM16; the response contains <code>is_listen</code>, <code>p_speak</code>, <code>text</code>, <code>audio_codes</code>, <code>pcm24k_base64</code>. For longer uploaded audio, append a few seconds of silent units so the model can end the turn and flush Token2Wav.",
+          api_auth_html:
+            "<code>/v1/*</code> and <code>/api/*</code> require <code>Authorization: Bearer &lt;API_KEY&gt;</code> (<code>/</code> and <code>/health</code> are exempt).",
           api_desc_completions: "OpenAI-compatible text completion",
           api_example_title: "Chat example",
           api_stream_title: "Stream fields",

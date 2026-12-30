@@ -1,6 +1,7 @@
 #include "lajilao/server/inference_service.hpp"
 
 #include "lajilao/core/tokenizer.hpp"
+#include "lajilao/models/minicpm_o/minicpm_o_audio.hpp"
 #include "lajilao/server/utf8.hpp"
 
 #include <algorithm>
@@ -22,6 +23,25 @@ namespace lajilao::server
 
         struct PrefillCancelled
         {
+        };
+
+        class AudioEncoderFrontend : public models::minicpm_o::DuplexSession::AudioFrontend
+        {
+        public:
+            AudioEncoderFrontend(const std::string &audio_gguf, const std::string &projector,
+                                 int device)
+                : encoder_(audio_gguf, projector, device)
+            {
+            }
+            bool encode_unit(const int16_t *pcm16, int samples,
+                             std::vector<float> &out) override
+            {
+                return encoder_.encode_unit(pcm16, samples, out);
+            }
+            void reset() override { encoder_.reset(); }
+
+        private:
+            models::minicpm_o::AudioEncoder encoder_;
         };
     } // namespace
 
@@ -132,6 +152,43 @@ namespace lajilao::server
         return closed_;
     }
 
+    void DuplexHandle::finish(DuplexUnitResult result)
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (done_)
+                return;
+            result_ = std::move(result);
+            done_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    void DuplexHandle::fail(std::string message, int http_status)
+    {
+        DuplexUnitResult result;
+        result.error = std::move(message);
+        result.http_status = http_status;
+        finish(std::move(result));
+    }
+
+    bool DuplexHandle::wait(DuplexUnitResult &out, int timeout_ms)
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!done_)
+        {
+            if (timeout_ms < 0)
+                cv_.wait(lock, [this]() { return done_; });
+            else
+                cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                             [this]() { return done_; });
+        }
+        if (!done_)
+            return false;
+        out = std::move(result_);
+        return true;
+    }
+
     namespace
     {
         std::unique_ptr<ServerModel> make_server_model(const ModelSpec &spec)
@@ -139,9 +196,11 @@ namespace lajilao::server
             if (spec.gpus.empty() || spec.gpus.size() > 2)
                 throw std::invalid_argument("model '" + spec.name +
                                             "': gpus must contain one or two device ids");
-            if (spec.backend != "qwen4" && spec.backend != "glimmer")
+            if (spec.backend != "qwen4" && spec.backend != "glimmer" &&
+                spec.backend != "minicpm_o")
                 throw std::invalid_argument("model '" + spec.name +
-                                            "': backend must be 'qwen4' or 'glimmer'");
+                                            "': backend must be 'qwen4', 'glimmer' or "
+                                            "'minicpm_o'");
             auto model = std::make_unique<ServerModel>();
             model->backend = spec.backend;
             if (spec.backend == "qwen4")
@@ -167,6 +226,32 @@ namespace lajilao::server
                 model->qwen4 = std::make_unique<models::qwen4::Model>(options);
                 model->qwen4_tokenizer =
                     std::make_unique<Tokenizer>(Tokenizer::from_gguf_file(spec.path));
+                return model;
+            }
+
+            if (spec.backend == "minicpm_o")
+            {
+                if (spec.audio.empty())
+                    throw std::invalid_argument(
+                        "model '" + spec.name +
+                        "': MiniCPM-o duplex requires an audio encoder path ('audio')");
+                models::minicpm_o::Options options;
+                options.model_path = spec.path;
+                options.num_gpus = static_cast<int>(spec.gpus.size());
+                options.device0 = spec.gpus[0];
+                if (spec.gpus.size() == 2)
+                    options.device1 = spec.gpus[1];
+                options.tensor_parallel = spec.gpus.size() == 2;
+                options.split_layer = spec.split;
+                options.context = spec.context;
+                options.tts_path = spec.tts;
+                options.tts_projector_path = spec.tts_projector;
+                options.token2wav_dir = spec.token2wav;
+                options.verbose = false;
+                model->minicpm_o =
+                    std::make_unique<models::minicpm_o::DuplexSession>(options);
+                model->minicpm_o->set_audio_frontend(std::make_unique<AudioEncoderFrontend>(
+                    spec.audio, spec.audio_projector, spec.gpus[0]));
                 return model;
             }
 
@@ -222,6 +307,10 @@ namespace lajilao::server
         const ModelSpec *spec = config_.find(model_name);
         if (spec == nullptr)
             throw std::invalid_argument("unknown model '" + model_name + "'");
+        // MiniCPM-o is consumed through the full-duplex endpoint and uses its
+        // own slot protocol, not the text chat-template codecs.
+        if (spec->backend == "minicpm_o")
+            return ChatTemplateCodec::Qwen4;
         std::lock_guard<std::mutex> lock(chat_template_mu_);
         const auto cached = chat_template_cache_.find(model_name);
         if (cached != chat_template_cache_.end())
@@ -262,6 +351,10 @@ namespace lajilao::server
             throw std::invalid_argument("unknown model '" + model_name +
                                         "' (available: " + available + ")");
         }
+        if (config_.find(model_name)->backend == "minicpm_o")
+            throw std::invalid_argument("model '" + model_name +
+                                        "' is served through /v1/duplex (full-duplex API), "
+                                        "not /v1/chat/completions");
         if (prompt_text.empty())
             throw std::invalid_argument("prompt is empty");
         if (params.max_tokens <= 0)
@@ -317,6 +410,172 @@ namespace lajilao::server
         return handle;
     }
 
+    std::string InferenceService::open_duplex_session(const std::string &model_name)
+    {
+        const ModelSpec *spec = config_.find(model_name);
+        if (spec == nullptr)
+            throw std::invalid_argument("unknown model '" + model_name + "'");
+        if (spec->backend != "minicpm_o")
+            throw std::invalid_argument("model '" + model_name +
+                                        "' does not support full-duplex audio (backend is '" +
+                                        spec->backend + "')");
+        if (spec->audio.empty())
+            throw std::invalid_argument("model '" + model_name +
+                                        "': full-duplex requires an audio encoder path");
+        auto state = std::make_shared<DuplexSessionState>();
+        {
+            std::lock_guard<std::mutex> lock(duplex_mu_);
+            if (duplex_session_)
+                duplex_session_->active.store(false);
+            state->id = "duplex-" + std::to_string(duplex_next_id_++);
+            state->model_name = model_name;
+            duplex_session_ = state;
+        }
+        return state->id;
+    }
+
+    void InferenceService::close_duplex_session(const std::string &session_id)
+    {
+        std::lock_guard<std::mutex> lock(duplex_mu_);
+        if (duplex_session_ && duplex_session_->id == session_id)
+        {
+            duplex_session_->active.store(false);
+            duplex_session_.reset();
+        }
+    }
+
+    std::shared_ptr<DuplexHandle> InferenceService::submit_duplex_unit(
+        const std::string &session_id, std::vector<int16_t> pcm, float speak_threshold,
+        int max_speak_tokens)
+    {
+        std::shared_ptr<DuplexSessionState> session;
+        {
+            std::lock_guard<std::mutex> lock(duplex_mu_);
+            if (!duplex_session_ || duplex_session_->id != session_id ||
+                !duplex_session_->active.load())
+                throw std::invalid_argument("unknown or closed duplex session");
+            session = duplex_session_;
+        }
+        if (pcm.empty() || pcm.size() > 16000)
+            throw std::invalid_argument("duplex unit must contain 1..16000 PCM16 samples");
+        if (speak_threshold < 0.0f || speak_threshold > 1.0f)
+            throw std::invalid_argument("speak_threshold must be in [0, 1]");
+        if (max_speak_tokens < 1 || max_speak_tokens > 26)
+            throw std::invalid_argument("max_speak_tokens must be in [1, 26]");
+
+        auto handle = std::make_shared<DuplexHandle>();
+        {
+            std::lock_guard<std::mutex> lock(duplex_handles_mu_);
+            if (stopping_.load())
+            {
+                handle->fail("inference service is stopping", 503);
+                return handle;
+            }
+            active_duplex_handles_.erase(
+                std::remove_if(active_duplex_handles_.begin(), active_duplex_handles_.end(),
+                               [](const std::weak_ptr<DuplexHandle> &weak)
+                               { return weak.expired(); }),
+                active_duplex_handles_.end());
+            if (active_duplex_handles_.size() >= kMaxOutstandingRequests)
+                throw QueueFullError("request queue full (max " +
+                                     std::to_string(kMaxOutstandingRequests) +
+                                     " outstanding requests)");
+            active_duplex_handles_.push_back(handle);
+        }
+        const bool queued = queue_.submit(
+            [this, handle, session, pcm = std::move(pcm), speak_threshold,
+             max_speak_tokens]() mutable
+            {
+                run_duplex_job(handle, session, std::move(pcm), speak_threshold,
+                               max_speak_tokens);
+            },
+            [handle](std::exception_ptr ep)
+            {
+                try
+                {
+                    if (ep)
+                        std::rethrow_exception(ep);
+                }
+                catch (const std::exception &e)
+                {
+                    handle->fail(e.what());
+                }
+                catch (...)
+                {
+                    handle->fail("unknown duplex inference error");
+                }
+            },
+            [handle]() { return handle->cancelled(); });
+        if (!queued)
+            handle->fail("inference service is stopping", 503);
+        return handle;
+    }
+
+    void InferenceService::run_duplex_job(std::shared_ptr<DuplexHandle> handle,
+                                          std::shared_ptr<DuplexSessionState> session,
+                                          std::vector<int16_t> pcm, float speak_threshold,
+                                          int max_speak_tokens)
+    {
+        try
+        {
+            if (handle->cancelled() || !session->active.load())
+            {
+                handle->fail("duplex request cancelled", 499);
+                return;
+            }
+            const std::string &model_name = session->model_name;
+            try
+            {
+                if (cache_.loaded_name() != model_name)
+                {
+                    std::lock_guard<std::mutex> lock(status_mu_);
+                    loaded_model_.clear();
+                }
+                cache_.ensure_loaded(model_name);
+                std::lock_guard<std::mutex> lock(status_mu_);
+                loaded_model_ = cache_.loaded_name();
+            }
+            catch (const std::exception &e)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(status_mu_);
+                    loaded_model_.clear();
+                }
+                handle->fail("failed to load model '" + model_name + "': " + e.what(), 503);
+                return;
+            }
+            if (handle->cancelled() || !session->active.load())
+            {
+                handle->fail("duplex request cancelled", 499);
+                return;
+            }
+            auto *model = cache_.get();
+            if (model == nullptr || !model->minicpm_o)
+            {
+                handle->fail("loaded model is not a MiniCPM-o duplex backend", 500);
+                return;
+            }
+            if (model->duplex_session_id != session->id)
+            {
+                model->minicpm_o->reset();
+                model->duplex_session_id = session->id;
+            }
+            DuplexUnitResult result;
+            result.output = model->minicpm_o->process_pcm16(
+                pcm.data(), static_cast<int>(pcm.size()), speak_threshold, max_speak_tokens);
+            result.ok = true;
+            handle->finish(std::move(result));
+        }
+        catch (const std::exception &e)
+        {
+            handle->fail(e.what());
+        }
+        catch (...)
+        {
+            handle->fail("unknown duplex inference error");
+        }
+    }
+
     void InferenceService::cancel(const std::shared_ptr<GenerationHandle> &handle)
     {
         if (handle)
@@ -336,6 +595,21 @@ namespace lajilao::server
                 h->cancel();
         }
         active_handles_.clear();
+        {
+            std::lock_guard<std::mutex> duplex_lock(duplex_mu_);
+            if (duplex_session_)
+                duplex_session_->active.store(false);
+            duplex_session_.reset();
+        }
+        {
+            std::lock_guard<std::mutex> lock(duplex_handles_mu_);
+            for (auto &weak : active_duplex_handles_)
+            {
+                if (auto h = weak.lock())
+                    h->cancel();
+            }
+            active_duplex_handles_.clear();
+        }
         queue_.remove_cancelled();
     }
 

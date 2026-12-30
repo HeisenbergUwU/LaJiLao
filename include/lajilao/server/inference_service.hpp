@@ -2,6 +2,7 @@
 
 #include "lajilao/core/tokenizer.hpp"
 #include "lajilao/models/glimmer_1_5/glimmer.hpp"
+#include "lajilao/models/minicpm_o/minicpm_o_duplex.hpp"
 #include "lajilao/models/qwen4/qwen4.hpp"
 #include "lajilao/server/chat_template.hpp"
 #include "lajilao/server/job_queue.hpp"
@@ -95,6 +96,35 @@ namespace lajilao::server
         std::atomic<bool> cancelled_{false};
     };
 
+    struct DuplexUnitResult
+    {
+        models::minicpm_o::DuplexUnitOutput output;
+        std::string error;
+        int http_status = 500;
+        bool ok = false;
+    };
+
+    // Per-unit full-duplex request handle between an HTTP connection and
+    // the inference worker.
+    class DuplexHandle
+    {
+    public:
+        void finish(DuplexUnitResult result);
+        void fail(std::string message, int http_status = 500);
+        // Waits up to timeout_ms. Returns false on timeout; returns true once
+        // a result (success or error) is available.
+        bool wait(DuplexUnitResult &out, int timeout_ms);
+        void cancel() { cancelled_.store(true); }
+        bool cancelled() const { return cancelled_.load(); }
+
+    private:
+        mutable std::mutex mutex_;
+        std::condition_variable cv_;
+        bool done_ = false;
+        DuplexUnitResult result_;
+        std::atomic<bool> cancelled_{false};
+    };
+
     // One resident model. Plain holder: exactly one backend pointer is non-null;
     // no virtual interface or shared chat abstraction is layered on top.
     struct ServerModel
@@ -103,6 +133,9 @@ namespace lajilao::server
         std::unique_ptr<models::glimmer_1_5::GlimmerModel> glimmer;
         std::unique_ptr<models::qwen4::Model> qwen4;
         std::unique_ptr<Tokenizer> qwen4_tokenizer;
+        std::unique_ptr<models::minicpm_o::DuplexSession> minicpm_o;
+        // Session id whose reset() has already been applied to minicpm_o.
+        std::string duplex_session_id;
     };
 
     struct ServiceStatus
@@ -143,6 +176,17 @@ namespace lajilao::server
                                                  std::string prompt_text, bool chat,
                                                  GenerationParams params);
 
+        // Opens a stateful full-duplex session for a MiniCPM-o model. Only one
+        // session is active at a time; opening a new one invalidates the old id.
+        std::string open_duplex_session(const std::string &model_name);
+        void close_duplex_session(const std::string &session_id);
+        // Queues one 1-second 16 kHz mono PCM16 unit on the single inference
+        // worker so it cannot race text generation or model switching.
+        std::shared_ptr<DuplexHandle> submit_duplex_unit(const std::string &session_id,
+                                                         std::vector<int16_t> pcm,
+                                                         float speak_threshold,
+                                                         int max_speak_tokens);
+
         // Cancels one request and immediately drops it from the pending FIFO queue
         // if the worker has not started it yet.
         void cancel(const std::shared_ptr<GenerationHandle> &handle);
@@ -152,8 +196,19 @@ namespace lajilao::server
         static constexpr size_t kMaxOutstandingRequests = 256;
 
     private:
+        struct DuplexSessionState
+        {
+            std::string id;
+            std::string model_name;
+            std::atomic<bool> active{true};
+        };
+
         void run_job(std::shared_ptr<GenerationHandle> handle, std::string model_name,
                      std::string prompt_text, bool chat, GenerationParams params);
+        void run_duplex_job(std::shared_ptr<DuplexHandle> handle,
+                            std::shared_ptr<DuplexSessionState> session,
+                            std::vector<int16_t> pcm, float speak_threshold,
+                            int max_speak_tokens);
 
         ModelsConfig config_;
         ModelCache<ServerModel> cache_;
@@ -165,6 +220,11 @@ namespace lajilao::server
         std::atomic<bool> stopping_{false};
         std::mutex handles_mu_;
         std::vector<std::weak_ptr<GenerationHandle>> active_handles_;
+        mutable std::mutex duplex_mu_;
+        std::shared_ptr<DuplexSessionState> duplex_session_;
+        uint64_t duplex_next_id_ = 1;
+        std::mutex duplex_handles_mu_;
+        std::vector<std::weak_ptr<DuplexHandle>> active_duplex_handles_;
     };
 
 } // namespace lajilao::server

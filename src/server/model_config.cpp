@@ -30,8 +30,9 @@ namespace lajilao::server
 
         void validate_backend(const std::string &backend, const std::string &where)
         {
-            if (backend != "qwen4" && backend != "glimmer")
-                throw std::invalid_argument(where + ": backend must be 'qwen4' or 'glimmer'");
+            if (backend != "qwen4" && backend != "glimmer" && backend != "minicpm_o")
+                throw std::invalid_argument(
+                    where + ": backend must be 'qwen4', 'glimmer' or 'minicpm_o'");
         }
 
         void validate_chat_template_codec(const std::string &codec, const std::string &where)
@@ -190,6 +191,13 @@ namespace lajilao::server
                                                 "': 'lookup' must be a boolean");
                 spec.lookup = entry.at("lookup").get<bool>();
             }
+            spec.audio = optional_nullable_string(entry, name, "audio", {});
+            spec.audio_projector =
+                optional_nullable_string(entry, name, "audio_projector", {});
+            spec.tts = optional_nullable_string(entry, name, "tts", {});
+            spec.tts_projector =
+                optional_nullable_string(entry, name, "tts_projector", {});
+            spec.token2wav = optional_nullable_string(entry, name, "token2wav", {});
             config.models.push_back(std::move(spec));
         }
 
@@ -209,7 +217,11 @@ namespace lajilao::server
     ModelsConfig single_model_config(const std::string &path, const std::vector<int> &gpus,
                                      int split, int context, const std::string &dflash,
                                      const std::string &ple, const std::string &backend,
-                                     const std::string &chat_template_codec)
+                                     const std::string &chat_template_codec,
+                                     const std::string &audio,
+                                     const std::string &audio_projector, const std::string &tts,
+                                     const std::string &tts_projector,
+                                     const std::string &token2wav)
     {
         if (path.empty())
             throw std::invalid_argument("model path must not be empty");
@@ -227,6 +239,11 @@ namespace lajilao::server
         spec.ple = ple;
         spec.backend = backend;
         spec.chat_template_codec = chat_template_codec;
+        spec.audio = audio;
+        spec.audio_projector = audio_projector;
+        spec.tts = tts;
+        spec.tts_projector = tts_projector;
+        spec.token2wav = token2wav;
         config.models.push_back(std::move(spec));
         config.default_model = path;
         return config;

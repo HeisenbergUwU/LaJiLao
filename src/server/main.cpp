@@ -19,6 +19,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cuda_runtime.h>
 #include <dlfcn.h>
 #include <fstream>
@@ -51,7 +52,11 @@ namespace
     // from flags or the backend-specific environment variables.
     std::string default_model_path(const std::string &backend)
     {
-        return env_value(backend == "qwen4" ? "LAJILAO_QWEN4_MODEL" : "LAJILAO_GLIMMER_MODEL");
+        if (backend == "qwen4")
+            return env_value("LAJILAO_QWEN4_MODEL");
+        if (backend == "glimmer")
+            return env_value("LAJILAO_GLIMMER_MODEL");
+        return env_value("LAJILAO_MINICPM_O_MODEL");
     }
 
     std::string default_dflash_path() { return env_value("LAJILAO_DFLASH_MODEL"); }
@@ -62,16 +67,21 @@ namespace
     {
         std::cerr << "Usage: " << argv0
                   << " [--host 127.0.0.1] [--port 8080]\n"
-                     "       [--backend qwen4|glimmer] [--model <model.gguf>] [--ple <ple.gguf>]\n"
+                     "       [--backend qwen4|glimmer|minicpm_o] [--model <model.gguf>] [--ple <ple.gguf>]\n"
+                     "       [--audio <audio.gguf>] [--tts <tts.gguf>] [--tts-projector <proj.gguf>]\n"
+                     "       [--token2wav <token2wav-gguf-dir>]\n"
                      "       [--models <models.json>] [--default-model <name>]\n"
                      "       [--chat-template-codec auto|qwen4|glimmer]\n"
                      "       [--gpus 0,1] [--split N] [--context 4096]\n"
                      "       [--api-key <key> | --api-key-file <path>]\n"
                      "       [--dflash [draft.gguf] | --dflash-path <draft.gguf> | --no-dflash]\n"
                      "  Pure C++17 HTTP inference server with OpenAI-compatible\n"
-                     "  /health, /v1/models, /v1/completions and /v1/chat/completions.\n"
-                     "  Qwen4 is the default backend; pass --backend glimmer for Muse-Glimmer 1.5.\n"
+                     "  /health, /v1/models, /v1/completions and /v1/chat/completions, plus\n"
+                     "  MiniCPM-o full-duplex audio under /v1/duplex/*.\n"
+                     "  Qwen4 is the default backend; pass --backend glimmer for Muse-Glimmer 1.5\n"
+                     "  or --backend minicpm_o for MiniCPM-o full-duplex.\n"
                      "  Qwen4 paths come from --model/--ple or LAJILAO_QWEN4_MODEL/LAJILAO_QWEN4_PLE.\n"
+                     "  MiniCPM-o paths come from flags or LAJILAO_MINICPM_O_{MODEL,AUDIO,TTS,TTS_PROJECTOR,TOKEN2WAV}.\n"
                      "  --models loads named models on demand, keeping one resident at a time.\n"
                      "  --model is legacy single-model mode; it cannot be combined with --models.\n"
                      "  chat template codec defaults to auto feature detection; set it explicitly\n"
@@ -106,12 +116,47 @@ namespace
         return usage;
     }
 
+    std::string base64_encode(const uint8_t *data, size_t size)
+    {
+        static const char kTable[] =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        out.reserve(((size + 2) / 3) * 4);
+        size_t i = 0;
+        while (i + 3 <= size)
+        {
+            const uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
+                               (static_cast<uint32_t>(data[i + 1]) << 8) |
+                               static_cast<uint32_t>(data[i + 2]);
+            out.push_back(kTable[(v >> 18) & 63]);
+            out.push_back(kTable[(v >> 12) & 63]);
+            out.push_back(kTable[(v >> 6) & 63]);
+            out.push_back(kTable[v & 63]);
+            i += 3;
+        }
+        if (i < size)
+        {
+            const uint32_t v = static_cast<uint32_t>(data[i]) << 16 |
+                               (i + 1 < size ? static_cast<uint32_t>(data[i + 1]) << 8 : 0);
+            out.push_back(kTable[(v >> 18) & 63]);
+            out.push_back(kTable[(v >> 12) & 63]);
+            out.push_back(i + 1 < size ? kTable[(v >> 6) & 63] : '=');
+            out.push_back('=');
+        }
+        return out;
+    }
+
     lajilao::server::ModelsConfig load_models_config(
         const std::string &models_path, const std::string &legacy_model_path,
         const std::string &default_model_override, const std::vector<int> &fallback_gpus,
         int fallback_split, int fallback_context, const std::string &fallback_dflash,
         const std::string &fallback_backend, const std::string &fallback_ple,
-        const std::string &fallback_chat_template_codec)
+        const std::string &fallback_chat_template_codec,
+        const std::string &fallback_audio = {},
+        const std::string &fallback_audio_projector = {},
+        const std::string &fallback_tts = {},
+        const std::string &fallback_tts_projector = {},
+        const std::string &fallback_token2wav = {})
     {
         using namespace lajilao::server;
         ModelsConfig config;
@@ -147,11 +192,16 @@ namespace
             if (path.empty())
                 throw std::runtime_error(
                     "no model found: pass --model or --models, or set " +
-                    std::string(fallback_backend == "qwen4" ? "LAJILAO_QWEN4_MODEL"
-                                                            : "LAJILAO_GLIMMER_MODEL"));
+                    std::string(fallback_backend == "qwen4"
+                                    ? "LAJILAO_QWEN4_MODEL"
+                                    : (fallback_backend == "glimmer"
+                                           ? "LAJILAO_GLIMMER_MODEL"
+                                           : "LAJILAO_MINICPM_O_MODEL")));
             config = single_model_config(path, fallback_gpus, fallback_split, fallback_context,
                                          fallback_dflash, fallback_ple, fallback_backend,
-                                         fallback_chat_template_codec);
+                                         fallback_chat_template_codec, fallback_audio,
+                                         fallback_audio_projector, fallback_tts,
+                                         fallback_tts_projector, fallback_token2wav);
         }
         for (const auto &model : config.models)
         {
@@ -982,6 +1032,11 @@ namespace
                 m["split"] = spec.split;
                 m["context"] = spec.context;
                 m["dflash"] = spec.dflash.empty() ? nlohmann::json(nullptr) : nlohmann::json(spec.dflash);
+                m["backend"] = spec.backend;
+                m["duplex"] = spec.backend == "minicpm_o";
+                m["audio"] = !spec.audio.empty();
+                m["tts"] = !spec.tts.empty();
+                m["token2wav"] = !spec.token2wav.empty();
                 m["loaded"] = spec.name == st.loaded_model;
                 models.push_back(std::move(m));
             }
@@ -1154,12 +1209,172 @@ namespace
                 item["object"] = "model";
                 item["created"] = started_at;
                 item["owned_by"] = "lajilao";
+                item["backend"] = spec.backend;
+                item["duplex"] = spec.backend == "minicpm_o";
                 item["loaded"] = (spec.name == st.loaded_model);
                 data.push_back(std::move(item));
             }
             nlohmann::json resp;
             resp["object"] = "list";
             resp["data"] = std::move(data);
+            w.send_json(200, resp.dump());
+            return;
+        }
+
+        if (req.path == "/v1/duplex/session")
+        {
+            if (req.method != "POST")
+            {
+                w.send_error(405, "method not allowed");
+                return;
+            }
+            std::string model_name = service.default_model();
+            if (!req.body.empty())
+            {
+                try
+                {
+                    const auto body = nlohmann::json::parse(req.body);
+                    if (!body.is_object())
+                        throw std::invalid_argument("request body must be a JSON object");
+                    if (body.contains("model"))
+                    {
+                        if (!body.at("model").is_string())
+                            throw std::invalid_argument("model must be a string");
+                        model_name = body.at("model").get<std::string>();
+                    }
+                }
+                catch (const std::exception &e)
+                {
+                    w.send_error(400, e.what());
+                    return;
+                }
+            }
+            try
+            {
+                const std::string session_id = service.open_duplex_session(model_name);
+                nlohmann::json resp;
+                resp["session_id"] = session_id;
+                resp["model"] = model_name;
+                resp["backend"] = "minicpm_o";
+                resp["sample_rate_in"] = 16000;
+                resp["sample_rate_out"] = 24000;
+                resp["unit_samples"] = 16000;
+                resp["channels"] = 1;
+                resp["format"] = "pcm16";
+                w.send_json(200, resp.dump());
+            }
+            catch (const std::exception &e)
+            {
+                w.send_error(400, e.what());
+            }
+            return;
+        }
+
+        if (req.path == "/v1/duplex/close")
+        {
+            if (req.method != "POST")
+            {
+                w.send_error(405, "method not allowed");
+                return;
+            }
+            const std::string session_id = query_param(req.query, "session_id");
+            if (session_id.empty())
+            {
+                w.send_error(400, "session_id is required");
+                return;
+            }
+            service.close_duplex_session(session_id);
+            w.send_json(200, R"({"ok":true})");
+            return;
+        }
+
+        if (req.path == "/v1/duplex/unit")
+        {
+            if (req.method != "POST")
+            {
+                w.send_error(405, "method not allowed");
+                return;
+            }
+            const std::string session_id = query_param(req.query, "session_id");
+            if (session_id.empty())
+            {
+                w.send_error(400, "session_id is required");
+                return;
+            }
+            if (req.body.size() < 2 || (req.body.size() % 2) != 0 ||
+                req.body.size() > 32000)
+            {
+                w.send_error(400,
+                             "duplex unit body must be 1..16000 PCM16 samples (2..32000 bytes)");
+                return;
+            }
+            float speak_threshold = 0.3f;
+            int max_speak_tokens = 20;
+            try
+            {
+                const std::string threshold_s =
+                    query_param(req.query, "speak_threshold");
+                if (!threshold_s.empty())
+                    speak_threshold = std::stof(threshold_s);
+                const std::string max_s =
+                    query_param(req.query, "max_speak_tokens");
+                if (!max_s.empty())
+                    max_speak_tokens = std::stoi(max_s);
+            }
+            catch (const std::exception &)
+            {
+                w.send_error(400, "invalid speak_threshold or max_speak_tokens");
+                return;
+            }
+            std::vector<int16_t> pcm(req.body.size() / 2);
+            std::memcpy(pcm.data(), req.body.data(), req.body.size());
+            std::shared_ptr<lajilao::server::DuplexHandle> handle;
+            try
+            {
+                handle = service.submit_duplex_unit(session_id, std::move(pcm), speak_threshold,
+                                                    max_speak_tokens);
+            }
+            catch (const lajilao::server::QueueFullError &e)
+            {
+                w.send_error(429, e.what());
+                return;
+            }
+            catch (const std::exception &e)
+            {
+                w.send_error(400, e.what());
+                return;
+            }
+            lajilao::server::DuplexUnitResult result;
+            while (true)
+            {
+                if (w.peer_disconnected())
+                {
+                    handle->cancel();
+                    return;
+                }
+                if (handle->wait(result, 100))
+                    break;
+            }
+            if (!result.ok)
+            {
+                w.send_error(result.http_status,
+                             lajilao::server::utf8_sanitize(result.error));
+                return;
+            }
+            const auto &out = result.output;
+            nlohmann::json resp;
+            resp["unit_index"] = out.unit_index;
+            resp["is_listen"] = out.is_listen;
+            resp["end_of_turn"] = out.end_of_turn;
+            resp["p_speak"] = out.p_speak;
+            resp["text"] = lajilao::server::utf8_sanitize(out.text);
+            resp["tokens"] = out.tokens;
+            resp["audio_codes"] = out.audio_codes;
+            resp["sample_rate"] = 24000;
+            resp["pcm_samples"] = out.pcm24k.size();
+            resp["pcm24k_base64"] =
+                base64_encode(reinterpret_cast<const uint8_t *>(out.pcm24k.data()),
+                              out.pcm24k.size() * sizeof(int16_t));
             w.send_json(200, resp.dump());
             return;
         }
@@ -1504,6 +1719,11 @@ int main(int argc, char **argv)
         std::string dflash_path = default_dflash_path();
         std::string backend = "qwen4";
         std::string ple_path = default_ple_path();
+        std::string audio_path = env_value("LAJILAO_MINICPM_O_AUDIO");
+        std::string audio_projector_path = env_value("LAJILAO_MINICPM_O_AUDIO_PROJECTOR");
+        std::string tts_path = env_value("LAJILAO_MINICPM_O_TTS");
+        std::string tts_projector_path = env_value("LAJILAO_MINICPM_O_TTS_PROJECTOR");
+        std::string token2wav_dir = env_value("LAJILAO_MINICPM_O_TOKEN2WAV");
         std::string chat_template_codec = "auto";
         std::string api_key_arg;
         std::string api_key_file_arg;
@@ -1526,6 +1746,16 @@ int main(int argc, char **argv)
                 backend = need(arg);
             else if (arg == "--ple")
                 ple_path = need(arg);
+            else if (arg == "--audio")
+                audio_path = need(arg);
+            else if (arg == "--audio-projector")
+                audio_projector_path = need(arg);
+            else if (arg == "--tts")
+                tts_path = need(arg);
+            else if (arg == "--tts-projector")
+                tts_projector_path = need(arg);
+            else if (arg == "--token2wav")
+                token2wav_dir = need(arg);
             else if (arg == "--chat-template-codec")
                 chat_template_codec = need(arg);
             else if (arg == "--models")
@@ -1564,8 +1794,8 @@ int main(int argc, char **argv)
                 throw std::runtime_error("unknown argument: " + arg);
             }
         }
-        if (backend != "qwen4" && backend != "glimmer")
-            throw std::runtime_error("--backend must be qwen4 or glimmer");
+        if (backend != "qwen4" && backend != "glimmer" && backend != "minicpm_o")
+            throw std::runtime_error("--backend must be qwen4, glimmer or minicpm_o");
         if (port < 0 || port > 65535)
             throw std::runtime_error("--port must be in [0, 65535]");
         if (context <= 0)
@@ -1612,7 +1842,9 @@ int main(int argc, char **argv)
             models_config = load_models_config(models_path, legacy_model_path,
                                                default_model_override, devs, split, context,
                                                dflash_path, backend, ple_path,
-                                               chat_template_codec);
+                                               chat_template_codec, audio_path,
+                                               audio_projector_path, tts_path,
+                                               tts_projector_path, token2wav_dir);
         }
         catch (const std::exception &)
         {

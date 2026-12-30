@@ -134,6 +134,33 @@ target_link_libraries(lajilao_qwen4 PUBLIC
   Threads::Threads
 )
 
+# MiniCPM-o 5.5 Thinker (qwen35moe GGUF) backend for sm_75.
+lajilao_add_library(lajilao_minicpm_o
+  src/models/minicpm_o/minicpm_o_model.cpp
+  src/models/minicpm_o/minicpm_o_tp.cpp
+  src/models/minicpm_o/minicpm_o_duplex.cpp
+  src/models/minicpm_o/minicpm_o_talker.cpp
+  src/models/minicpm_o/minicpm_o_audio.cpp
+  src/models/minicpm_o/minicpm_o_token2wav.cpp
+  src/kernels/minicpm_o/minicpm_o_misc.cu
+  src/kernels/minicpm_o/minicpm_o_gdn.cu
+  src/kernels/minicpm_o/minicpm_o_attention.cu
+  src/kernels/minicpm_o/minicpm_o_gemv.cu
+  src/kernels/minicpm_o/minicpm_o_moe.cu
+  src/kernels/minicpm_o/minicpm_o_talker.cu
+  src/kernels/minicpm_o/minicpm_o_audio.cu
+  src/kernels/minicpm_o/minicpm_o_t2w.cu
+)
+target_include_directories(lajilao_minicpm_o PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(lajilao_minicpm_o PUBLIC
+  lajilao_core
+  lajilao_model
+  lajilao_qwen4
+  CUDA::cudart
+  CUDA::cublas
+  Threads::Threads
+)
+
 # ---------------------------------------------------------------------------
 # Server libraries
 # ---------------------------------------------------------------------------
@@ -173,8 +200,28 @@ lajilao_add_program(lajilao
   src/app/main_cli.cpp
   src/app/glimmer_cli.cpp
   src/app/qwen4_cli.cpp
+  src/app/minicpm_o_cli.cpp
 )
-target_link_libraries(lajilao PRIVATE lajilao_qwen4)
+target_link_libraries(lajilao PRIVATE lajilao_qwen4 lajilao_minicpm_o)
+
+lajilao_add_program(lajilao-minicpm-o
+  src/app/minicpm_o_main.cpp
+  src/app/minicpm_o_cli.cpp
+)
+target_link_libraries(lajilao-minicpm-o PRIVATE lajilao_minicpm_o)
+
+lajilao_add_program(lajilao-minicpm-o-duplex
+  src/app/minicpm_o_duplex_main.cpp
+  src/app/minicpm_o_duplex_cli.cpp
+)
+target_link_libraries(lajilao-minicpm-o-duplex PRIVATE lajilao_minicpm_o)
+
+lajilao_add_unit_test(minicpm_o_kernels lajilao_minicpm_o_kernels_test
+  tests/minicpm_o_kernels_test.cpp lajilao_minicpm_o)
+lajilao_add_unit_test(minicpm_o_model lajilao_minicpm_o_test
+  tests/minicpm_o_test.cpp lajilao_minicpm_o lajilao_core)
+lajilao_add_unit_test(minicpm_o_talker lajilao_minicpm_o_talker_test
+  tests/minicpm_o_talker_test.cpp lajilao_minicpm_o lajilao_core)
 
 lajilao_add_program(lajilao-qwen4
   src/app/qwen4_main.cpp
@@ -237,6 +284,7 @@ target_include_directories(lajilao-server PRIVATE
 target_link_libraries(lajilao-server PRIVATE
   lajilao_qwen4
   lajilao_glimmer
+  lajilao_minicpm_o
   lajilao_http
   lajilao_model_config
   lajilao_openai

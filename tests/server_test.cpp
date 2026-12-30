@@ -220,6 +220,19 @@ namespace
         CHECK(cfg_backend.find("q")->ple == "/q-ple.gguf");
         CHECK(cfg_backend.find("g")->backend == "glimmer");
         CHECK(cfg_backend.find("g")->ple.empty());
+
+        const auto cfg_minicpm = parse_models_config(
+            ordered_json::parse(R"({"models":{"omni":{"path":"/omni.gguf","backend":"minicpm_o",
+                "audio":"/audio.gguf","audio_projector":"/audio-proj.gguf",
+                "tts":"/tts.gguf","tts_projector":"/tts-proj.gguf",
+                "token2wav":"/t2w"}}})"),
+            {0, 1}, -1, 4096);
+        CHECK(cfg_minicpm.find("omni")->backend == "minicpm_o");
+        CHECK(cfg_minicpm.find("omni")->audio == "/audio.gguf");
+        CHECK(cfg_minicpm.find("omni")->audio_projector == "/audio-proj.gguf");
+        CHECK(cfg_minicpm.find("omni")->tts == "/tts.gguf");
+        CHECK(cfg_minicpm.find("omni")->tts_projector == "/tts-proj.gguf");
+        CHECK(cfg_minicpm.find("omni")->token2wav == "/t2w");
         CHECK(cfg.find("missing") == nullptr);
 
         // Chat-template codec setting is validated and inherited like backend.
@@ -289,6 +302,11 @@ namespace
         bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"backend", "other"}}}}}});
         bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"backend", 1}}}}}});
         bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"ple", 1}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"audio", 1}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"audio_projector", 1}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"tts", 1}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"tts_projector", 1}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"token2wav", 1}}}}}});
         bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"chat_template_codec", "other"}}}}}});
         bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"chat_template_codec", 1}}}}}});
         bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"chat_template_codec", ""}}}}}});
@@ -327,6 +345,16 @@ namespace
         const auto cfg_codec = lajilao::server::single_model_config(
             "/tmp/m.gguf", {0, 1}, -1, 4096, {}, {}, "qwen4", "qwen4");
         CHECK(cfg_codec.models[0].chat_template_codec == "qwen4");
+        const auto cfg_omni = lajilao::server::single_model_config(
+            "/tmp/m.gguf", {0, 1}, -1, 4096, {}, {}, "minicpm_o", "auto",
+            "/tmp/audio.gguf", "/tmp/aproj.gguf", "/tmp/tts.gguf", "/tmp/tproj.gguf",
+            "/tmp/t2w");
+        CHECK(cfg_omni.models[0].backend == "minicpm_o");
+        CHECK(cfg_omni.models[0].audio == "/tmp/audio.gguf");
+        CHECK(cfg_omni.models[0].audio_projector == "/tmp/aproj.gguf");
+        CHECK(cfg_omni.models[0].tts == "/tmp/tts.gguf");
+        CHECK(cfg_omni.models[0].tts_projector == "/tmp/tproj.gguf");
+        CHECK(cfg_omni.models[0].token2wav == "/tmp/t2w");
         CHECK(throws_invalid_argument([&]() {
             (void)lajilao::server::single_model_config(
                 "/tmp/m.gguf", {0, 1}, -1, 4096, {}, {}, "qwen4", "bogus");
@@ -350,9 +378,9 @@ namespace
         using lajilao::server::ModelCache;
         using lajilao::server::ModelSpec;
         const std::vector<ModelSpec> specs = {
-            {"A", "/a.gguf", {0, 1}, -1, 4096, {}, {}, "qwen4", "auto"},
-            {"B", "/b.gguf", {0, 1}, -1, 2048, {}, {}, "qwen4", "auto"},
-            {"bad", "/bad.gguf", {0, 1}, -1, 4096, {}, {}, "qwen4", "auto"},
+            {"A", "/a.gguf", {0, 1}, -1, 4096, {}, {}, "qwen4", "auto", {}, {}, {}, {}, {}, {}, {}},
+            {"B", "/b.gguf", {0, 1}, -1, 2048, {}, {}, "qwen4", "auto", {}, {}, {}, {}, {}, {}, {}},
+            {"bad", "/bad.gguf", {0, 1}, -1, 4096, {}, {}, "qwen4", "auto", {}, {}, {}, {}, {}, {}, {}},
         };
         std::vector<std::string> events;
         ModelCache<FakeModel> cache(

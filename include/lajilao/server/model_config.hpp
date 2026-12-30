@@ -18,7 +18,7 @@ namespace lajilao::server
         std::string dflash;
         // Qwen4 PLE shard path (required when backend is "qwen4").
         std::string ple;
-        // "qwen4" (default) or "glimmer".
+        // "qwen4" (default), "glimmer" or "minicpm_o".
         std::string backend = "qwen4";
         // "auto" (detect from the model's chat template), or an explicit
         // "qwen4" / "glimmer" codec override.
@@ -27,6 +27,14 @@ namespace lajilao::server
         // lookup=false disables suffix-lookup drafting.
         int spec = -1;
         bool lookup = true;
+        // MiniCPM-o full-duplex audio assets. `audio` is the Whisper audio
+        // encoder/projector GGUF; `tts`/`tts_projector` enable Talker codes;
+        // `token2wav` is the token2wav-gguf directory for 24 kHz output.
+        std::string audio;
+        std::string audio_projector;
+        std::string tts;
+        std::string tts_projector;
+        std::string token2wav;
     };
 
     struct ModelsConfig
@@ -61,6 +69,11 @@ namespace lajilao::server
                                      const std::string &dflash = {},
                                      const std::string &ple = {},
                                      const std::string &backend = "qwen4",
-                                     const std::string &chat_template_codec = "auto");
+                                     const std::string &chat_template_codec = "auto",
+                                     const std::string &audio = {},
+                                     const std::string &audio_projector = {},
+                                     const std::string &tts = {},
+                                     const std::string &tts_projector = {},
+                                     const std::string &token2wav = {});
 
 } // namespace lajilao::server
