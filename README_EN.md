@@ -6,7 +6,7 @@
 <td valign="middle">
   <h1>Lajilao (垃圾佬)</h1>
   <p><strong>Language:</strong> <a href="README.md">中文</a> | English</p>
-  <p>Pure C++17 / CUDA local inference engine for <strong>2 × RTX 2080 Ti 22G (Turing, <code>sm_75</code>)</strong>, zero Python at runtime; defaults to Qwen4-35B-A3B and supports both official and AtomicChat uncensored weights, plus MiniCPM-o 5.5 (Thinker text + AudioEncoder / Talker / Token2Wav full-duplex audio backend) and Cascade-3 30B-A3B (Nemotron-H Mamba2/MoE, standalone backend with dual-GPU TP).</p>
+  <p>Pure C++17 / CUDA local inference engine for <strong>2 × RTX 2080 Ti 22G (Turing, <code>sm_75</code>)</strong>, zero Python at runtime; defaults to Qwen4, with MiniCPM-o 5.5 and Cascade-3 30B-A3B support, and continuously updated for frontier models.</p>
   <details>
     <summary><strong>Hardware capabilities</strong></summary>
     <ul>
@@ -27,6 +27,8 @@
 | Default Qwen4 | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · `UD-Q4_K_XL` shard 1 + 2 |
 | Uncensored Qwen4 | [AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) · `AD-Q4_K_M` shard 1 + 2 |
 | MiniCPM-o 5.5 (full-duplex audio) | [openbmb/MiniCPM-o-5_5-gguf](https://huggingface.co/openbmb/MiniCPM-o-5_5-gguf) · `MiniCPM-o-5_5-Q4_K_M.gguf` + `audio/` + `tts/` + `token2wav-gguf/` |
+
+Model cards: [Cascade-3 30B-A3B](docs/models/cascade3.en.md) · [Qwen4-35B-A3B](docs/models/qwen4.en.md) · [MiniCPM-o 5.5](docs/models/minicpm_o.en.md)
 
 ## Build & test
 
@@ -75,65 +77,6 @@ ctest --test-dir build --output-on-failure
 ## Demo
 
 ![Lajilao Qwen4 local chat demo](docs/demo.gif)
-
-## Cascade-3 30B-A3B
-
-<details>
-<summary><b>Cascade-3 model card (downloads / support / measurements)</b></summary>
-
-Recommended download: [bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF](https://huggingface.co/bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF) · `Q4_K_M` single GGUF (~24.7GB, mixed Q5_0 / Q8_0 / Q4_K / Q5_K). Architecture `nemotron_h_moe`: 52 layers = 23 Mamba2 + 23 relu² MoE (128 experts top-6 + shared expert) + 6 NoPE GQA attention layers.
-
-- **Speed** (2×RTX 2080 Ti 22G, 280W, 10,000-token prompt, context 12000, original GGUF weight precision): prefill **7,008 tok/s**, decode **243 tok/s**; same-host `llama.cpp` ≈ 4,418 / 140 tok/s, i.e. **~1.6× prefill and ~1.7× decode**; peak VRAM ≈ 12.4GB per card.
-- **Best for**: one person with one agent in serial conversations; reuses the longest prompt-prefix KV cache automatically, with hit info in `usage.prompt_tokens_details.cached_tokens` / `cache_hit_rate`.
-- **Correctness**: greedy output for `The capital of France is` matches llama.cpp (` Paris. The capital of Japan is Tokyo`); `lajilao_cascade3_test` and `lajilao_cascade3_kernels_test` pass.
-
-</details>
-
-## Qwen4-35B-A3B
-
-<details>
-<summary><b>Qwen4 model card (downloads / pp-tg comparison)</b></summary>
-
-Recommended downloads: base [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B); GGUF [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · `UD-Q4_K_XL` (revision `252c8a4e...`); uncensored weights [AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) · `AD-Q4_K_M`. lajilao reads shard 1 directly as `--model` and shard 2 directly as `--ple`.
-
-### llama-benchy pp / tg comparison (2026-12-27)
-
-2×RTX2080Ti 22G, 280W, `--no-cache --pp 10000 --tg 1000 --runs 2`, one engine at a time:
-
-| Engine | decode `tg1000` | e2e TTFT (`pp10000`) | real prefill | vs. Strata |
-|---|---:|---:|---:|---:|
-| **lajilao Qwen4 TP** | **200.68 ± 1.50 tok/s** | **2511.67 ± 97.31 ms** | **≈ 3.54k tok/s** | 2.11× faster than no draft / 1.47× faster than MTP |
-| **Strata no draft** | 95.01 ± 0.59 tok/s | 5039.70 ± 14.97 ms | ≈ 1.83k tok/s | — |
-| **Strata MTP** | 136.63 ± 28.23 tok/s | 5433.37 ± 2.71 ms | ≈ 1.69k tok/s | — |
-
-> The `pp10000 t/s` column is inflated for Qwen4 by the first SSE empty-delta `ttfr`; real prefill is based on `e2e_ttft`; `tg512` reference **206.66 tok/s**; fixed 10000-token model-only prefill ≈ **4073 tok/s**.
-
-</details>
-
-
-## MiniCPM-o 5.5
-
-<details>
-<summary><b>MiniCPM-o 5.5 model card (downloads / supported scope)</b></summary>
-
-Recommended downloads: official GGUF [openbmb/MiniCPM-o-5_5-gguf](https://huggingface.co/openbmb/MiniCPM-o-5_5-gguf); required files are `MiniCPM-o-5_5-Q4_K_M.gguf` (Thinker, ~21GB), `audio/MiniCPM-o-5_5-audio-F16.gguf`, `tts/MiniCPM-o-5_5-tts-F16.gguf`, `tts/MiniCPM-o-5_5-projector-F16.gguf`, and `token2wav-gguf/` (`encoder.gguf`, `flow_matching.gguf`, `flow_extra.gguf`, `causal_hift.gguf`, `prompt_cache.gguf`). All files are read directly.
-
-### Speed vs. llama.cpp (2×RTX 2080 Ti 22G, 280W, same model)
-
-| Metric | lajilao MiniCPM-o | llama.cpp / llama.cpp-omni | Comparison |
-|---|---:|---:|---:|
-| Thinker text decode | **170–190 tok/s** | llama-omni `--no-tts` ~135 tok/s; `llama-cli` 102–108 tok/s | **~1.3–1.4× / 1.6–1.8×** |
-| 1s audio encoding | **19.17 ms** | llama-omni audio prefill ~65 ms | **~3.4×** |
-| Token2Wav (94 tokens → 3.92s audio) | **~0.36 s** (~10× realtime) | llama.cpp-omni GPU reference infer ~0.42 s | **~1.18×** |
-
-> Token2Wav waveform correlation `0.999999885` vs. the llama.cpp-omni GPU reference; RMS diff `1.27 LSB`.
-
-- **Thinker**: Qwen3.5-35B-A3B MoE (Q4_K_M, dual-GPU TP + CUDA Graph + fused allreduce), text decode ~**170–190 tok/s** (same host llama.cpp-omni ~135 tok/s, llama-cli ~102–108 tok/s); greedy output matches the reference prefix.
-- **Full-duplex audio backend**: AudioEncoder (Whisper encoder + projector, ~19ms per 1s audio) → Thinker (1s units, LISTEN/SPEAK decision) → Talker (20 layers, 25Hz audio codes) → Token2Wav (24kHz mono PCM16, ~0.36s per segment / ~10× realtime); waveform correlation `0.999999885` vs. the llama.cpp-omni GPU reference.
-- **Interfaces**: CLI `lajilao-minicpm-o` / `lajilao-minicpm-o-duplex`, plus server `POST /v1/duplex/session`, `POST /v1/duplex/unit?session_id=<id>`, `POST /v1/duplex/close?session_id=<id>`. `/v1/duplex/unit` takes 1s of 16kHz mono PCM16 and returns text, audio codes and base64 24kHz PCM16. Pure C++17/CUDA, zero Python at runtime, `sm_75` only.
-- **Current limits**: only the default `prompt_cache.gguf` voice is supported; vision/video input, arbitrary reference-audio voice cloning, and Web text-chat integration are not implemented yet; MiniCPM-o is served via `/v1/duplex/*` and `/v1/chat/completions` returns a hint; the full-duplex server supports one active session at a time.
-
-</details>
 
 ## Friendly links
 

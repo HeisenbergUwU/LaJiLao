@@ -1,9 +1,13 @@
 # Local experiment notes, benchmarks, build output and playground code (not committed)
-# Keep only the logo assets under docs/ so README renders correctly.
+/notes/
+
+# Keep curated docs assets and model cards under docs/.
 /docs/*
 !/docs/logo.png
 !/docs/demo.gif
 !/docs/demo.mp4
+!/docs/models/
+!/docs/models/*.md
 /playground/
 /benchmarks/
 /build/
