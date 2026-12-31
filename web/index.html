@@ -6187,12 +6187,53 @@ curl -sS -X POST "http://127.0.0.1:7999/v1/duplex/close?session_id=$SID" \
             pollMonitor());
         }
       }
-      function applyModelSamplingDefaults(id) {
+      const MODEL_SAMPLING_DEFAULTS = {
+        qwen4: { temperature: 1, top_p: 0.95, top_k: 20 },
+        cascade3: { temperature: 1, top_p: 0.95, top_k: 0 },
+        glimmer: { temperature: 1, top_p: 0.95, top_k: 64 },
+        minicpm_o: { temperature: 0.6, top_p: 0.95, top_k: 20 },
+      };
+      function officialSamplingDefaults(id) {
         const m = (state.models || []).find((x) => x.id === id);
-        if (!m || !m.sampling) return false;
-        $("temperature").value = m.sampling.temperature;
-        $("top-p").value = m.sampling.top_p;
-        $("top-k").value = m.sampling.top_k;
+        if (m && m.sampling) return m.sampling;
+        if (m && m.backend && MODEL_SAMPLING_DEFAULTS[m.backend])
+          return MODEL_SAMPLING_DEFAULTS[m.backend];
+        return MODEL_SAMPLING_DEFAULTS.qwen4;
+      }
+      function loadModelSampling(id) {
+        try {
+          const all = JSON.parse(
+            localStorage.getItem("lajilao.sampling.v2") || "{}",
+          );
+          const s = all && all[id];
+          if (!s) return null;
+          if (s.temperature === "" || s.top_p === "" || s.top_k === "")
+            return null;
+          return s;
+        } catch {
+          return null;
+        }
+      }
+      function saveModelSampling(id) {
+        if (!id) return;
+        try {
+          const all = JSON.parse(
+            localStorage.getItem("lajilao.sampling.v2") || "{}",
+          );
+          all[id] = {
+            temperature: $("temperature").value,
+            top_p: $("top-p").value,
+            top_k: $("top-k").value,
+          };
+          localStorage.setItem("lajilao.sampling.v2", JSON.stringify(all));
+        } catch {}
+      }
+      function applyModelSampling(id) {
+        const d = loadModelSampling(id) || officialSamplingDefaults(id);
+        if (!d) return false;
+        $("temperature").value = d.temperature;
+        $("top-p").value = d.top_p;
+        $("top-k").value = d.top_k;
         return true;
       }
       function persistSettings() {
@@ -6200,13 +6241,15 @@ curl -sS -X POST "http://127.0.0.1:7999/v1/duplex/close?session_id=$SID" \
           localStorage.setItem(
             "lajilao.settings",
             JSON.stringify({
-              temperature: $("temperature").value,
-              top_p: $("top-p").value,
-              top_k: $("top-k").value,
               reasoning_effort: $("reasoning-effort").value,
             }),
           );
         } catch {}
+      }
+      function saveSamplingSettings() {
+        saveModelSampling(state.model || $("model-select")?.value || "");
+        persistSettings();
+        renderApiExample();
       }
       function loadModels() {
         return apiFetch("/v1/models", { cache: "no-store" })
@@ -6228,12 +6271,11 @@ curl -sS -X POST "http://127.0.0.1:7999/v1/duplex/close?session_id=$SID" \
               state.models.find((s) => s.loaded) ||
               state.models[0];
             if (a) {
-              const applyDefaults = !t || a.id !== state.model;
               ((n.value = a.id), (state.model = a.id));
               try {
                 localStorage.setItem("lajilao.model", state.model);
               } catch {}
-              if (applyDefaults && applyModelSamplingDefaults(a.id)) persistSettings();
+              applyModelSampling(a.id);
               renderChatSub();
               renderApiExample();
             }
@@ -6346,7 +6388,7 @@ curl -sS -X POST "http://127.0.0.1:7999/v1/duplex/close?session_id=$SID" \
             try {
               localStorage.setItem("lajilao.model", state.model);
             } catch {}
-            if (applyModelSamplingDefaults(state.model)) persistSettings();
+            applyModelSampling(state.model);
             renderChatSub();
             renderApiExample();
           }));
@@ -6362,9 +6404,9 @@ curl -sS -X POST "http://127.0.0.1:7999/v1/duplex/close?session_id=$SID" \
           (t.stopPropagation(), e($("settings-pop").hidden));
         }),
           ($("settings-pop").onclick = (t) => t.stopPropagation()),
-          ($("temperature").oninput = n),
-          ($("top-p").oninput = n),
-          ($("top-k").oninput = n),
+          ($("temperature").oninput = saveSamplingSettings),
+          ($("top-p").oninput = saveSamplingSettings),
+          ($("top-k").oninput = saveSamplingSettings),
           ($("reasoning-effort").oninput = () => {
             (updateReasoningLabel(), n(), renderApiExample());
           }),
@@ -6376,18 +6418,9 @@ curl -sS -X POST "http://127.0.0.1:7999/v1/duplex/close?session_id=$SID" \
           const t = JSON.parse(
             localStorage.getItem("lajilao.settings") || "{}",
           );
-          (t.temperature !== void 0 &&
-            t.temperature !== "" &&
-            ($("temperature").value = t.temperature),
-            t.top_p !== void 0 &&
-              t.top_p !== "" &&
-              ($("top-p").value = t.top_p),
-            t.top_k !== void 0 &&
-              t.top_k !== "" &&
-              ($("top-k").value = t.top_k),
-            t.reasoning_effort !== void 0 &&
-              t.reasoning_effort !== "" &&
-              ($("reasoning-effort").value = t.reasoning_effort));
+          t.reasoning_effort !== void 0 &&
+            t.reasoning_effort !== "" &&
+            ($("reasoning-effort").value = t.reasoning_effort);
         } catch {}
         updateReasoningLabel();
         (($("refresh-btn").onclick = () => {
