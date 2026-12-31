@@ -1098,7 +1098,8 @@ namespace lajilao::server
                             token = greedy
                                         ? model->glimmer->forward_token(token, nullptr)
                                         : model->glimmer->forward_token_sampled(
-                                              token, params.temperature, top_p, rng());
+                                              token, params.temperature, top_p, params.top_k,
+                                              rng());
                         if (!process_token(token))
                             break;
                     }

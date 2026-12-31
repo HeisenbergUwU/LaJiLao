@@ -22,6 +22,7 @@ Recommended downloads: official GGUF [openbmb/MiniCPM-o-5_5-gguf](https://huggin
 | MATH-500 | **98.4** |
 
 - **Interfaces**: CLI `lajilao-minicpm-o` / `lajilao-minicpm-o-duplex`, plus server `POST /v1/duplex/session`, `POST /v1/duplex/unit?session_id=<id>`, `POST /v1/duplex/close?session_id=<id>`. `/v1/duplex/unit` takes 1s of 16kHz mono PCM16 and returns text, audio codes and base64 24kHz PCM16. Pure C++17/CUDA, zero Python at runtime, `sm_75` only.
+- **Official sampling defaults**: Thinker text temperature `0.6` / Top-p `0.95` / Top-k `20` (server default); full-duplex Talker speech temperature `0.8` / Top-p `0.85` / Top-k `25`.
 - **Current limits**: only the default `prompt_cache.gguf` voice is supported; vision/video input, arbitrary reference-audio voice cloning, and Web text-chat integration are not implemented yet; MiniCPM-o is served via `/v1/duplex/*` and `/v1/chat/completions` returns a hint; the full-duplex server supports one active session at a time.
 
 ---

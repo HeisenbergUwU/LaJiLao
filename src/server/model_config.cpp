@@ -1,9 +1,23 @@
 #include "lajilao/server/model_config.hpp"
 
+#include <cmath>
 #include <stdexcept>
 
 namespace lajilao::server
 {
+    SamplingDefaults recommended_sampling_defaults(const std::string &backend)
+    {
+        if (backend == "qwen4")
+            return {1.0, 0.95, 20};
+        if (backend == "glimmer")
+            return {1.0, 0.95, 64};
+        if (backend == "cascade3")
+            return {1.0, 0.95, 0};
+        if (backend == "minicpm_o")
+            return {0.6, 0.95, 20};
+        return {1.0, 1.0, 0};
+    }
+
     namespace
     {
         bool is_integer(const nlohmann::ordered_json &value)
@@ -70,6 +84,49 @@ namespace lajilao::server
                 return value.get<std::string>();
             throw std::invalid_argument("model '" + name + "': '" + key +
                                         "' must be a string or null");
+        }
+
+        SamplingDefaults parse_sampling_overrides(const nlohmann::ordered_json &entry,
+                                                  const std::string &name,
+                                                  SamplingDefaults defaults)
+        {
+            if (entry.contains("temperature"))
+            {
+                const auto &value = entry.at("temperature");
+                if (!value.is_number())
+                    throw std::invalid_argument("model '" + name +
+                                                "': 'temperature' must be a number");
+                const double temperature = value.get<double>();
+                if (!std::isfinite(temperature) || temperature < 0.0 || temperature > 10.0)
+                    throw std::invalid_argument(
+                        "model '" + name + "': 'temperature' must be in [0, 10]");
+                defaults.temperature = temperature;
+            }
+            if (entry.contains("top_p"))
+            {
+                const auto &value = entry.at("top_p");
+                if (!value.is_number())
+                    throw std::invalid_argument("model '" + name +
+                                                "': 'top_p' must be a number");
+                const double top_p = value.get<double>();
+                if (!std::isfinite(top_p) || top_p <= 0.0 || top_p > 1.0)
+                    throw std::invalid_argument(
+                        "model '" + name + "': 'top_p' must be in (0, 1]");
+                defaults.top_p = top_p;
+            }
+            if (entry.contains("top_k"))
+            {
+                const auto &value = entry.at("top_k");
+                if (!is_integer(value))
+                    throw std::invalid_argument("model '" + name +
+                                                "': 'top_k' must be an integer");
+                const int top_k = value.get<int>();
+                if (top_k < 0 || top_k > 1024)
+                    throw std::invalid_argument(
+                        "model '" + name + "': 'top_k' must be in [0, 1024]");
+                defaults.top_k = top_k;
+            }
+            return defaults;
         }
 
         void validate_fallbacks(const std::vector<int> &gpus, int context)
@@ -178,6 +235,8 @@ namespace lajilao::server
                                                        fallback_chat_template_codec);
             if (entry.contains("chat_template_codec"))
                 validate_chat_template_codec(spec.chat_template_codec, "model '" + name + "'");
+            spec.sampling =
+                parse_sampling_overrides(entry, name, recommended_sampling_defaults(spec.backend));
             if (entry.contains("spec"))
             {
                 if (!is_integer(entry.at("spec")) || entry.at("spec").get<int>() < 1 ||
@@ -241,6 +300,7 @@ namespace lajilao::server
         spec.ple = ple;
         spec.backend = backend;
         spec.chat_template_codec = chat_template_codec;
+        spec.sampling = recommended_sampling_defaults(backend);
         spec.audio = audio;
         spec.audio_projector = audio_projector;
         spec.tts = tts;

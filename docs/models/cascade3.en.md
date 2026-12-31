@@ -21,6 +21,7 @@ Recommended download: [bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF](https://h
 | Terminal-Bench 2.1 | **85.3** |
 
 - **Support**: CLI `lajilao-cascade3` / `lajilao --backend cascade3`, server `--backend cascade3`; dual-GPU TP by default with `--pp` layer-split fallback.
+- **Official sampling defaults**: temperature `1.0`, Top-p `0.95`, Top-k disabled (`0`); the server uses these defaults.
 - **Best for**: one person with one agent in serial conversations; automatically reuses the longest prompt-prefix KV cache, with hit info in `usage.prompt_tokens_details.cached_tokens` / `cache_hit_rate`.
 - **Correctness**: greedy output for `The capital of France is` matches llama.cpp; `lajilao_cascade3_test` and `lajilao_cascade3_kernels_test` pass.
 

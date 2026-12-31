@@ -2744,12 +2744,12 @@ namespace lajilao::models::glimmer_1_5
             return forward_token_eager_body(token_id, pos, logits_out);
         }
 
-        int32_t finish_sampled(DeviceContext &last, float temperature, float top_p, uint64_t seed,
-                               std::vector<float> *logits_out)
+        int32_t finish_sampled(DeviceContext &last, float temperature, float top_p, int top_k,
+                               uint64_t seed, std::vector<float> *logits_out)
         {
             cudaStream_t stream = last.stream->get();
             fused_ops::sample_token_gpu(last.logits.as<float>(), cfg.vocab_size, temperature,
-                                        top_p, seed, last.argmax.as<int32_t>(), stream);
+                                        top_p, top_k, seed, last.argmax.as<int32_t>(), stream);
             if (logits_out)
             {
                 logits_out->resize(static_cast<size_t>(cfg.vocab_size));
@@ -2766,7 +2766,8 @@ namespace lajilao::models::glimmer_1_5
         }
 
         int32_t forward_token_sampled_impl(int32_t token_id, int pos, float temperature,
-                                           float top_p, uint64_t seed, std::vector<float> *logits_out)
+                                           float top_p, int top_k, uint64_t seed,
+                                           std::vector<float> *logits_out)
         {
             if (tp_mode)
             {
@@ -2780,7 +2781,7 @@ namespace lajilao::models::glimmer_1_5
                     run_layer_tp_pair(l, pos);
                 run_output_tp(pos);
                 gather_split_output_full_logits();
-                return finish_sampled(d1, temperature, top_p, seed, logits_out);
+                return finish_sampled(d1, temperature, top_p, top_k, seed, logits_out);
             }
             DeviceContext &d0 = *ctx[0];
             run_embedding(d0, token_id, false);
@@ -2798,10 +2799,10 @@ namespace lajilao::models::glimmer_1_5
             }
             DeviceContext &last = *ctx[static_cast<size_t>(num_gpus - 1)];
             run_output(last, pos, false);
-            return finish_sampled(last, temperature, top_p, seed, logits_out);
+            return finish_sampled(last, temperature, top_p, top_k, seed, logits_out);
         }
 
-        int32_t forward_token_sampled(int32_t token_id, float temperature, float top_p,
+        int32_t forward_token_sampled(int32_t token_id, float temperature, float top_p, int top_k,
                                       uint64_t seed, std::vector<float> *logits_out = nullptr)
         {
             if (token_id < 0 || token_id >= cfg.vocab_size)
@@ -2818,7 +2819,7 @@ namespace lajilao::models::glimmer_1_5
             }
             const int pos = position;
             const int32_t result = forward_token_sampled_impl(token_id, pos, temperature, top_p,
-                                                              seed, logits_out);
+                                                              top_k, seed, logits_out);
             record_kv_tokens(pos, &token_id, 1);
             position = pos + 1;
             if (tap_enabled)
@@ -2945,9 +2946,11 @@ namespace lajilao::models::glimmer_1_5
     }
 
     int32_t GlimmerModel::forward_token_sampled(int32_t token_id, float temperature, float top_p,
-                                                uint64_t seed, std::vector<float> *logits_out)
+                                                int top_k, uint64_t seed,
+                                                std::vector<float> *logits_out)
     {
-        return impl_->forward_token_sampled(token_id, temperature, top_p, seed, logits_out);
+        return impl_->forward_token_sampled(token_id, temperature, top_p, top_k, seed,
+                                            logits_out);
     }
 
     // 批量 prefill 入口；内部分块大小与双卡流水线由 Impl 管理。

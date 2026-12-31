@@ -21,6 +21,8 @@
 | Terminal-Bench 4.1 | **21.2** |
 | APEX-Agents v1.1 | **59.0** |
 
+- **官方推荐采样**：Thinking 模式 温度 `1.0` / Top-p `0.95` / Top-k `20`（服务端默认）；Non-thinking 模式 温度 `0.7` / Top-p `0.80` / Top-k `20`。
+
 ---
 
 [返回 README](../README.md)

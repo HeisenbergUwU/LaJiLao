@@ -141,11 +141,12 @@ namespace lajilao::models::glimmer_1_5
         // If logits_out is non-null, fill it with softcapped logits (vocab_size floats).
         int32_t forward_token(int32_t token_id, std::vector<float> *logits_out = nullptr);
 
-        // 同 forward_token，但直接在 GPU 上对 softcap 后的 logits 做 temperature/top-p
+        // 同 forward_token，但直接在 GPU 上对 softcap 后的 logits 做 temperature/top-p/top-k
         // 采样，只回传 4 字节 token id（避免每步拷贝全词表 logits 和 CPU 排序）。
-        // Same as forward_token, but samples temperature/top-p directly on the GPU from
-        // the softcapped logits and copies back only the 4-byte token id.
-        int32_t forward_token_sampled(int32_t token_id, float temperature, float top_p,
+        // Same as forward_token, but samples temperature/top-p/top-k directly on the GPU
+        // from the softcapped logits and copies back only the 4-byte token id. top_k=0
+        // disables top-k truncation.
+        int32_t forward_token_sampled(int32_t token_id, float temperature, float top_p, int top_k,
                                       uint64_t seed, std::vector<float> *logits_out = nullptr);
 
         // 流水线批量 prefill：按 max_batch 分块，相邻块重叠执行双卡 PP 阶段。

@@ -52,11 +52,22 @@ namespace lajilao::server
         float temperature = 0.0f;
         float top_p = 1.0f;
         int top_k = 0; // 0 disables top-k truncation
+        // Track whether the request explicitly set each sampling field so the
+        // model's official defaults can fill in only the omitted ones.
+        bool temperature_set = false;
+        bool top_p_set = false;
+        bool top_k_set = false;
         std::vector<std::string> stop;
         bool stream = false;
         bool include_reasoning = true;
         std::vector<ToolDefinition> tools = {};
     };
+
+    // Fills sampling fields the request omitted with the model's official
+    // recommended defaults. Explicit request values (including temperature 0
+    // for greedy) are preserved.
+    void apply_sampling_defaults(GenerationParams &params, float temperature, float top_p,
+                                 int top_k);
 
     // Escapes "<|" so message content cannot inject special/control tokens.
     std::string escape_special_text(const std::string &text);

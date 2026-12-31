@@ -198,6 +198,9 @@ namespace
             CHECK(main->backend == "qwen4");
             CHECK(main->ple.empty());
             CHECK(main->chat_template_codec == "auto");
+            CHECK(std::fabs(main->sampling.temperature - 1.0f) < 1e-6f);
+            CHECK(std::fabs(main->sampling.top_p - 0.95f) < 1e-6f);
+            CHECK(main->sampling.top_k == 20);
         }
         const auto *small = cfg.find("small");
         CHECK(small != nullptr);
@@ -220,6 +223,26 @@ namespace
         CHECK(cfg_backend.find("q")->ple == "/q-ple.gguf");
         CHECK(cfg_backend.find("g")->backend == "glimmer");
         CHECK(cfg_backend.find("g")->ple.empty());
+        CHECK(std::fabs(cfg_backend.find("g")->sampling.temperature - 1.0f) < 1e-6f);
+        CHECK(std::fabs(cfg_backend.find("g")->sampling.top_p - 0.95f) < 1e-6f);
+        CHECK(cfg_backend.find("g")->sampling.top_k == 64);
+
+        // Official Cascade-3 defaults disable top-k; models JSON can override.
+        const auto cfg_sampling = parse_models_config(
+            ordered_json::parse(R"({"models":{
+                "c":{"path":"/c.gguf","backend":"cascade3"},
+                "o":{"path":"/o.gguf","backend":"minicpm_o"},
+                "t":{"path":"/t.gguf","backend":"cascade3","temperature":0.7,"top_p":0.8,"top_k":32}}})"),
+            {0, 1}, -1, 4096);
+        CHECK(std::fabs(cfg_sampling.find("c")->sampling.temperature - 1.0f) < 1e-6f);
+        CHECK(std::fabs(cfg_sampling.find("c")->sampling.top_p - 0.95f) < 1e-6f);
+        CHECK(cfg_sampling.find("c")->sampling.top_k == 0);
+        CHECK(std::fabs(cfg_sampling.find("o")->sampling.temperature - 0.6f) < 1e-6f);
+        CHECK(std::fabs(cfg_sampling.find("o")->sampling.top_p - 0.95f) < 1e-6f);
+        CHECK(cfg_sampling.find("o")->sampling.top_k == 20);
+        CHECK(std::fabs(cfg_sampling.find("t")->sampling.temperature - 0.7f) < 1e-6f);
+        CHECK(std::fabs(cfg_sampling.find("t")->sampling.top_p - 0.8f) < 1e-6f);
+        CHECK(cfg_sampling.find("t")->sampling.top_k == 32);
 
         const auto cfg_minicpm = parse_models_config(
             ordered_json::parse(R"({"models":{"omni":{"path":"/omni.gguf","backend":"minicpm_o",
@@ -310,6 +333,13 @@ namespace
         bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"chat_template_codec", "other"}}}}}});
         bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"chat_template_codec", 1}}}}}});
         bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"chat_template_codec", ""}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"temperature", -1}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"temperature", "hot"}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"top_p", 0}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"top_p", 1.5}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"top_k", -1}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"top_k", 1.5}}}}}});
+        bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}, {"top_k", 1025}}}}}});
         bad(ordered_json{{"models", {{"m", {{"path", "/m.gguf"}}}}, {"default_model", ""}}});
         CHECK(throws_invalid_argument(
             [&]() { (void)parse_models_config(ordered_json::parse(R"({"models":{"m":{"path":"/m.gguf"}}})"), {0, 1}, -1, 4096, {}, {}, "qwen4", {}, "other"); }));
@@ -355,6 +385,9 @@ namespace
         CHECK(cfg_omni.models[0].tts == "/tmp/tts.gguf");
         CHECK(cfg_omni.models[0].tts_projector == "/tmp/tproj.gguf");
         CHECK(cfg_omni.models[0].token2wav == "/tmp/t2w");
+        CHECK(std::fabs(cfg_omni.models[0].sampling.temperature - 0.6f) < 1e-6f);
+        CHECK(std::fabs(cfg_omni.models[0].sampling.top_p - 0.95f) < 1e-6f);
+        CHECK(cfg_omni.models[0].sampling.top_k == 20);
         CHECK(throws_invalid_argument([&]() {
             (void)lajilao::server::single_model_config(
                 "/tmp/m.gguf", {0, 1}, -1, 4096, {}, {}, "qwen4", "bogus");
@@ -378,9 +411,9 @@ namespace
         using lajilao::server::ModelCache;
         using lajilao::server::ModelSpec;
         const std::vector<ModelSpec> specs = {
-            {"A", "/a.gguf", {0, 1}, -1, 4096, {}, {}, "qwen4", "auto", {}, {}, {}, {}, {}, {}, {}},
-            {"B", "/b.gguf", {0, 1}, -1, 2048, {}, {}, "qwen4", "auto", {}, {}, {}, {}, {}, {}, {}},
-            {"bad", "/bad.gguf", {0, 1}, -1, 4096, {}, {}, "qwen4", "auto", {}, {}, {}, {}, {}, {}, {}},
+            {"A", "/a.gguf", {0, 1}, -1, 4096, {}, {}, "qwen4", "auto", {}, {}, {}, {}, {}, {}, {}, {}},
+            {"B", "/b.gguf", {0, 1}, -1, 2048, {}, {}, "qwen4", "auto", {}, {}, {}, {}, {}, {}, {}, {}},
+            {"bad", "/bad.gguf", {0, 1}, -1, 4096, {}, {}, "qwen4", "auto", {}, {}, {}, {}, {}, {}, {}, {}},
         };
         std::vector<std::string> events;
         ModelCache<FakeModel> cache(
@@ -816,12 +849,36 @@ namespace
             {"stream", true},
             {"stop", {"END", "##"}},
         };
-        const auto p = lajilao::server::parse_generation_params(body);
+        auto p = lajilao::server::parse_generation_params(body);
         CHECK(p.max_tokens == 8);
         CHECK(std::fabs(p.temperature - 0.5f) < 1e-6f);
         CHECK(std::fabs(p.top_p - 0.9f) < 1e-6f);
         CHECK(p.stream);
         CHECK(p.stop.size() == 2 && p.stop[0] == "END");
+
+        CHECK(p.temperature_set && p.top_p_set && !p.top_k_set);
+
+        // Omitted sampling fields take the model's official defaults; explicit
+        // request values (including temperature 0 = greedy) are preserved.
+        lajilao::server::apply_sampling_defaults(p, 1.0f, 0.95f, 20);
+        CHECK(std::fabs(p.temperature - 0.5f) < 1e-6f);
+        CHECK(std::fabs(p.top_p - 0.9f) < 1e-6f);
+        CHECK(p.top_k == 20);
+
+        nlohmann::json greedy = {{"prompt", "hi"}, {"temperature", 0}};
+        auto pg = lajilao::server::parse_generation_params(greedy);
+        CHECK(pg.temperature_set && !pg.top_p_set && !pg.top_k_set);
+        lajilao::server::apply_sampling_defaults(pg, 1.0f, 0.95f, 64);
+        CHECK(pg.temperature == 0.0f);
+        CHECK(std::fabs(pg.top_p - 0.95f) < 1e-6f);
+        CHECK(pg.top_k == 64);
+
+        nlohmann::json only_k = {{"prompt", "hi"}, {"top_k", 7}};
+        auto pk = lajilao::server::parse_generation_params(only_k);
+        CHECK(!pk.temperature_set && !pk.top_p_set && pk.top_k_set);
+        lajilao::server::apply_sampling_defaults(pk, 0.6f, 0.95f, 20);
+        CHECK(std::fabs(pk.temperature - 0.6f) < 1e-6f);
+        CHECK(pk.top_k == 7);
 
         nlohmann::json stop_str = {{"stop", "###"}};
         const auto p2 = lajilao::server::parse_generation_params(stop_str);

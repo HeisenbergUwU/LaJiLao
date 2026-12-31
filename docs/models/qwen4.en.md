@@ -21,6 +21,8 @@ Recommended downloads: base [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwe
 | Terminal-Bench 4.1 | **21.2** |
 | APEX-Agents v1.1 | **59.0** |
 
+- **Official sampling defaults**: Thinking mode temperature `1.0` / Top-p `0.95` / Top-k `20` (server default); Non-thinking mode temperature `0.7` / Top-p `0.80` / Top-k `20`.
+
 ---
 
 [Back to README](../README_EN.md)

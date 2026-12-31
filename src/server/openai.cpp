@@ -561,6 +561,7 @@ namespace lajilao::server
             p.temperature = v.get<float>();
             if (!std::isfinite(p.temperature) || p.temperature < 0.0f || p.temperature > 10.0f)
                 throw std::invalid_argument("temperature must be in [0, 10]");
+            p.temperature_set = true;
         }
         if (body.contains("top_p"))
         {
@@ -570,6 +571,7 @@ namespace lajilao::server
             p.top_p = v.get<float>();
             if (!std::isfinite(p.top_p) || p.top_p <= 0.0f || p.top_p > 1.0f)
                 throw std::invalid_argument("top_p must be in (0, 1]");
+            p.top_p_set = true;
         }
         if (body.contains("top_k"))
         {
@@ -580,6 +582,7 @@ namespace lajilao::server
             if (k < 0 || k > 1024)
                 throw std::invalid_argument("top_k must be in [0, 1024]");
             p.top_k = static_cast<int>(k);
+            p.top_k_set = true;
         }
         if (body.contains("stream"))
         {
@@ -610,6 +613,17 @@ namespace lajilao::server
             }
         }
         return p;
+    }
+
+    void apply_sampling_defaults(GenerationParams &params, float temperature, float top_p,
+                                 int top_k)
+    {
+        if (!params.temperature_set)
+            params.temperature = temperature;
+        if (!params.top_p_set)
+            params.top_p = top_p;
+        if (!params.top_k_set)
+            params.top_k = top_k;
     }
 
     namespace

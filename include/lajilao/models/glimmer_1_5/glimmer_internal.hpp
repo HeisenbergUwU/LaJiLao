@@ -212,15 +212,18 @@ void combine_split_argmax(const float *val_lo, const int32_t *idx_lo, const floa
                           const int32_t *idx_hi, int T, int hi_offset, int32_t *out_idx,
                           cudaStream_t stream = nullptr);
 
-// GPU categorical sampling with temperature and nucleus (top-p) truncation on
-// softcapped logits. Implements the same distribution as server::sample_token:
-//   p_i ∝ exp(logits[i] / temperature), keep smallest set whose cumulative
-//   probability >= top_p, then sample from the kept set.
-// Uses a single-CTA two-pass threshold search plus Gumbel-max sampling so the
-// host never copies the full vocab logits or runs a CPU sort. `seed` makes the
-// sample deterministic for a given (logits, seed, params). temperature must be
-// > 0 and top_p in (0, 1]. Writes the sampled token id to *out_idx.
-void sample_token_gpu(const float *logits, int n, float temperature, float top_p,
+// GPU categorical sampling with temperature, nucleus (top-p) and top-k
+// truncation on softcapped logits. Implements the same distribution as
+// server::sample_token:
+//   p_i ∝ exp(logits[i] / temperature), keep the smallest top-p set whose
+//   cumulative probability >= top_p (and at most top_k highest-logit tokens
+//   when top_k > 0), then sample from the kept set.
+// Uses a single-CTA threshold search plus Gumbel-max sampling so the host never
+// copies the full vocab logits or runs a CPU sort. `seed` makes the sample
+// deterministic for a given (logits, seed, params). temperature must be > 0,
+// top_p in (0, 1] and top_k in [0, 1024] (0 disables top-k). Writes the sampled
+// token id to *out_idx.
+void sample_token_gpu(const float *logits, int n, float temperature, float top_p, int top_k,
                       uint64_t seed, int32_t *out_idx, cudaStream_t stream = nullptr);
 
 } // namespace fused_ops

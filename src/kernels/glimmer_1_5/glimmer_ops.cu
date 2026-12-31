@@ -427,7 +427,7 @@ namespace
 
     __global__ void __launch_bounds__(kLargeThreads)
         sample_token_kernel(const float *__restrict__ logits, int n, float inv_t, float top_p,
-                            unsigned long long seed, int32_t *__restrict__ out_idx)
+                            int top_k, unsigned long long seed, int32_t *__restrict__ out_idx)
     {
         __shared__ float s_val[kLargeThreads / 32];
         __shared__ int s_idx[kLargeThreads / 32];
@@ -469,7 +469,30 @@ namespace
             else
                 hi = mid;
         }
-        const float cutoff = lo;
+        float cutoff = lo;
+        // Optional top-k cutoff: find the largest scaled-logit threshold that
+        // still retains at least top_k tokens, then keep the stricter cutoff.
+        if (top_k > 0 && top_k < n)
+        {
+            float klo = max_scaled - 80.0f;
+            float khi = max_scaled;
+            for (int it = 0; it < 24; ++it)
+            {
+                const float mid = 0.5f * (klo + khi);
+                float cnt = 0.0f;
+                for (int i = tid; i < n; i += nthreads)
+                {
+                    if (logits[i] * inv_t >= mid)
+                        cnt += 1.0f;
+                }
+                const float kept = block_reduce_sum(cnt, s_val, tid);
+                if (kept >= static_cast<float>(top_k))
+                    klo = mid;
+                else
+                    khi = mid;
+            }
+            cutoff = fmaxf(cutoff, klo);
+        }
 
         // Gumbel-max sampling over the kept nucleus (exact categorical draw
         // without a host-side sort or cumulative scan).
@@ -674,7 +697,7 @@ void combine_split_argmax(const float *val_lo, const int32_t *idx_lo, const floa
     FUSED_OPS_CUDA_CHECK(cudaGetLastError(), "combine_split_argmax", T);
 }
 
-void sample_token_gpu(const float *logits, int n, float temperature, float top_p,
+void sample_token_gpu(const float *logits, int n, float temperature, float top_p, int top_k,
                       uint64_t seed, int32_t *out_idx, cudaStream_t stream)
 {
     check_args(n > 0, "sample_token_gpu", "n must be positive", n);
@@ -684,7 +707,10 @@ void sample_token_gpu(const float *logits, int n, float temperature, float top_p
                "temperature must be finite and > 0", n);
     check_args(std::isfinite(top_p) && top_p > 0.0f && top_p <= 1.0f, "sample_token_gpu",
                "top_p must be in (0, 1]", n);
+    check_args(top_k >= 0 && top_k <= 1024, "sample_token_gpu",
+               "top_k must be in [0, 1024]", n);
     sample_token_kernel<<<1, kLargeThreads, 0, stream>>>(logits, n, 1.0f / temperature, top_p,
+                                                         top_k,
                                                          static_cast<unsigned long long>(seed),
                                                          out_idx);
     FUSED_OPS_CUDA_CHECK(cudaGetLastError(), "sample_token_gpu", n);

@@ -7,6 +7,20 @@
 namespace lajilao::server
 {
 
+    // Official recommended sampling hyperparameters for a model backend:
+    //   qwen4    : temperature 1.0, top_p 0.95, top_k 20  (thinking-mode default)
+    //   glimmer  : temperature 1.0, top_p 0.95, top_k 64
+    //   cascade3 : temperature 1.0, top_p 0.95, top_k 0 (disabled)
+    //   minicpm_o: temperature 0.6, top_p 0.95, top_k 20 (Thinker text default)
+    struct SamplingDefaults
+    {
+        double temperature = 1.0;
+        double top_p = 0.95;
+        int top_k = 0;
+    };
+
+    SamplingDefaults recommended_sampling_defaults(const std::string &backend);
+
     struct ModelSpec
     {
         std::string name;
@@ -35,6 +49,10 @@ namespace lajilao::server
         std::string tts;
         std::string tts_projector;
         std::string token2wav;
+        // Per-model sampling defaults; initialized from the backend's official
+        // recommendations and overridable in models JSON with "temperature",
+        // "top_p" and "top_k".
+        SamplingDefaults sampling;
     };
 
     struct ModelsConfig

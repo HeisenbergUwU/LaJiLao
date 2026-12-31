@@ -187,8 +187,13 @@ Use this flow for any Qwen4/Strata performance or correctness comparison on the 
 - Streaming output must split only on complete UTF-8 codepoints (`utf8_safe_prefix_len` holdback); deltas, tool fields, errors, and monitor detail strings are sanitized (`utf8_sanitize`) before JSON serialization.
 - `/api/requests?id=<id>` must never return HTTP 500 because of malformed token bytes (e.g. token splitting mid Chinese/emoji codepoint).
 
-### Qwen4 sampling defaults & API
-- Official Qwen4 defaults surfaced by server/UI: **temperature 1.0, top_p 0.95, top_k 20** (`temperature 0` = greedy).
+### Sampling defaults & API
+- Server per-model official sampling defaults (used when a request omits the field, and exposed via `/v1/models` + `/api/status` `sampling`; override per model in models JSON with `temperature`/`top_p`/`top_k`):
+  - Qwen4 (thinking mode): **temperature 1.0, top_p 0.95, top_k 20** (`temperature 0` = greedy).
+  - Cascade-3: **temperature 1.0, top_p 0.95, top_k 0** (disabled).
+  - Glimmer 1.5: **temperature 1.0, top_p 0.95, top_k 64**.
+  - MiniCPM-o 5.5 Thinker text: **temperature 0.6, top_p 0.95, top_k 20** (full-duplex Talker speech already uses 0.8 / 0.85 / 25).
+- Explicit request values (including `temperature 0`) always take precedence over model defaults.
 - OpenAI-compatible request accepts `top_k` in `[0, 1024]` (`0` disables top-k); invalid values return HTTP 400. UI exposes temperature, top-p, top-k and sends all three; values persist with conversation settings.
 - Both CPU/fallback and Qwen4 GPU sampling paths must implement the same top-k + top-p semantics.
 

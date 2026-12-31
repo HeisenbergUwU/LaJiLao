@@ -165,6 +165,10 @@ namespace lajilao::server
 
         bool has_model(const std::string &model_name) const;
         const std::vector<ModelSpec> &model_specs() const { return config_.models; }
+        const ModelSpec *model_spec(const std::string &model_name) const
+        {
+            return config_.find(model_name);
+        }
         const std::string &default_model() const { return config_.default_model; }
         // Resolves and caches the model's chat-template codec once (feature
         // detection on the template source, never Jinja interpretation).

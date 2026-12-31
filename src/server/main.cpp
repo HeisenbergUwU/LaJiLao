@@ -1050,6 +1050,9 @@ namespace
                 m["context"] = spec.context;
                 m["dflash"] = spec.dflash.empty() ? nlohmann::json(nullptr) : nlohmann::json(spec.dflash);
                 m["backend"] = spec.backend;
+                m["sampling"] = {{"temperature", spec.sampling.temperature},
+                                 {"top_p", spec.sampling.top_p},
+                                 {"top_k", spec.sampling.top_k}};
                 m["duplex"] = spec.backend == "minicpm_o";
                 m["audio"] = !spec.audio.empty();
                 m["tts"] = !spec.tts.empty();
@@ -1227,6 +1230,9 @@ namespace
                 item["created"] = started_at;
                 item["owned_by"] = "lajilao";
                 item["backend"] = spec.backend;
+                item["sampling"] = {{"temperature", spec.sampling.temperature},
+                                    {"top_p", spec.sampling.top_p},
+                                    {"top_k", spec.sampling.top_k}};
                 item["duplex"] = spec.backend == "minicpm_o";
                 item["loaded"] = (spec.name == st.loaded_model);
                 data.push_back(std::move(item));
@@ -1437,6 +1443,10 @@ namespace
                     throw std::invalid_argument("model must be a string");
                 model_name = body.at("model").get<std::string>();
             }
+            if (const ModelSpec *spec = service.model_spec(model_name))
+                apply_sampling_defaults(params, static_cast<float>(spec->sampling.temperature),
+                                        static_cast<float>(spec->sampling.top_p),
+                                        spec->sampling.top_k);
             if (is_chat)
             {
                 const auto messages = parse_chat_messages(body);
