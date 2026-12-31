@@ -161,6 +161,27 @@ target_link_libraries(lajilao_minicpm_o PUBLIC
   Threads::Threads
 )
 
+# NVIDIA Nemotron-Labs Cascade-3-30B-A3B (nemotron_h_moe GGUF) backend.
+lajilao_add_library(lajilao_cascade3
+  src/models/cascade3/cascade3_model.cpp
+  src/kernels/cascade3/cascade3_gemv.cu
+  src/kernels/cascade3/cascade3_misc.cu
+  src/kernels/cascade3/cascade3_mamba.cu
+  src/kernels/cascade3/cascade3_attention.cu
+  src/kernels/cascade3/cascade3_moe.cu
+  src/kernels/cascade3/cascade3_prefill.cu
+  src/kernels/cascade3/cascade3_packed.cu
+  src/kernels/cascade3/cascade3_tp.cu
+)
+target_include_directories(lajilao_cascade3 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(lajilao_cascade3 PUBLIC
+  lajilao_core
+  lajilao_model
+  lajilao_qwen4
+  CUDA::cudart
+  CUDA::cublas
+)
+
 # ---------------------------------------------------------------------------
 # Server libraries
 # ---------------------------------------------------------------------------
@@ -201,8 +222,15 @@ lajilao_add_program(lajilao
   src/app/glimmer_cli.cpp
   src/app/qwen4_cli.cpp
   src/app/minicpm_o_cli.cpp
+  src/app/cascade3_cli.cpp
 )
-target_link_libraries(lajilao PRIVATE lajilao_qwen4 lajilao_minicpm_o)
+target_link_libraries(lajilao PRIVATE lajilao_qwen4 lajilao_minicpm_o lajilao_cascade3)
+
+lajilao_add_program(lajilao-cascade3
+  src/app/cascade3_main.cpp
+  src/app/cascade3_cli.cpp
+)
+target_link_libraries(lajilao-cascade3 PRIVATE lajilao_cascade3)
 
 lajilao_add_program(lajilao-minicpm-o
   src/app/minicpm_o_main.cpp
@@ -222,6 +250,11 @@ lajilao_add_unit_test(minicpm_o_model lajilao_minicpm_o_test
   tests/minicpm_o_test.cpp lajilao_minicpm_o lajilao_core)
 lajilao_add_unit_test(minicpm_o_talker lajilao_minicpm_o_talker_test
   tests/minicpm_o_talker_test.cpp lajilao_minicpm_o lajilao_core)
+
+lajilao_add_unit_test(cascade3_kernels lajilao_cascade3_kernels_test
+  tests/cascade3_kernels_test.cpp lajilao_cascade3)
+lajilao_add_unit_test(cascade3_model lajilao_cascade3_test
+  tests/cascade3_test.cpp lajilao_cascade3 lajilao_core)
 
 lajilao_add_program(lajilao-qwen4
   src/app/qwen4_main.cpp
@@ -285,6 +318,7 @@ target_link_libraries(lajilao-server PRIVATE
   lajilao_qwen4
   lajilao_glimmer
   lajilao_minicpm_o
+  lajilao_cascade3
   lajilao_http
   lajilao_model_config
   lajilao_openai

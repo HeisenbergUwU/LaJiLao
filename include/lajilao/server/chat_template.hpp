@@ -15,6 +15,7 @@ namespace lajilao::server
     {
         Qwen4,
         Glimmer,
+        Cascade3,
     };
 
     const char *chat_template_codec_name(ChatTemplateCodec codec) noexcept;
@@ -30,6 +31,7 @@ namespace lajilao::server
         bool ambiguous = false;
         std::vector<std::string> qwen4_features;
         std::vector<std::string> glimmer_features;
+        std::vector<std::string> cascade3_features;
     };
 
     ChatTemplateDetection detect_chat_template(std::string_view source);

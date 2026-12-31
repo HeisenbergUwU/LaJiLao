@@ -31,6 +31,10 @@ namespace lajilao::models::qwen4::kernels
                             int device, cudaStream_t stream);
     void gemv_kquant(int quant, const void *w, const Q81 *xq, float *y, int K, int N,
                          int device, cudaStream_t stream);
+    void gemv_kquant_signal(int quant, const void *w, const Q81 *xq, float *y, int K,
+                            int N, int device, cudaStream_t stream,
+                            int32_t *signal_flag, const int32_t *epoch_dev,
+                            int32_t epoch_scalar, int32_t *counter);
     void gemv_f32(const float *w, const float *x, float *y, int K, int N, int device,
                       cudaStream_t stream);
     void gemv_bf16(const uint16_t *w, const float *x, float *y, int K, int N, int device,

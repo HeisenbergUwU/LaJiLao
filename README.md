@@ -6,7 +6,7 @@
 <td valign="middle">
   <h1>Lajilao（垃圾佬）</h1>
   <p><strong>语言 / Language:</strong> 中文 | <a href="README_EN.md">English</a></p>
-  <p>面向 <strong>2 × RTX 2080 Ti 22G（Turing <code>sm_75</code>）</strong> 的纯 C++17 / CUDA 本地推理引擎，运行时零 Python 依赖；默认 Qwen4-35B-A3B，支持官方与 AtomicChat 未审查权重；同时支持 MiniCPM-o 5.5（Thinker 文本 + AudioEncoder / Talker / Token2Wav 全双工语音后端）。</p>
+  <p>面向 <strong>2 × RTX 2080 Ti 22G（Turing <code>sm_75</code>）</strong> 的纯 C++17 / CUDA 本地推理引擎，运行时零 Python 依赖；默认 Qwen4-35B-A3B，支持官方与 AtomicChat 未审查权重；同时支持 MiniCPM-o 5.5（Thinker 文本 + AudioEncoder / Talker / Token2Wav 全双工语音后端）与 Cascade-3 30B-A3B（Nemotron-H Mamba2/MoE，独立后端、双卡 TP）。</p>
   <details>
     <summary><strong>硬件能力</strong></summary>
     <ul>
@@ -23,8 +23,9 @@
 
 | 用途 | 仓库 / 文件 |
 |---|---|
+| Cascade-3 30B-A3B（推荐） | [bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF](https://huggingface.co/bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF) · `Q4_K_M` 单文件（约 24.7GB） |
 | 默认模型 Qwen4 | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · `UD-Q4_K_XL` shard 1 + 2 |
-| 未审查 Qwen4（推荐） | [AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) · `AD-Q4_K_M` shard 1 + 2 |
+| 未审查 Qwen4 | [AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) · `AD-Q4_K_M` shard 1 + 2 |
 | MiniCPM-o 5.5（全双工语音） | [openbmb/MiniCPM-o-5_5-gguf](https://huggingface.co/openbmb/MiniCPM-o-5_5-gguf) · `MiniCPM-o-5_5-Q4_K_M.gguf` + `audio/` + `tts/` + `token2wav-gguf/` |
 
 ## 构建与测试
@@ -38,9 +39,15 @@ ctest --test-dir build --output-on-failure
 ## 快速开始
 
 <details>
-<summary><b>启动命令（Qwen4 / MiniCPM-o）</b></summary>
+<summary><b>启动命令（Qwen4 / MiniCPM-o / Cascade-3）</b></summary>
 
 ```bash
+# Cascade-3 30B-A3B（推荐；独立后端，默认 2 卡 TP）
+./build/bin/lajilao-cascade3 --model "$CASCADE3_GGUF" \
+  --gpus 0,1 --context 12000 --prompt "The capital of France is" --max-tokens 128
+./build/bin/lajilao-server --backend cascade3 --model "$CASCADE3_GGUF" \
+  --gpus 0,1 --context 12000 --api-key "$LAJILAO_API_KEY"
+
 # 未审查权重（AtomicChat AD-Q4_K_M）
 ./build/bin/lajilao-server --host 0.0.0.0 --port 7999 \
   --model "$QWEN4_UNCENSORED_DIR/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf" \
@@ -68,6 +75,19 @@ ctest --test-dir build --output-on-failure
 ## 演示
 
 ![Lajilao Qwen4 本地对话演示](docs/demo.gif)
+
+## Cascade-3 30B-A3B
+
+<details>
+<summary><b>Cascade-3 模型卡片（下载 / 支持范围 / 实测）</b></summary>
+
+推荐下载：[bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF](https://huggingface.co/bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF) · `Q4_K_M` 单 GGUF（约 24.7GB，混合 Q5_0 / Q8_0 / Q4_K / Q5_K）。架构 `nemotron_h_moe`：52 层 = 23 Mamba2 + 23 relu² MoE（128 专家 top-6 + 共享专家）+ 6 层 NoPE GQA 注意力。
+
+- **速度**（2×RTX 2080 Ti 22G，280W，10,000 token prompt，context 12000，原始 GGUF 权重精度）：prefill **7,008 tok/s**、decode **243 tok/s**；同机 `llama.cpp` 约 4,418 / 140 tok/s，即 **prefill 约 1.6×、decode 约 1.7×**；双卡峰值显存约 12.4GB/卡。
+- **支持**：CLI `lajilao-cascade3` / `lajilao --backend cascade3`、server `--backend cascade3`；双卡默认 TP，`--pp` 回退 layer split。
+- **正确性**：固定提示 `The capital of France is` 贪心输出与 llama.cpp 一致（` Paris. The capital of Japan is Tokyo`）；`lajilao_cascade3_test`、`lajilao_cascade3_kernels_test` 通过。
+
+</details>
 
 ## Qwen4-35B-A3B
 

@@ -2359,7 +2359,6 @@ namespace lajilao::models::qwen4
             const int pdev = rank == 0 ? opt.device1 : opt.device0;
             Workspace &w = ws(dev);
             Workspace &wp = ws(pdev);
-            const LayerWeights &lw = tp_layers[l][rank];
             cudaStream_t s = stream(dev).get();
             if (l == kLayers - 1)
                 kernels::hc_update_norm(w.h, w.red_out, wp.red_out, w.lo_raw + kHcRank,
@@ -3066,7 +3065,6 @@ namespace lajilao::models::qwen4
                 {
                     const int dev = dev0;
                     BatchWorkspace &b0 = bws(dev);
-                    cudaStream_t s0 = stream(dev).get();
                     Device(dev).set_current();
                     for (int i = 0; i < T; ++i)
                     {

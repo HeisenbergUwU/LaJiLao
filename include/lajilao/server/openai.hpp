@@ -122,4 +122,9 @@ namespace lajilao::server
         const std::string &raw, const std::vector<ToolDefinition> &tools = {},
         bool thinking_on = true);
 
+    // Renders Cascade-3 ChatML chat messages (<|im_start|>/<think> + tool XML).
+    std::string render_cascade3_chat_prompt(
+        const std::vector<ChatMessage> &messages, int strength,
+        const std::vector<ToolDefinition> &tools = {});
+
 } // namespace lajilao::server

@@ -197,10 +197,10 @@ namespace lajilao::server
                 throw std::invalid_argument("model '" + spec.name +
                                             "': gpus must contain one or two device ids");
             if (spec.backend != "qwen4" && spec.backend != "glimmer" &&
-                spec.backend != "minicpm_o")
+                spec.backend != "minicpm_o" && spec.backend != "cascade3")
                 throw std::invalid_argument("model '" + spec.name +
-                                            "': backend must be 'qwen4', 'glimmer' or "
-                                            "'minicpm_o'");
+                                            "': backend must be 'qwen4', 'glimmer', "
+                                            "'minicpm_o' or 'cascade3'");
             auto model = std::make_unique<ServerModel>();
             model->backend = spec.backend;
             if (spec.backend == "qwen4")
@@ -252,6 +252,23 @@ namespace lajilao::server
                     std::make_unique<models::minicpm_o::DuplexSession>(options);
                 model->minicpm_o->set_audio_frontend(std::make_unique<AudioEncoderFrontend>(
                     spec.audio, spec.audio_projector, spec.gpus[0]));
+                return model;
+            }
+
+            if (spec.backend == "cascade3")
+            {
+                models::cascade3::Options options;
+                options.model_path = spec.path;
+                options.num_gpus = static_cast<int>(spec.gpus.size());
+                options.device0 = spec.gpus[0];
+                if (spec.gpus.size() == 2)
+                    options.device1 = spec.gpus[1];
+                options.split_layer = spec.split;
+                options.context = spec.context;
+                options.verbose = false;
+                model->cascade3 = std::make_unique<models::cascade3::Model>(options);
+                model->cascade3_tokenizer =
+                    std::make_unique<Tokenizer>(Tokenizer::from_gguf_file(spec.path));
                 return model;
             }
 
@@ -656,8 +673,11 @@ namespace lajilao::server
 
             auto *model = cache_.get();
             const bool is_qwen4 = model->backend == "qwen4";
-            const Tokenizer &tok =
-                is_qwen4 ? *model->qwen4_tokenizer : model->glimmer->tokenizer();
+            const bool is_cascade3 = model->backend == "cascade3";
+            const Tokenizer &tok = is_qwen4
+                                       ? *model->qwen4_tokenizer
+                                       : (is_cascade3 ? *model->cascade3_tokenizer
+                                                      : model->glimmer->tokenizer());
             const int max_context = cache_.spec(model_name).context;
             std::vector<int32_t> prompt;
             try
@@ -691,9 +711,14 @@ namespace lajilao::server
                 return;
             }
 
-            const int32_t eos1 = is_qwen4 ? tok.eos_id() : model->glimmer->config().eos_id;
-            const int32_t eos2 = is_qwen4 ? tok.pad_id() : tok.eos_id();
-            const int32_t eot = is_qwen4 ? -1 : tok.eot_id();
+            const int32_t eos1 = is_qwen4
+                                     ? tok.eos_id()
+                                     : (is_cascade3 ? tok.eos_id()
+                                                    : model->glimmer->config().eos_id);
+            const int32_t eos2 = is_qwen4
+                                     ? tok.pad_id()
+                                     : (is_cascade3 ? 2 : tok.eos_id());
+            const int32_t eot = (is_qwen4 || is_cascade3) ? -1 : tok.eot_id();
             const bool greedy = params.temperature <= 0.0f;
             const float top_p = params.top_p > 0.0f ? params.top_p : 1.0f;
             const uint64_t seed =
@@ -752,7 +777,7 @@ namespace lajilao::server
 
             auto parse_output = [&](const std::string &text) -> ChatOutput
             {
-                if (is_qwen4)
+                if (is_qwen4 || is_cascade3)
                     return parse_qwen4_chat_output(text, params.tools,
                                                    params.include_reasoning);
                 return parse_chat_output(text, params.tools);
@@ -901,6 +926,64 @@ namespace lajilao::server
                     }
                 }
             }
+            else if (is_cascade3)
+            {
+                auto &c3 = *model->cascade3;
+                c3.reset();
+                if (handle->cancelled())
+                {
+                    finish_reason = "cancelled";
+                }
+                else
+                {
+                    handle->set_phase("prefill", prompt_tokens, completion_tokens, 0);
+                    const auto on_progress = [handle, prompt_tokens](int done, int)
+                    {
+                        if (handle->cancelled())
+                            throw PrefillCancelled{};
+                        handle->set_prefill_progress(done, prompt_tokens);
+                    };
+                    try
+                    {
+                        c3.prefill(prompt, true, on_progress);
+                    }
+                    catch (const PrefillCancelled &)
+                    {
+                        finish_reason = "cancelled";
+                    }
+                    if (finish_reason != "cancelled")
+                    {
+                        auto next_token = [&]() -> int32_t
+                        {
+                            if (greedy)
+                                return c3.last_argmax();
+                            return c3.sample_last(params.temperature, top_p, rng(),
+                                                  params.top_k);
+                        };
+                        int32_t token = next_token();
+                        for (int generated = 0; generated < params.max_tokens; ++generated)
+                        {
+                            if (handle->cancelled())
+                            {
+                                finish_reason = "cancelled";
+                                break;
+                            }
+                            if (!process_token(token))
+                                break;
+                            if (generated + 1 >= params.max_tokens)
+                                break;
+                            c3.forward_token(token, true);
+                            token = next_token();
+                        }
+                    }
+                    if (finish_reason == "cancelled" || handle->cancelled())
+                    {
+                        if (finish_reason != "stop")
+                            finish_reason = "cancelled";
+                        c3.reset();
+                    }
+                }
+            }
             else if (greedy && model->glimmer->dflash_enabled())
             {
                 // DFlash2 performs batched/pipelined prefill plus speculative verification
@@ -1011,7 +1094,7 @@ namespace lajilao::server
                 }
             }
 
-            if (finish_reason == "cancelled" && !is_qwen4)
+            if (finish_reason == "cancelled" && !is_qwen4 && !is_cascade3)
                 model->glimmer->reset_sequence();
 
             // Flush any remaining visible text (held-back stop prefixes / UTF-8 tail).

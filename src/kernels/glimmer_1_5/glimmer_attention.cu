@@ -566,7 +566,8 @@ namespace batch_ops
                                                  int sw_win, float scale,
                                                  int num_splits,
                                                  float *part_o, float *part_m, float *part_l,
-                                                 int cache_cap)
+                                                 int cache_cap,
+                                                 const int32_t *pos_dev = nullptr)
         {
             constexpr int kHeads = 16;
             constexpr int kWarps = 4;
@@ -582,7 +583,7 @@ namespace batch_ops
             const int g = lane >> 2;
             const int t4 = lane & 3;
 
-            const int pos = pos0 + t;
+            const int pos = pos_dev ? *pos_dev : (pos0 + t);
             const int end_p = pos + 1;
             const int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
             const int base_head = kv_h * kHeads;
@@ -1259,6 +1260,163 @@ namespace batch_ops
         launch_attn<false>(q, cache_k, cache_v, nullptr, nullptr, out, pos0, T, n_head,
                            n_kv, head_dim, sliding_window, scale, guard.device(), stream,
                            bytes, op, split_workspace, cache_cap);
+    }
+
+    namespace
+    {
+        __global__ void __launch_bounds__(128) gqa_decode_mma_tp_combine_kernel(
+            const float *__restrict__ part_o, const float *__restrict__ part_m,
+            const float *__restrict__ part_l, float *__restrict__ out, int splits)
+        {
+            const int head = static_cast<int>(blockIdx.x);
+            const int d = static_cast<int>(threadIdx.x);
+            __shared__ float sm[256];
+            __shared__ float sl[256];
+            __shared__ float sw[256];
+            if (d < splits)
+            {
+                const int idx = d * 16 + head;
+                sm[d] = part_m[idx];
+                sl[d] = part_l[idx];
+            }
+            __syncthreads();
+            float mmax = -INFINITY;
+            for (int s = 0; s < splits; ++s)
+                mmax = fmaxf(mmax, sm[s]);
+            if (d < splits)
+                sw[d] = sl[d] > 0.0f ? __expf(sm[d] - mmax) : 0.0f;
+            __syncthreads();
+            float lsum = 0.0f;
+            for (int s = 0; s < splits; ++s)
+                lsum += sl[s] * sw[s];
+            const float inv = lsum > 0.0f ? 1.0f / lsum : 0.0f;
+            float acc = 0.0f;
+            for (int s = 0; s < splits; ++s)
+            {
+                const float wv = sw[s];
+                if (wv > 0.0f)
+                    acc = fmaf(part_o[(static_cast<size_t>(s) * 16 + head) * 128u + d],
+                               wv, acc);
+            }
+            out[head * 128 + d] = acc * inv;
+        }
+    } // namespace
+
+    namespace
+    {
+        struct alignas(4) OutQ81Block
+        {
+            uint16_t d;
+            uint16_t s;
+            int8_t qs[32];
+        };
+
+        __global__ void __launch_bounds__(128) gqa_decode_mma_tp_combine_q8_kernel(
+            const float *__restrict__ part_o, const float *__restrict__ part_m,
+            const float *__restrict__ part_l, void *__restrict__ out_q8, int splits)
+        {
+            const int head = static_cast<int>(blockIdx.x);
+            const int d = static_cast<int>(threadIdx.x);
+            __shared__ float sm[256];
+            __shared__ float sl[256];
+            __shared__ float sw[256];
+            if (d < splits)
+            {
+                const int idx = d * 16 + head;
+                sm[d] = part_m[idx];
+                sl[d] = part_l[idx];
+            }
+            __syncthreads();
+            float mmax = -INFINITY;
+            for (int s = 0; s < splits; ++s)
+                mmax = fmaxf(mmax, sm[s]);
+            if (d < splits)
+                sw[d] = sl[d] > 0.0f ? __expf(sm[d] - mmax) : 0.0f;
+            __syncthreads();
+            float lsum = 0.0f;
+            for (int s = 0; s < splits; ++s)
+                lsum += sl[s] * sw[s];
+            const float inv = lsum > 0.0f ? 1.0f / lsum : 0.0f;
+            float acc = 0.0f;
+            for (int s = 0; s < splits; ++s)
+            {
+                const float wv = sw[s];
+                if (wv > 0.0f)
+                    acc = fmaf(part_o[(static_cast<size_t>(s) * 16 + head) * 128u + d],
+                               wv, acc);
+            }
+            const float val = acc * inv;
+            const int lane = d & 31;
+            float amax = fabsf(val);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            const float scale = amax / 127.0f;
+            const float inv_scale =
+                (amax > 0.0f && scale != 0.0f) ? (1.0f / scale) : 0.0f;
+            int q = 0;
+            if (amax > 0.0f)
+            {
+                float qf = rintf(val * inv_scale);
+                qf = fminf(fmaxf(qf, -127.0f), 127.0f);
+                q = static_cast<int>(qf);
+            }
+            float sum = static_cast<float>(q);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                sum += __shfl_xor_sync(0xffffffffu, sum, off);
+            OutQ81Block *dst =
+                reinterpret_cast<OutQ81Block *>(out_q8) + head * 4 + (d >> 5);
+            dst->qs[lane] = static_cast<int8_t>(q);
+            if (lane == 0)
+            {
+                const uint16_t db = __half_as_ushort(__float2half_rn(scale));
+                const float sval = fminf(fmaxf(scale * sum, -65504.0f), 65504.0f);
+                dst->d = db;
+                dst->s = __half_as_ushort(__float2half_rn(sval));
+            }
+        }
+    } // namespace
+
+    void gqa_attention_decode_mma_tp_q8(const float *q, const void *cache_k,
+                                        const void *cache_v, const int32_t *pos_dev,
+                                        int pos, void *out_q8, int splits, float scale,
+                                        float *workspace, int device_id,
+                                        cudaStream_t stream)
+    {
+        const std::size_t part_heads = static_cast<std::size_t>(splits) * 16u;
+        float *part_o = workspace;
+        float *part_m = part_o + part_heads * 128u;
+        float *part_l = part_m + part_heads;
+        const dim3 grid(1u, 1u, static_cast<unsigned>(splits));
+        gqa_attention_batch_128_gqa16_kernel<4, false><<<grid, 128, 0, stream>>>(
+            q, cache_k, cache_v, nullptr, nullptr, nullptr, pos, 16, 1, 0, scale, splits,
+            part_o, part_m, part_l, 0, pos_dev);
+        BATCH_OPS_CUDA_CHECK(cudaGetLastError(), "gqa_decode_mma_tp_q8", device_id, 0);
+        gqa_decode_mma_tp_combine_q8_kernel<<<16, 128, 0, stream>>>(
+            part_o, part_m, part_l, out_q8, splits);
+        BATCH_OPS_CUDA_CHECK(cudaGetLastError(), "gqa_decode_mma_tp_q8 combine", device_id,
+                             0);
+    }
+
+    void gqa_attention_decode_mma_tp(const float *q, const void *cache_k,
+                                     const void *cache_v, const int32_t *pos_dev, int pos,
+                                     float *out, int splits, float scale,
+                                     float *workspace, int device_id,
+                                     cudaStream_t stream)
+    {
+        const std::size_t part_heads = static_cast<std::size_t>(splits) * 16u;
+        float *part_o = workspace;
+        float *part_m = part_o + part_heads * 128u;
+        float *part_l = part_m + part_heads;
+        const dim3 grid(1u, 1u, static_cast<unsigned>(splits));
+        gqa_attention_batch_128_gqa16_kernel<4, false><<<grid, 128, 0, stream>>>(
+            q, cache_k, cache_v, nullptr, nullptr, out, pos, 16, 1, 0, scale, splits,
+            part_o, part_m, part_l, 0, pos_dev);
+        BATCH_OPS_CUDA_CHECK(cudaGetLastError(), "gqa_decode_mma_tp", device_id, 0);
+        gqa_decode_mma_tp_combine_kernel<<<16, 128, 0, stream>>>(part_o, part_m, part_l, out,
+                                                                 splits);
+        BATCH_OPS_CUDA_CHECK(cudaGetLastError(), "gqa_decode_mma_tp combine", device_id, 0);
     }
 
     void gqa_attention_batch_int8_on_device(const float *q, const int8_t *cache_k,

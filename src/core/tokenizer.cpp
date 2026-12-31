@@ -161,7 +161,7 @@ namespace lajilao
 
         // Alternative 1: P? U* V+ contraction?
         bool match_alt1(const std::vector<uint32_t> &cps, const std::vector<uint8_t> &masks,
-                        size_t pos, size_t end, size_t &out_len)
+                        size_t pos, size_t end, size_t &out_len, bool tekken)
         {
             auto try_start = [&](size_t start) -> bool
             {
@@ -177,7 +177,8 @@ namespace lajilao
                         size_t v_end = j;
                         while (v_end < end && is_lower_class(masks[v_end]))
                             ++v_end;
-                        const size_t c_len = match_contraction(cps, v_end, end);
+                        const size_t c_len =
+                            tekken ? 0 : match_contraction(cps, v_end, end);
                         const size_t final_end = v_end + c_len;
                         out_len = final_end - pos;
                         return true;
@@ -198,7 +199,7 @@ namespace lajilao
 
         // Alternative 2: P? U+ V* contraction?
         bool match_alt2(const std::vector<uint32_t> &cps, const std::vector<uint8_t> &masks,
-                        size_t pos, size_t end, size_t &out_len)
+                        size_t pos, size_t end, size_t &out_len, bool tekken)
         {
             auto try_start = [&](size_t start) -> bool
             {
@@ -210,7 +211,7 @@ namespace lajilao
                 size_t v_end = u_end;
                 while (v_end < end && is_lower_class(masks[v_end]))
                     ++v_end;
-                const size_t c_len = match_contraction(cps, v_end, end);
+                const size_t c_len = tekken ? 0 : match_contraction(cps, v_end, end);
                 const size_t final_end = v_end + c_len;
                 out_len = final_end - pos;
                 return true;
@@ -224,23 +225,25 @@ namespace lajilao
             return try_start(pos);
         }
 
-        // Matches the model's Split regex (Llama-3/o200k style) over codepoints.
+        // Matches the model's Split regex: o200k/llama3 style by default, or
+        // Tekken style (single-digit \p{N}, no contraction suffix) when enabled.
         size_t match_piece(const std::vector<uint32_t> &cps, const std::vector<uint8_t> &masks,
-                           size_t pos, size_t end)
+                           size_t pos, size_t end, bool tekken)
         {
             size_t len = 0;
             // 1) P? U* V+ contraction?
-            if (match_alt1(cps, masks, pos, end, len))
+            if (match_alt1(cps, masks, pos, end, len, tekken))
                 return len;
             // 2) P? U+ V* contraction?
-            if (match_alt2(cps, masks, pos, end, len))
+            if (match_alt2(cps, masks, pos, end, len, tekken))
                 return len;
-            // 3) \p{N}{1,3}
+            // 3) \p{N}{1,3} (o200k) or \p{N} (tekken)
             if (is_number(masks[pos]))
             {
                 size_t n = 1;
-                while (n < 3 && pos + n < end && is_number(masks[pos + n]))
-                    ++n;
+                if (!tekken)
+                    while (n < 3 && pos + n < end && is_number(masks[pos + n]))
+                        ++n;
                 return n;
             }
             // 4) ' ?[^\s\p{L}\p{N}]+[\r\n/]*'
@@ -479,6 +482,7 @@ namespace lajilao
         std::vector<uint8_t> is_special;
         VocabTable vocab;
         MergeTable merge_map;
+        bool tekken_pre = false;
         std::vector<std::pair<std::string, int32_t>> special_list; // sorted by length desc
         std::array<uint32_t, 256> byte_to_cp{};
         std::array<std::string, 256> byte_token;
@@ -739,7 +743,7 @@ namespace lajilao
             while (pos < scratch.cps.size())
             {
                 const size_t piece_len =
-                    match_piece(scratch.cps, scratch.masks, pos, scratch.cps.size());
+                    match_piece(scratch.cps, scratch.masks, pos, scratch.cps.size(), tekken_pre);
                 const size_t byte_begin = scratch.offsets[pos];
                 const size_t byte_end = scratch.offsets[pos + piece_len];
                 encode_piece(data + byte_begin, byte_end - byte_begin, scratch, out);
@@ -771,6 +775,8 @@ namespace lajilao
                 throw std::runtime_error("unsupported tokenizer.ggml.model '" + got +
                                          "', expected 'gpt2'");
             }
+            const auto pre_opt = index.text("tokenizer.ggml.pre");
+            tekken_pre = pre_opt && (*pre_opt == "tekken" || *pre_opt == "pixtral");
             const gguf::Value *tokens_v = index.attribute("tokenizer.ggml.tokens");
             if (!tokens_v || tokens_v->kind != gguf::Kind::List ||
                 tokens_v->item_kind != gguf::Kind::Text)

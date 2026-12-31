@@ -56,6 +56,8 @@ namespace
             return env_value("LAJILAO_QWEN4_MODEL");
         if (backend == "glimmer")
             return env_value("LAJILAO_GLIMMER_MODEL");
+        if (backend == "cascade3")
+            return env_value("LAJILAO_CASCADE3_MODEL");
         return env_value("LAJILAO_MINICPM_O_MODEL");
     }
 
@@ -67,11 +69,11 @@ namespace
     {
         std::cerr << "Usage: " << argv0
                   << " [--host 127.0.0.1] [--port 8080]\n"
-                     "       [--backend qwen4|glimmer|minicpm_o] [--model <model.gguf>] [--ple <ple.gguf>]\n"
+                     "       [--backend qwen4|glimmer|minicpm_o|cascade3] [--model <model.gguf>] [--ple <ple.gguf>]\n"
                      "       [--audio <audio.gguf>] [--tts <tts.gguf>] [--tts-projector <proj.gguf>]\n"
                      "       [--token2wav <token2wav-gguf-dir>]\n"
                      "       [--models <models.json>] [--default-model <name>]\n"
-                     "       [--chat-template-codec auto|qwen4|glimmer]\n"
+                     "       [--chat-template-codec auto|qwen4|glimmer|cascade3]\n"
                      "       [--gpus 0,1] [--split N] [--context 4096]\n"
                      "       [--api-key <key> | --api-key-file <path>]\n"
                      "       [--dflash [draft.gguf] | --dflash-path <draft.gguf> | --no-dflash]\n"
@@ -196,7 +198,9 @@ namespace
                                     ? "LAJILAO_QWEN4_MODEL"
                                     : (fallback_backend == "glimmer"
                                            ? "LAJILAO_GLIMMER_MODEL"
-                                           : "LAJILAO_MINICPM_O_MODEL")));
+                                           : (fallback_backend == "cascade3"
+                                                  ? "LAJILAO_CASCADE3_MODEL"
+                                                  : "LAJILAO_MINICPM_O_MODEL"))));
             config = single_model_config(path, fallback_gpus, fallback_split, fallback_context,
                                          fallback_dflash, fallback_ple, fallback_backend,
                                          fallback_chat_template_codec, fallback_audio,
@@ -1436,6 +1440,15 @@ namespace
                     params.include_reasoning = strength > 0;
                     prompt_text = render_qwen4_chat_prompt(messages, strength, tools);
                 }
+                else if (codec == ChatTemplateCodec::Cascade3)
+                {
+                    const bool explicit_effort =
+                        body.contains("reasoning_effort") &&
+                        !body.at("reasoning_effort").is_null();
+                    const int strength = explicit_effort ? requested_strength : 256;
+                    params.include_reasoning = strength > 0;
+                    prompt_text = render_cascade3_chat_prompt(messages, strength, tools);
+                }
                 else
                 {
                     const int strength = requested_strength;
@@ -1794,8 +1807,10 @@ int main(int argc, char **argv)
                 throw std::runtime_error("unknown argument: " + arg);
             }
         }
-        if (backend != "qwen4" && backend != "glimmer" && backend != "minicpm_o")
-            throw std::runtime_error("--backend must be qwen4, glimmer or minicpm_o");
+        if (backend != "qwen4" && backend != "glimmer" && backend != "minicpm_o" &&
+            backend != "cascade3")
+            throw std::runtime_error(
+                "--backend must be qwen4, glimmer, minicpm_o or cascade3");
         if (port < 0 || port > 65535)
             throw std::runtime_error("--port must be in [0, 65535]");
         if (context <= 0)

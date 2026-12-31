@@ -39,6 +39,15 @@ namespace lajilao::server
             {"<|eot|>", "<|eot|>"},
         };
 
+        constexpr Feature kCascade3Features[] = {
+            {"<|im_start|>", "<|im_start|>"},
+            {"<|im_end|>", "<|im_end|>"},
+            {"<think>", "<think>"},
+            {"</think>", "</think>"},
+            {"<tools>", "<tools>"},
+            {"enable_thinking", "enable_thinking"},
+        };
+
         constexpr Feature kGlimmerSecondaryFeatures[] = {
             {"<|eom|>", "<|eom|>"},
             {"to=self", "to=self"},
@@ -107,6 +116,8 @@ namespace lajilao::server
             return "qwen4";
         case ChatTemplateCodec::Glimmer:
             return "glimmer";
+        case ChatTemplateCodec::Cascade3:
+            return "cascade3";
         }
         return "unknown";
     }
@@ -117,6 +128,8 @@ namespace lajilao::server
             return ChatTemplateCodec::Qwen4;
         if (value == "glimmer")
             return ChatTemplateCodec::Glimmer;
+        if (value == "cascade3")
+            return ChatTemplateCodec::Cascade3;
         return std::nullopt;
     }
 
@@ -131,6 +144,8 @@ namespace lajilao::server
             return ChatTemplateCodec::Qwen4;
         if (backend == "glimmer")
             return ChatTemplateCodec::Glimmer;
+        if (backend == "cascade3")
+            return ChatTemplateCodec::Cascade3;
         throw std::invalid_argument("unsupported backend for chat template codec: " +
                                     std::string(backend));
     }
@@ -159,6 +174,9 @@ namespace lajilao::server
         collect_features(source, kGlimmerProtocolFeatures,
                          sizeof(kGlimmerProtocolFeatures) / sizeof(kGlimmerProtocolFeatures[0]),
                          out.glimmer_features);
+        collect_features(source, kCascade3Features,
+                         sizeof(kCascade3Features) / sizeof(kCascade3Features[0]),
+                         out.cascade3_features);
         std::vector<std::string> glimmer_secondary;
         collect_features(source, kGlimmerSecondaryFeatures,
                          sizeof(kGlimmerSecondaryFeatures) /
@@ -185,6 +203,14 @@ namespace lajilao::server
             has_feature(out.glimmer_features, "<|eot|>");
         const bool glimmer = glimmer_protocol && glimmer_secondary.size() >= 2;
 
+        const bool cascade3 =
+            has_feature(out.cascade3_features, "<|im_start|>") &&
+            has_feature(out.cascade3_features, "<|im_end|>") &&
+            has_feature(out.cascade3_features, "<think>") &&
+            has_feature(out.cascade3_features, "</think>") &&
+            has_feature(out.cascade3_features, "<tools>") &&
+            has_feature(out.cascade3_features, "enable_thinking") && !qwen4;
+
         if (qwen4 && glimmer)
         {
             out.ambiguous = true;
@@ -196,6 +222,10 @@ namespace lajilao::server
         else if (glimmer)
         {
             out.codec = ChatTemplateCodec::Glimmer;
+        }
+        else if (cascade3)
+        {
+            out.codec = ChatTemplateCodec::Cascade3;
         }
         return out;
     }
@@ -279,7 +309,7 @@ namespace lajilao::server
         {
             throw std::invalid_argument(
                 "model '" + label +
-                "': chat_template_codec must be one of 'auto', 'qwen4' or 'glimmer'");
+                "': chat_template_codec must be one of 'auto', 'qwen4', 'glimmer' or 'cascade3'");
         }
         if (const auto forced = parse_chat_template_codec(explicit_codec))
         {
@@ -295,22 +325,21 @@ namespace lajilao::server
         {
             throw std::invalid_argument(
                 "model '" + label + "': no chat template found for '" + model_path +
-                "'; set chat_template_codec to 'qwen4' or 'glimmer' explicitly");
+                "'; set chat_template_codec to 'qwen4', 'glimmer' or 'cascade3' explicitly");
         }
         const ChatTemplateDetection detection = detect_chat_template(source->text);
         if (detection.ambiguous)
         {
             throw std::invalid_argument(
                 "model '" + label + "': ambiguous chat template in " + source->location +
-                " (matched both qwen4 and glimmer); set chat_template_codec to 'qwen4' or "
-                "'glimmer' explicitly");
+                " (matched multiple codecs); set chat_template_codec explicitly");
         }
         if (!detection.codec)
         {
             throw std::invalid_argument(
                 "model '" + label + "': unsupported chat template in " + source->location +
-                " (no supported codec matched); set chat_template_codec to 'qwen4' or "
-                "'glimmer' explicitly; Jinja templates are not interpreted at runtime");
+                " (no supported codec matched); set chat_template_codec explicitly; "
+                "Jinja templates are not interpreted at runtime");
         }
 
         ResolvedChatTemplate resolved;
@@ -319,7 +348,9 @@ namespace lajilao::server
         resolved.location = source->location;
         resolved.matched_features = *detection.codec == ChatTemplateCodec::Qwen4
                                         ? detection.qwen4_features
-                                        : detection.glimmer_features;
+                                        : (*detection.codec == ChatTemplateCodec::Cascade3
+                                               ? detection.cascade3_features
+                                               : detection.glimmer_features);
         return resolved;
     }
 

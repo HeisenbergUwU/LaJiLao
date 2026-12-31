@@ -1281,7 +1281,11 @@ namespace q4k_dp4a
             gemv_q4k_q8_1_kernel(const uint4 *__restrict__ weights,
                                  const int *__restrict__ xq,
                                  float *__restrict__ y,
-                                 int chunks, int N, int T)
+                                 int chunks, int N, int T,
+                                 int32_t *sflag = nullptr,
+                                 const int32_t *s_epoch_dev = nullptr,
+                                 int32_t s_epoch = 0,
+                                 int32_t *scounter = nullptr)
         {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
             constexpr int kWordsPerChunk = 72; // 8 Q8_1 blocks * 9 words (36 B)
@@ -1371,6 +1375,26 @@ namespace q4k_dp4a
                     y[static_cast<std::size_t>(j) * static_cast<std::size_t>(N) +
                       static_cast<std::size_t>(row)] = sum;
             }
+            if (sflag)
+            {
+                if (sb == 0 && valid)
+                    __threadfence_system();
+                __syncthreads();
+                if (threadIdx.x == 0)
+                {
+                    const int done = atomicAdd(scounter, 1) + 1;
+                    if (done == static_cast<int>(gridDim.x))
+                    {
+                        *scounter = 0;
+                        __threadfence_system();
+                        const int32_t e =
+                            s_epoch_dev
+                                ? *reinterpret_cast<const volatile int32_t *>(s_epoch_dev)
+                                : s_epoch;
+                        *reinterpret_cast<volatile int32_t *>(sflag) = e;
+                    }
+                }
+            }
 #else
             (void)weights;
             (void)xq;
@@ -1378,16 +1402,21 @@ namespace q4k_dp4a
             (void)chunks;
             (void)N;
             (void)T;
+            (void)sflag; (void)s_epoch_dev; (void)s_epoch; (void)scounter;
 #endif
         }
 
         template <int Tokens>
         void launch_gemv_kernel(const uint4 *weights, const int *xq, float *y,
-                                int chunks, int N, int T, cudaStream_t stream)
+                                int chunks, int N, int T, cudaStream_t stream,
+                                int32_t *sflag = nullptr,
+                                const int32_t *s_epoch_dev = nullptr,
+                                int32_t s_epoch = 0,
+                                int32_t *scounter = nullptr)
         {
             const unsigned grid = static_cast<unsigned>((N + 15) / 16);
             gemv_q4k_q8_1_kernel<Tokens><<<grid, 128, 0, stream>>>(
-                weights, xq, y, chunks, N, T);
+                weights, xq, y, chunks, N, T, sflag, s_epoch_dev, s_epoch, scounter);
         }
 
         struct GemvT1MultiArgs
@@ -1599,6 +1628,19 @@ namespace q4k_dp4a
             launch_gemv_kernel<16>(w, xq, y_f32, chunks, N, T, stream);
         Q4K_CUDA_CHECK(cudaGetLastError(), launch_op.c_str(), device_id,
                        std::max(weight_bytes, std::max(act_bytes, out_bytes)));
+    }
+
+    void gemv_q4k_q8_1_signal(const void *weights, const void *x_q8_1, float *y_f32,
+                              int K, int N, int device_id, cudaStream_t stream,
+                              int32_t *signal_flag, const int32_t *epoch_dev,
+                              int32_t epoch_scalar, int32_t *counter)
+    {
+        const int chunks = K / kQ4KBlockWeights;
+        DeviceGuard guard(device_id, "gemv_q4k_q8_1_signal", 0);
+        launch_gemv_kernel<1>(static_cast<const uint4 *>(weights),
+                              static_cast<const int *>(x_q8_1), y_f32, chunks, N, 1,
+                              stream, signal_flag, epoch_dev, epoch_scalar, counter);
+        Q4K_CUDA_CHECK(cudaGetLastError(), "gemv_q4k_q8_1_signal launch", device_id, 0);
     }
 
     void gemv_q4k_q8_1_multi_t1(const GemvT1Segment *segments, int num_segments,

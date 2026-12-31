@@ -30,17 +30,19 @@ namespace lajilao::server
 
         void validate_backend(const std::string &backend, const std::string &where)
         {
-            if (backend != "qwen4" && backend != "glimmer" && backend != "minicpm_o")
+            if (backend != "qwen4" && backend != "glimmer" && backend != "minicpm_o" &&
+                backend != "cascade3")
                 throw std::invalid_argument(
-                    where + ": backend must be 'qwen4', 'glimmer' or 'minicpm_o'");
+                    where + ": backend must be 'qwen4', 'glimmer', 'minicpm_o' or 'cascade3'");
         }
 
         void validate_chat_template_codec(const std::string &codec, const std::string &where)
         {
-            if (codec != "auto" && codec != "qwen4" && codec != "glimmer")
+            if (codec != "auto" && codec != "qwen4" && codec != "glimmer" &&
+                codec != "cascade3")
                 throw std::invalid_argument(
-                    where +
-                    ": chat_template_codec must be 'auto', 'qwen4' or 'glimmer'");
+                    where + ": chat_template_codec must be 'auto', 'qwen4', 'glimmer' or "
+                            "'cascade3'");
         }
 
         std::string optional_string(const nlohmann::ordered_json &entry, const std::string &name,

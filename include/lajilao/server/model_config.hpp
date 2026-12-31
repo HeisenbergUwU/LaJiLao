@@ -18,10 +18,10 @@ namespace lajilao::server
         std::string dflash;
         // Qwen4 PLE shard path (required when backend is "qwen4").
         std::string ple;
-        // "qwen4" (default), "glimmer" or "minicpm_o".
+        // "qwen4" (default), "glimmer", "minicpm_o" or "cascade3".
         std::string backend = "qwen4";
         // "auto" (detect from the model's chat template), or an explicit
-        // "qwen4" / "glimmer" codec override.
+        // "qwen4" / "glimmer" / "cascade3" codec override.
         std::string chat_template_codec = "auto";
         // Qwen4 speculative decode options: spec=-1 keeps backend default (7);
         // lookup=false disables suffix-lookup drafting.

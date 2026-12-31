@@ -454,7 +454,9 @@ namespace lajilao::models::qwen4::kernels
         // 128 threads/block = 16 rows/block, 8 lanes/row (like q4k_dp4a).
         __global__ void __launch_bounds__(128) gemv_q5k_q8_1_kernel(
             const uint4 *__restrict__ weights, const int *__restrict__ xq, float *__restrict__ y,
-            int chunks, int N)
+            int chunks, int N, int32_t *sflag = nullptr,
+            const int32_t *s_epoch_dev = nullptr, int32_t s_epoch = 0,
+            int32_t *scounter = nullptr)
         {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
             constexpr int kRowsPerBlock = 16;
@@ -539,8 +541,29 @@ namespace lajilao::models::qwen4::kernels
                 sum += __shfl_down_sync(kFullMask, sum, delta, 8);
             if (sb == 0 && valid)
                 y[row] = sum;
+            if (sflag)
+            {
+                if (sb == 0 && valid)
+                    __threadfence_system();
+                __syncthreads();
+                if (threadIdx.x == 0)
+                {
+                    const int done = atomicAdd(scounter, 1) + 1;
+                    if (done == static_cast<int>(gridDim.x))
+                    {
+                        *scounter = 0;
+                        __threadfence_system();
+                        const int32_t e =
+                            s_epoch_dev
+                                ? *reinterpret_cast<const volatile int32_t *>(s_epoch_dev)
+                                : s_epoch;
+                        *reinterpret_cast<volatile int32_t *>(sflag) = e;
+                    }
+                }
+            }
 #else
             (void)weights; (void)xq; (void)y; (void)chunks; (void)N;
+            (void)sflag; (void)s_epoch_dev; (void)s_epoch; (void)scounter;
 #endif
         }
 
@@ -905,6 +928,32 @@ namespace lajilao::models::qwen4::kernels
             gemv_q6_k(w, xq, y, K, N, device, stream);
         else
             throw std::invalid_argument("gemv_kquant: unsupported quant type");
+    }
+
+    void gemv_kquant_signal(int quant, const void *w, const Q81 *xq, float *y, int K,
+                            int N, int device, cudaStream_t stream, int32_t *signal_flag,
+                            const int32_t *epoch_dev, int32_t epoch_scalar,
+                            int32_t *counter)
+    {
+        if (quant == 12)
+        {
+            ::q4k_dp4a::gemv_q4k_q8_1_signal(w, xq, y, K, N, device, stream, signal_flag,
+                                             epoch_dev, epoch_scalar, counter);
+        }
+        else if (quant == 13)
+        {
+            if (K <= 0 || (K % 256) != 0 || N <= 0)
+                throw std::invalid_argument("gemv_q5_k_signal: invalid shape");
+            DeviceGuard guard(device, "gemv_q5_k_signal");
+            gemv_q5k_q8_1_kernel<<<(N + 15) / 16, 128, 0, stream>>>(
+                static_cast<const uint4 *>(w), reinterpret_cast<const int *>(xq), y, K / 256,
+                N, signal_flag, epoch_dev, epoch_scalar, counter);
+            QWEN4_CHECK(cudaGetLastError(), "gemv_q5_k_signal launch", device);
+        }
+        else
+        {
+            gemv_kquant(quant, w, xq, y, K, N, device, stream);
+        }
     }
 
     void gemv_f32(const float *w, const float *x, float *y, int K, int N, int device,

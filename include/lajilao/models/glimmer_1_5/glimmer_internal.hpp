@@ -364,6 +364,12 @@ namespace q4k_dp4a
     void gemv_q4k_q8_1(const void *weights, const void *x_q8_1, float *y_f32,
                        int K, int N, int T, int device_id,
                        cudaStream_t stream = nullptr);
+    // Same as gemv_q4k_q8_1 for T=1, with a grid-completion signal for
+    // cross-GPU tensor-parallel synchronization (last block raises flag).
+    void gemv_q4k_q8_1_signal(const void *weights, const void *x_q8_1, float *y_f32,
+                              int K, int N, int device_id, cudaStream_t stream,
+                              int32_t *signal_flag, const int32_t *epoch_dev,
+                              int32_t epoch_scalar, int32_t *counter);
 
     // 融合多段 Q4_K x Q8_1 GEMV（单 token）：共享同一份 Q8_1 激活，一次 launch
     // 完成多个输出投影（例如 TP 的 q/k/v/gate 或 ffn gate/up），减少小 kernel
@@ -670,6 +676,20 @@ namespace batch_ops
                                        int device_id, cudaStream_t stream = nullptr,
                                        float *split_workspace = nullptr,
                                        int cache_cap = 0);
+    // T=1 TP decode (n_head=16, n_kv=1, head_dim=128, half KV cache) using
+    // the tensor-core GQA kernel with arbitrary key splits; pos may be on device.
+    void gqa_attention_decode_mma_tp(const float *q, const void *cache_k,
+                                     const void *cache_v, const int32_t *pos_dev, int pos,
+                                     float *out, int splits, float scale,
+                                     float *workspace, int device_id,
+                                     cudaStream_t stream = nullptr);
+    // Same T=1 TP decode MMA attention, fused with output Q8_1 quantization
+    // (out_q8 receives 16*4 = 64 blocks of 36 bytes).
+    void gqa_attention_decode_mma_tp_q8(const float *q, const void *cache_k,
+                                        const void *cache_v, const int32_t *pos_dev,
+                                        int pos, void *out_q8, int splits, float scale,
+                                        float *workspace, int device_id,
+                                        cudaStream_t stream = nullptr);
 
     // INT8 KV cache attention variant (same semantics as above).
     void gqa_attention_batch_int8_on_device(const float *q, const int8_t *cache_k,

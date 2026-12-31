@@ -1392,6 +1392,111 @@ namespace lajilao::server
         return out;
     }
 
+    std::string render_cascade3_chat_prompt(const std::vector<ChatMessage> &messages,
+                                            int strength,
+                                            const std::vector<ToolDefinition> &tools)
+    {
+        if (messages.empty())
+            throw std::invalid_argument("messages must not be empty");
+        std::string out;
+        size_t first = 0;
+        bool has_system = messages[0].role == "system" || messages[0].role == "developer";
+        if (has_system)
+        {
+            out += "<|im_start|>system\n" + escape_special_text(messages[0].content);
+            first = 1;
+        }
+        else if (!tools.empty())
+        {
+            out += "<|im_start|>system\n";
+            has_system = true;
+        }
+        if (!tools.empty())
+        {
+            out += "\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>";
+            for (const auto &tool : tools)
+            {
+                nlohmann::json params = tool.parameters.is_object()
+                                            ? nlohmann::json::parse(tool.parameters.dump())
+                                            : nlohmann::json::object();
+                out += "\n<function>\n<name>" + escape_special_text(tool.name) +
+                       "</name>\n<description>" +
+                       escape_special_text(trim_ws(tool.description)) +
+                       "</description>\n<parameters>";
+                if (params.is_object() && params.contains("properties") &&
+                    params.at("properties").is_object())
+                {
+                    for (auto it = params.at("properties").begin();
+                         it != params.at("properties").end(); ++it)
+                    {
+                        const auto &pf = it.value();
+                        out += "\n<parameter>\n<name>" + escape_special_text(it.key()) +
+                               "</name>";
+                        if (pf.is_object() && pf.contains("type") && pf.at("type").is_string())
+                            out += "\n<type>" + escape_special_text(pf.at("type")) + "</type>";
+                        if (pf.is_object() && pf.contains("description") &&
+                            pf.at("description").is_string())
+                            out += "\n<description>" +
+                                   escape_special_text(trim_ws(pf.at("description"))) +
+                                   "</description>";
+                        if (pf.is_object() && pf.contains("enum"))
+                            out += "\n<enum>" + pf.at("enum").dump() + "</enum>";
+                        out += "\n</parameter>";
+                    }
+                }
+                out += "\n</parameters>\n</function>";
+            }
+            out += "\n</tools>\n\nIf you choose to call a function ONLY reply in the "
+                   "following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n"
+                   "<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n"
+                   "</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the "
+                   "specified format: an inner <function=...></function> block must be nested "
+                   "within <tool_call></tool_call> XML tags\n- Required parameters MUST be "
+                   "specified\n- You may provide optional reasoning for your function call in "
+                   "natural language BEFORE the function call, but NOT after\n- If there is no "
+                   "function call available, answer the question like normal with your current "
+                   "knowledge and do not tell the user about function calls\n</IMPORTANT>";
+        }
+        if (has_system)
+            out += "<|im_end|>\n";
+
+        const bool enable_thinking = strength > 0;
+        for (size_t i = first; i < messages.size(); ++i)
+        {
+            const auto &m = messages[i];
+            const std::string role = m.role == "developer" ? "system" : m.role;
+            if (role == "system" || role == "user")
+            {
+                out += "<|im_start|>" + role + "\n" + escape_special_text(m.content) +
+                       "<|im_end|>\n";
+            }
+            else if (role == "assistant")
+            {
+                std::string content = trim_ws(escape_special_text(m.content));
+                const std::string reasoning = trim_ws(escape_special_text(m.reasoning_content));
+                if (!reasoning.empty())
+                    content = "<think>" + reasoning + "</think>" + content;
+                else if (content.find("<think>") == std::string::npos &&
+                         content.find("</think>") == std::string::npos)
+                    content = "<think></think>" + content;
+                out += "<|im_start|>assistant\n" + content;
+                for (const auto &tc : m.tool_calls)
+                    out += "\n" + qwen4_render_tool_call(tc);
+                out += "<|im_end|>\n";
+            }
+            else if (role == "tool")
+            {
+                out += "<|im_start|>tool\n<tool_response>\n" + escape_special_text(m.content) +
+                       "\n</tool_response>\n<|im_end|>\n";
+            }
+            else
+                throw std::invalid_argument("Unexpected message role '" + m.role + "'.");
+        }
+        out += "<|im_start|>assistant\n";
+        out += enable_thinking ? "<think>" : "<think></think>";
+        return out;
+    }
+
     ChatOutput parse_qwen4_chat_output(const std::string &raw,
                                        const std::vector<ToolDefinition> &tools,
                                        bool thinking_on)

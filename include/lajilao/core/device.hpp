@@ -74,6 +74,7 @@ namespace lajilao
 
         void record(cudaStream_t stream) const { LAJILAO_CUDA_CHECK(cudaEventRecord(event_, stream)); }
         void wait(cudaStream_t stream) const { LAJILAO_CUDA_CHECK(cudaStreamWaitEvent(stream, event_, 0)); }
+        cudaEvent_t get() const noexcept { return event_; }
 
     private:
         int device_ = 0;

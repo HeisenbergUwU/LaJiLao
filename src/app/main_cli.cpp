@@ -18,7 +18,8 @@ namespace
         if (argc > 1)
         {
             const std::string a1 = argv[1];
-            if (a1 == "qwen4" || a1 == "glimmer" || a1 == "minicpm_o")
+            if (a1 == "qwen4" || a1 == "glimmer" || a1 == "minicpm_o" ||
+                a1 == "cascade3")
             {
                 backend = a1;
                 first_arg = 2;
@@ -27,7 +28,8 @@ namespace
             {
                 if (argc < 3)
                 {
-                    std::cerr << "error: --backend requires qwen4, glimmer or minicpm_o\n";
+                    std::cerr << "error: --backend requires qwen4, glimmer, minicpm_o or "
+                                 "cascade3\n";
                     return 2;
                 }
                 backend = argv[2];
@@ -43,8 +45,10 @@ namespace
             return run_glimmer_cli(static_cast<int>(forwarded.size()), forwarded.data());
         if (backend == "minicpm_o")
             return run_minicpm_o_cli(static_cast<int>(forwarded.size()), forwarded.data());
+        if (backend == "cascade3")
+            return run_cascade3_cli(static_cast<int>(forwarded.size()), forwarded.data());
         std::cerr << "error: unknown backend '" << backend
-                  << "' (expected qwen4, glimmer or minicpm_o)\n";
+                  << "' (expected qwen4, glimmer, minicpm_o or cascade3)\n";
         return 2;
     }
 } // namespace

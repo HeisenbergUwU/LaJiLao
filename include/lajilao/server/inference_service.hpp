@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lajilao/core/tokenizer.hpp"
+#include "lajilao/models/cascade3/cascade3.hpp"
 #include "lajilao/models/glimmer_1_5/glimmer.hpp"
 #include "lajilao/models/minicpm_o/minicpm_o_duplex.hpp"
 #include "lajilao/models/qwen4/qwen4.hpp"
@@ -133,6 +134,8 @@ namespace lajilao::server
         std::unique_ptr<models::glimmer_1_5::GlimmerModel> glimmer;
         std::unique_ptr<models::qwen4::Model> qwen4;
         std::unique_ptr<Tokenizer> qwen4_tokenizer;
+        std::unique_ptr<models::cascade3::Model> cascade3;
+        std::unique_ptr<Tokenizer> cascade3_tokenizer;
         std::unique_ptr<models::minicpm_o::DuplexSession> minicpm_o;
         // Session id whose reset() has already been applied to minicpm_o.
         std::string duplex_session_id;
