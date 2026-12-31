@@ -1,3 +1,4 @@
+#include <climits>
 #include "lajilao/server/inference_service.hpp"
 #include "lajilao/server/logo_assets.hpp"
 #include "lajilao/server/monitor.hpp"
@@ -114,7 +115,19 @@ namespace
         usage["prompt_tokens"] = prompt_tokens;
         usage["completion_tokens"] = completion_tokens;
         usage["total_tokens"] = prompt_tokens + static_cast<size_t>(completion_tokens);
-        usage["prompt_tokens_details"] = {{"cached_tokens", cached_tokens}};
+        const int cached = std::max(
+            0, std::min(cached_tokens,
+                        prompt_tokens > static_cast<size_t>(INT_MAX)
+                            ? INT_MAX
+                            : static_cast<int>(prompt_tokens)));
+        const double hit_rate =
+            prompt_tokens > 0 ? static_cast<double>(cached) /
+                                    static_cast<double>(prompt_tokens)
+                              : 0.0;
+        usage["prompt_tokens_details"] = {
+            {"cached_tokens", cached},
+            {"cache_hit_rate", hit_rate},
+        };
         return usage;
     }
 
