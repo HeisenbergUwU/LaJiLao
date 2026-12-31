@@ -38,6 +38,12 @@ int main()
             std::printf("FAIL: non-deterministic greedy output\n");
             return 1;
         }
+        const int reused = model.prepare_prefix(prompt);
+        if (reused != static_cast<int>(prompt.size()) || model.last_argmax() != a[0])
+        {
+            std::printf("FAIL: prefix cache reuse (%d/%zu)\n", reused, prompt.size());
+            return 1;
+        }
         std::printf("output tokens:");
         for (int32_t t : a)
             std::printf(" %d", t);

@@ -929,29 +929,40 @@ namespace lajilao::server
             else if (is_cascade3)
             {
                 auto &c3 = *model->cascade3;
-                c3.reset();
                 if (handle->cancelled())
                 {
                     finish_reason = "cancelled";
                 }
                 else
                 {
-                    handle->set_phase("prefill", prompt_tokens, completion_tokens, 0);
-                    const auto on_progress = [handle, prompt_tokens](int done, int)
+                    const int reused = c3.prepare_prefix(prompt);
+                    cached_tokens = reused;
+                    handle->set_phase("prefill", prompt_tokens, completion_tokens, reused);
+                    bool prefill_cancelled = false;
+                    if (reused < static_cast<int>(prompt.size()))
                     {
-                        if (handle->cancelled())
-                            throw PrefillCancelled{};
-                        handle->set_prefill_progress(done, prompt_tokens);
-                    };
-                    try
-                    {
-                        c3.prefill(prompt, true, on_progress);
+                        std::vector<int32_t> suffix(prompt.begin() + reused, prompt.end());
+                        const auto on_progress = [handle, reused, prompt_tokens](int done,
+                                                                                 int) {
+                            if (handle->cancelled())
+                                throw PrefillCancelled{};
+                            handle->set_prefill_progress(reused + done, prompt_tokens);
+                        };
+                        try
+                        {
+                            c3.prefill(suffix, true, on_progress);
+                        }
+                        catch (const PrefillCancelled &)
+                        {
+                            finish_reason = "cancelled";
+                            prefill_cancelled = true;
+                        }
                     }
-                    catch (const PrefillCancelled &)
+                    else
                     {
-                        finish_reason = "cancelled";
+                        handle->set_prefill_progress(prompt_tokens, prompt_tokens);
                     }
-                    if (finish_reason != "cancelled")
+                    if (!prefill_cancelled)
                     {
                         auto next_token = [&]() -> int32_t
                         {

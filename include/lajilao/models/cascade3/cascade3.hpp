@@ -39,6 +39,9 @@ namespace lajilao::models::cascade3
         int context() const;
 
         void reset();
+        // Restore the longest cached prompt prefix for `tokens` and return its
+        // length; the caller prefills only the remaining suffix.
+        int prepare_prefix(const std::vector<int32_t> &tokens);
         void prefill(const std::vector<int32_t> &tokens, bool want_last_logits = true,
                      const PrefillProgressCallback &on_progress = {});
         int32_t forward_token(int32_t token_id, bool compute_head = true);

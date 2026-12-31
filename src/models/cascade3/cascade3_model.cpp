@@ -499,6 +499,25 @@ namespace lajilao::models::cascade3
         float routed_scale = kRoutedScale;
         int prefill_chunk = kPrefillChunk;
 
+        struct PrefixSnapshot
+        {
+            int pos = -1;
+            uint64_t stamp = 0;
+            bool has_logits = false;
+            bool has_argmax = false;
+            int32_t last_argmax = 0;
+            std::array<std::unique_ptr<DeviceBuffer>, 2> mamba;
+            std::array<std::unique_ptr<DeviceBuffer>, 2> conv;
+            std::array<std::unique_ptr<DeviceBuffer>, 2> logits;
+        };
+        static constexpr int kPrefixSlots = 8;
+        std::array<PrefixSnapshot, kPrefixSlots> prefix_snapshots;
+        std::array<size_t, 2> prefix_state_bytes{0, 0};
+        std::array<size_t, 2> prefix_conv_bytes{0, 0};
+        std::array<size_t, 2> prefix_logits_bytes{0, 0};
+        std::vector<int32_t> cache_tokens;
+        uint64_t prefix_stamp = 0;
+
         std::vector<LayerWeights> layers;
         std::vector<LayerState> states;
         std::array<std::unique_ptr<DeviceWorkspace>, 2> ws;
@@ -1503,6 +1522,249 @@ namespace lajilao::models::cascade3
             fail("no workspace for device " + std::to_string(device));
         }
 
+        int prefix_dev_slot(int dev) const { return dev == opt.device0 ? 0 : 1; }
+        int prefix_slot_dev(int slot) const { return slot == 0 ? opt.device0 : opt.device1; }
+
+        template <typename Fn>
+        void for_each_mamba_state(Fn fn)
+        {
+            if (tp_mode)
+            {
+                for (int r = 0; r < 2; ++r)
+                    for (int l = 0; l < kLayers; ++l)
+                    {
+                        LayerState &st =
+                            tp_states[static_cast<size_t>(r)][static_cast<size_t>(l)];
+                        if (st.mamba_state.data())
+                            fn(st);
+                    }
+            }
+            else
+            {
+                for (int l = 0; l < kLayers; ++l)
+                    if (states[static_cast<size_t>(l)].mamba_state.data())
+                        fn(states[static_cast<size_t>(l)]);
+            }
+        }
+
+        void init_prefix_cache()
+        {
+            prefix_state_bytes = {0, 0};
+            prefix_conv_bytes = {0, 0};
+            prefix_logits_bytes = {0, 0};
+            for_each_mamba_state([&](LayerState &st) {
+                const int slot = prefix_dev_slot(st.device);
+                prefix_state_bytes[static_cast<size_t>(slot)] += st.mamba_state.bytes();
+                prefix_conv_bytes[static_cast<size_t>(slot)] += st.conv_hist.bytes();
+            });
+            for (int i = 0; i < 2; ++i)
+                if (ws[static_cast<size_t>(i)] && ws[static_cast<size_t>(i)]->logits.data())
+                {
+                    const int slot = prefix_dev_slot(ws[static_cast<size_t>(i)]->device);
+                    prefix_logits_bytes[static_cast<size_t>(slot)] =
+                        ws[static_cast<size_t>(i)]->logits.bytes();
+                }
+        }
+
+        void clear_prefix_snapshots()
+        {
+            for (auto &snap : prefix_snapshots)
+            {
+                snap.pos = -1;
+                snap.stamp = 0;
+                snap.has_logits = false;
+                snap.has_argmax = false;
+            }
+            cache_tokens.clear();
+        }
+
+        void ensure_prefix_snapshot_buffers(PrefixSnapshot &snap, bool want_logits)
+        {
+            for (int slot = 0; slot < 2; ++slot)
+            {
+                const size_t si = static_cast<size_t>(slot);
+                const int dev = prefix_slot_dev(slot);
+                if (prefix_state_bytes[si] > 0 && !snap.mamba[si])
+                    snap.mamba[si] = std::make_unique<DeviceBuffer>(dev, prefix_state_bytes[si]);
+                if (prefix_conv_bytes[si] > 0 && !snap.conv[si])
+                    snap.conv[si] = std::make_unique<DeviceBuffer>(dev, prefix_conv_bytes[si]);
+                if (want_logits && prefix_logits_bytes[si] > 0 && !snap.logits[si])
+                    snap.logits[si] = std::make_unique<DeviceBuffer>(dev, prefix_logits_bytes[si]);
+            }
+        }
+
+        void capture_prefix_snapshot(bool save_logits)
+        {
+            if (position <= 0)
+                return;
+            int idx = -1;
+            for (int i = 0; i < kPrefixSlots; ++i)
+                if (prefix_snapshots[static_cast<size_t>(i)].pos == position)
+                {
+                    idx = i;
+                    break;
+                }
+            if (idx < 0)
+            {
+                for (int i = 0; i < kPrefixSlots; ++i)
+                    if (prefix_snapshots[static_cast<size_t>(i)].pos < 0)
+                    {
+                        idx = i;
+                        break;
+                    }
+            }
+            if (idx < 0)
+            {
+                idx = 0;
+                for (int i = 1; i < kPrefixSlots; ++i)
+                    if (prefix_snapshots[static_cast<size_t>(i)].stamp <
+                        prefix_snapshots[static_cast<size_t>(idx)].stamp)
+                        idx = i;
+            }
+            PrefixSnapshot &snap = prefix_snapshots[static_cast<size_t>(idx)];
+            const bool save_argmax = save_logits && has_last_argmax;
+            ensure_prefix_snapshot_buffers(snap, save_argmax);
+            for (int slot = 0; slot < 2; ++slot)
+            {
+                const size_t si = static_cast<size_t>(slot);
+                if (prefix_state_bytes[si] == 0 && prefix_conv_bytes[si] == 0 &&
+                    !(save_argmax && snap.logits[si]))
+                    continue;
+                const int dev = prefix_slot_dev(slot);
+                Device(dev).set_current();
+                cudaStream_t stream = ws_for(dev).stream.get();
+                size_t off_state = 0;
+                size_t off_conv = 0;
+                for_each_mamba_state([&](LayerState &st) {
+                    if (prefix_dev_slot(st.device) != slot)
+                        return;
+                    LAJILAO_CUDA_CHECK(cudaMemcpyAsync(
+                        static_cast<uint8_t *>(snap.mamba[si]->data()) + off_state,
+                        st.mamba_state.data(), st.mamba_state.bytes(),
+                        cudaMemcpyDeviceToDevice, stream));
+                    LAJILAO_CUDA_CHECK(cudaMemcpyAsync(
+                        static_cast<uint8_t *>(snap.conv[si]->data()) + off_conv,
+                        st.conv_hist.data(), st.conv_hist.bytes(),
+                        cudaMemcpyDeviceToDevice, stream));
+                    off_state += st.mamba_state.bytes();
+                    off_conv += st.conv_hist.bytes();
+                });
+                if (save_argmax && snap.logits[si])
+                {
+                    DeviceWorkspace &w = ws_for(dev);
+                    LAJILAO_CUDA_CHECK(cudaMemcpyAsync(snap.logits[si]->data(),
+                                                       w.logits.data(), w.logits.bytes(),
+                                                       cudaMemcpyDeviceToDevice, stream));
+                }
+                LAJILAO_CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+            snap.pos = position;
+            snap.stamp = ++prefix_stamp;
+            snap.has_logits = save_argmax;
+            snap.has_argmax = save_argmax;
+            snap.last_argmax = save_argmax ? last_argmax : 0;
+        }
+
+        void restore_prefix_snapshot(PrefixSnapshot &snap)
+        {
+            for (int slot = 0; slot < 2; ++slot)
+            {
+                const size_t si = static_cast<size_t>(slot);
+                const int dev = prefix_slot_dev(slot);
+                Device(dev).set_current();
+                cudaStream_t stream = ws_for(dev).stream.get();
+                size_t off_state = 0;
+                size_t off_conv = 0;
+                for_each_mamba_state([&](LayerState &st) {
+                    if (prefix_dev_slot(st.device) != slot)
+                        return;
+                    LAJILAO_CUDA_CHECK(cudaMemcpyAsync(
+                        st.mamba_state.data(),
+                        static_cast<const uint8_t *>(snap.mamba[si]->data()) + off_state,
+                        st.mamba_state.bytes(), cudaMemcpyDeviceToDevice, stream));
+                    LAJILAO_CUDA_CHECK(cudaMemcpyAsync(
+                        st.conv_hist.data(),
+                        static_cast<const uint8_t *>(snap.conv[si]->data()) + off_conv,
+                        st.conv_hist.bytes(), cudaMemcpyDeviceToDevice, stream));
+                    off_state += st.mamba_state.bytes();
+                    off_conv += st.conv_hist.bytes();
+                });
+                if (snap.has_logits && snap.logits[si])
+                {
+                    DeviceWorkspace &w = ws_for(dev);
+                    LAJILAO_CUDA_CHECK(cudaMemcpyAsync(w.logits.data(),
+                                                       snap.logits[si]->data(),
+                                                       w.logits.bytes(),
+                                                       cudaMemcpyDeviceToDevice, stream));
+                }
+                LAJILAO_CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+            position = snap.pos;
+            has_last_argmax = snap.has_logits && snap.has_argmax;
+            if (has_last_argmax)
+                last_argmax = snap.last_argmax;
+            snap.stamp = ++prefix_stamp;
+        }
+
+        int prepare_prefix(const std::vector<int32_t> &tokens)
+        {
+            if (tokens.empty())
+            {
+                reset_state();
+                return 0;
+            }
+            if (static_cast<int>(cache_tokens.size()) != position)
+            {
+                cache_tokens.clear();
+                for (auto &snap : prefix_snapshots)
+                    snap.pos = -1;
+            }
+            size_t common = 0;
+            const size_t maxc = std::min(cache_tokens.size(), tokens.size());
+            while (common < maxc &&
+                   cache_tokens[common] == tokens[static_cast<size_t>(common)])
+                ++common;
+            const bool current_ok = position == static_cast<int>(cache_tokens.size()) &&
+                                    common == cache_tokens.size();
+            if (current_ok && common == tokens.size() && has_last_argmax)
+                return static_cast<int>(common);
+            int best = -1;
+            for (int i = 0; i < kPrefixSlots; ++i)
+            {
+                const PrefixSnapshot &snap = prefix_snapshots[static_cast<size_t>(i)];
+                if (snap.pos <= 0 || static_cast<size_t>(snap.pos) > common)
+                    continue;
+                if (static_cast<size_t>(snap.pos) == tokens.size() &&
+                    !(snap.has_logits && snap.has_argmax))
+                    continue;
+                if (best < 0 ||
+                    snap.pos > prefix_snapshots[static_cast<size_t>(best)].pos ||
+                    (snap.pos == prefix_snapshots[static_cast<size_t>(best)].pos &&
+                     snap.stamp > prefix_snapshots[static_cast<size_t>(best)].stamp))
+                    best = i;
+            }
+            if (current_ok && common < tokens.size() &&
+                (best < 0 || cache_tokens.size() >=
+                                 static_cast<size_t>(prefix_snapshots[static_cast<size_t>(best)].pos)))
+            {
+                has_last_argmax = false;
+                return static_cast<int>(cache_tokens.size());
+            }
+            if (best >= 0)
+            {
+                PrefixSnapshot &snap = prefix_snapshots[static_cast<size_t>(best)];
+                const int reused = snap.pos;
+                restore_prefix_snapshot(snap);
+                cache_tokens.resize(static_cast<size_t>(reused));
+                for (auto &other : prefix_snapshots)
+                    if (other.pos > reused)
+                        other.pos = -1;
+                return reused;
+            }
+            reset_state();
+            return 0;
+        }
+
         explicit Impl(const Options &options) : opt(options)
         {
             if (const char *e = std::getenv("LAJILAO_CASCADE3_PREFILL_CHUNK"))
@@ -1709,6 +1971,7 @@ namespace lajilao::models::cascade3
             if (opt.num_gpus == 2 && !tp_mode)
                 handoff = std::make_unique<Event>(layers[0].device);
 
+            init_prefix_cache();
             reset_state();
             if (!tp_mode && opt.num_gpus == 2 && peer_ok && split_layer > 0 &&
                 split_layer < kLayers && last_device != layers[0].device)
@@ -1823,6 +2086,7 @@ namespace lajilao::models::cascade3
                 position = 0;
                 tp_epoch = 0;
                 has_last_argmax = false;
+                clear_prefix_snapshots();
                 return;
             }
             for (int l = 0; l < kLayers; ++l)
@@ -1841,6 +2105,7 @@ namespace lajilao::models::cascade3
                     ws[i]->stream.synchronize();
             position = 0;
             has_last_argmax = false;
+            clear_prefix_snapshots();
         }
 
         void copy_hidden(int src_dev, int dst_dev)
@@ -2652,23 +2917,43 @@ namespace lajilao::models::cascade3
 
     void Model::reset() { impl_->reset_state(); }
 
+    int Model::prepare_prefix(const std::vector<int32_t> &tokens)
+    {
+        return impl_->prepare_prefix(tokens);
+    }
+
     void Model::prefill(const std::vector<int32_t> &tokens, bool want_last_logits,
                         const PrefillProgressCallback &on_progress)
     {
+        const int old_pos = impl_->position;
         if (impl_->tp_mode)
             impl_->prefill_tp(tokens, want_last_logits, on_progress);
         else
             impl_->prefill_batched(tokens, want_last_logits, on_progress);
+        if (static_cast<int>(impl_->cache_tokens.size()) == old_pos)
+            impl_->cache_tokens.insert(impl_->cache_tokens.end(), tokens.begin(), tokens.end());
+        else
+            impl_->cache_tokens.clear();
+        impl_->capture_prefix_snapshot(want_last_logits);
     }
 
     int32_t Model::forward_token(int32_t token_id, bool compute_head)
     {
-        return impl_->forward_token(token_id, compute_head);
+        const int32_t out = impl_->forward_token(token_id, compute_head);
+        if (static_cast<int>(impl_->cache_tokens.size()) == impl_->position - 1)
+            impl_->cache_tokens.push_back(token_id);
+        else
+            impl_->cache_tokens.clear();
+        return out;
     }
 
     int32_t Model::forward_embedding(const float *embedding, bool compute_head)
     {
-        return impl_->forward_embedding(embedding, compute_head);
+        const int32_t out = impl_->forward_embedding(embedding, compute_head);
+        impl_->cache_tokens.clear();
+        for (auto &snap : impl_->prefix_snapshots)
+            snap.pos = -1;
+        return out;
     }
 
     std::vector<int32_t> Model::generate(const std::vector<int32_t> &prompt, int max_new)
