@@ -2,7 +2,7 @@
 #pragma once
 
 #include "lajilao/models/qwen4/qwen4_internal.hpp"
-#include "lajilao/models/glimmer_1_5/glimmer_internal.hpp"
+#include "lajilao/kernels/qwen4/qwen4_kquant.hpp"
 
 #include <cmath>
 #include <cstdint>

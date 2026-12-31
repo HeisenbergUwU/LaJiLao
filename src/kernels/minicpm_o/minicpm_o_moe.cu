@@ -1,19 +1,18 @@
-// MiniCPM-o Q4_K expert-down kernel (Qwen4's kernel handles Q5_K/Q6_K only).
-// Reuses the sm_75 block-dot device helpers from Qwen4 without modifying them.
+// MiniCPM-o Q4_K expert-down kernel using shared sm_75 block-dot helpers.
 #include "lajilao/kernels/minicpm_o/minicpm_o_kernels.hpp"
 #include "minicpm_o_common.cuh"
-#include "../qwen4/qwen4_moe_device.cuh"
+#include "minicpm_o_moe_device.cuh"
 
 namespace lajilao::models::minicpm_o::kernels
 {
     namespace
     {
-        namespace qdev = ::lajilao::models::qwen4::kernels;
+        namespace qdev = ::lajilao::models::minicpm_o::kernels;
 
         // Q4_K down: grid.x = N/16 blocks, 128 threads; loops top_k=8 experts.
         template <bool Signal = false>
         __global__ void __launch_bounds__(128) moe_down_q4k_kernel(
-            const uint8_t *__restrict__ down_exps, const ::lajilao::models::qwen4::Q81Block *__restrict__ acts_q8,
+            const uint8_t *__restrict__ down_exps, const ::lajilao::models::minicpm_o::Q81Block *__restrict__ acts_q8,
             const int32_t *__restrict__ ids, const float *__restrict__ weights,
             const float *__restrict__ shared_out, const float *__restrict__ sg_out,
             float *__restrict__ y, int F, int N, int split_rank, int include_shared,
@@ -89,7 +88,7 @@ namespace lajilao::models::minicpm_o::kernels
         set_device(device);
         const int grid = (N + 15) / 16;
         moe_down_q4k_kernel<<<grid, 128, 0, stream>>>(
-            static_cast<const uint8_t *>(down_exps), static_cast<const ::lajilao::models::qwen4::Q81Block *>(acts_q8),
+            static_cast<const uint8_t *>(down_exps), static_cast<const ::lajilao::models::minicpm_o::Q81Block *>(acts_q8),
             ids, weights, shared_out, sg_out, y, F, N, split_rank, include_shared);
         check_launch(cudaGetLastError(), "moe_expert_down_q4k", device);
     }

@@ -19,6 +19,8 @@
 #include <utility>
 #include <vector>
 #include <cuda_runtime.h>
+namespace q4k_dp4a = ::lajilao::models::glimmer_1_5::kernels::q4k_dp4a;
+namespace q6k = ::lajilao::models::glimmer_1_5::kernels::q6k;
 
 
 

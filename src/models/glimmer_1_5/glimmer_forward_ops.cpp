@@ -3,6 +3,8 @@
 #include "lajilao/models/glimmer_1_5/glimmer_forward_ops.hpp"
 
 #include <cmath>
+namespace q4k_dp4a = ::lajilao::models::glimmer_1_5::kernels::q4k_dp4a;
+namespace q6k = ::lajilao::models::glimmer_1_5::kernels::q6k;
 
 namespace lajilao::models::glimmer_1_5::forward_ops
 {

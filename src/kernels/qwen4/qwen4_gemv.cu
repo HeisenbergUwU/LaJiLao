@@ -857,7 +857,7 @@ namespace lajilao::models::qwen4::kernels
     void gemv_q4_k(const void *w, const Q81 *xq, float *y, int K, int N, int device,
                    cudaStream_t stream)
     {
-        ::q4k_dp4a::gemv_q4k_q8_1(w, xq, y, K, N, 1, device, stream);
+        q4k_dp4a::gemv_q4k_q8_1(w, xq, y, K, N, 1, device, stream);
     }
 
     void gemv_q5_k(const void *w, const Q81 *xq, float *y, int K, int N, int device,
@@ -874,16 +874,16 @@ namespace lajilao::models::qwen4::kernels
     void gemv_q6_k(const void *w, const Q81 *xq, float *y, int K, int N, int device,
                    cudaStream_t stream)
     {
-        ::q6k::gemv_q6k_q8_1_rows_cuda(static_cast<const uint8_t *>(w),
-                                       reinterpret_cast<const ::q6k::Q8_1Block *>(xq), y, N, K,
+        q6k::gemv_q6k_q8_1_rows_cuda(static_cast<const uint8_t *>(w),
+                                       reinterpret_cast<const q6k::Q8_1Block *>(xq), y, N, K,
                                        1, device, stream);
     }
 
     void gemv_q6_k_rows(const void *w, const Q81 *xq, float *y, int K, int N, int rows,
                         int device, cudaStream_t stream)
     {
-        ::q6k::gemv_q6k_q8_1_rows_cuda(static_cast<const uint8_t *>(w),
-                                       reinterpret_cast<const ::q6k::Q8_1Block *>(xq), y, N, K,
+        q6k::gemv_q6k_q8_1_rows_cuda(static_cast<const uint8_t *>(w),
+                                       reinterpret_cast<const q6k::Q8_1Block *>(xq), y, N, K,
                                        rows, device, stream);
     }
 
@@ -937,7 +937,7 @@ namespace lajilao::models::qwen4::kernels
     {
         if (quant == 12)
         {
-            ::q4k_dp4a::gemv_q4k_q8_1_signal(w, xq, y, K, N, device, stream, signal_flag,
+            q4k_dp4a::gemv_q4k_q8_1_signal(w, xq, y, K, N, device, stream, signal_flag,
                                              epoch_dev, epoch_scalar, counter);
         }
         else if (quant == 13)

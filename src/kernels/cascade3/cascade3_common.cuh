@@ -2,7 +2,7 @@
 #pragma once
 
 #include "lajilao/core/device.hpp"
-#include "lajilao/models/qwen4/qwen4_internal.hpp"
+#include "lajilao/kernels/cascade3/cascade3_types.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -12,7 +12,7 @@
 
 namespace lajilao::models::cascade3::kernels
 {
-    using Q81 = ::lajilao::models::qwen4::Q81Block;
+    using Q81 = ::lajilao::models::cascade3::Q81Block;
 
     inline void check_launch(cudaError_t err, const char *op, int device)
     {

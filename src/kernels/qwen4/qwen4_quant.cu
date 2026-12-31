@@ -361,7 +361,7 @@ namespace lajilao::models::qwen4::kernels
     {
         if (n <= 0 || (n % 32) != 0)
             throw std::invalid_argument("quantize_q8_1: n must be a positive multiple of 32");
-        ::q4k_dp4a::quantize_f32_to_q8_1(x, out, n, device, stream);
+        q4k_dp4a::quantize_f32_to_q8_1(x, out, n, device, stream);
     }
 
     void repack_q8_0(const void *raw, int8_t *out_q, uint16_t *out_d, int K, int N, int device,

@@ -2,14 +2,8 @@
 // Equations follow Qwen3.5-MoE (HF transformers) with GGUF pre-processing:
 //   - RMSNorm weights already include the +1 shift; ssm_a is -exp(A_log)
 //   - GDN V heads are in tiled order (value head h uses k head h % 16)
-// Reused kernels come from lajilao_qwen4 (see ./reused symlink).
 #include "lajilao/models/minicpm_o/minicpm_o.hpp"
 #include "lajilao/kernels/minicpm_o/minicpm_o_kernels.hpp"
-#include "lajilao/kernels/qwen4/qwen4_gdn.hpp"
-#include "lajilao/kernels/qwen4/qwen4_linear.hpp"
-#include "lajilao/kernels/qwen4/qwen4_misc.hpp"
-#include "lajilao/kernels/qwen4/qwen4_moe.hpp"
-#include "lajilao/kernels/qwen4/qwen4_quant.hpp"
 #include "minicpm_o_host_dequant.hpp"
 #include "minicpm_o_tp.hpp"
 
@@ -32,8 +26,8 @@ namespace lajilao::models::minicpm_o
 {
     namespace
     {
-        namespace qk = ::lajilao::models::qwen4::kernels;
-        using Q81 = ::lajilao::models::qwen4::Q81Block;
+        namespace qk = ::lajilao::models::minicpm_o::kernels;
+        using Q81 = ::lajilao::models::minicpm_o::Q81Block;
 
         [[noreturn]] void fail(const std::string &msg)
         {

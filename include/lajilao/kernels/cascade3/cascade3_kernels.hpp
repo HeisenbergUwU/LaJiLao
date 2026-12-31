@@ -3,14 +3,14 @@
 // Nemotron-Labs Cascade-3 (nemotron_h_moe) sm_75 kernels.
 // Reused Qwen4 kernels (Q8_1 quantization, k-quant GEMV, argmax) are linked
 // from lajilao_qwen4; this header declares the Cascade-3-specific operators.
-#include "lajilao/models/qwen4/qwen4_internal.hpp"
+#include "lajilao/kernels/cascade3/cascade3_types.hpp"
 
 #include <cstdint>
 #include <cuda_runtime_api.h>
 
 namespace lajilao::models::cascade3
 {
-    using Q81 = ::lajilao::models::qwen4::Q81Block;
+    using Q81 = ::lajilao::models::cascade3::Q81Block;
 
     constexpr int kLayers = 52;
     constexpr int kHidden = 2688;
@@ -51,6 +51,25 @@ namespace lajilao::models::cascade3
 namespace lajilao::models::cascade3::kernels
 {
     using Q81 = ::lajilao::models::cascade3::Q81;
+
+    // Model-owned quantization / argmax / attention helpers.
+    void quantize_q8_1(const float *x, Q81 *out, int n, int device, cudaStream_t stream);
+    void argmax_f32(const float *x, int n, int32_t *out_idx, int device, cudaStream_t stream);
+    void gemv_kquant(int quant, const void *w, const Q81 *xq, float *y, int K, int N,
+                     int device, cudaStream_t stream);
+    void gemv_kquant_signal(int quant, const void *w, const Q81 *xq, float *y, int K,
+                            int N, int device, cudaStream_t stream, int32_t *signal_flag,
+                            const int32_t *epoch_dev, int32_t epoch_scalar,
+                            int32_t *counter);
+    void gqa_attention_batch_on_device(const float *q, const void *cache_k,
+                                       const void *cache_v, float *out, int pos0, int T,
+                                       int n_head, int n_kv, int head_dim, int sliding_window,
+                                       float scale, int device, cudaStream_t stream,
+                                       float *split_workspace, int cache_cap);
+    void gqa_attention_decode_mma_tp_q8(const float *q, const void *cache_k,
+                                        const void *cache_v, const int32_t *pos_dev, int pos,
+                                        void *out_q8, int splits, float scale, float *workspace,
+                                        int device, cudaStream_t stream);
 
     // Dense GEMV over GGUF Q5_0/Q8_0 raw blocks and Q4_K/Q5_K/Q6_K dispatch.
     void gemv_q5_0(const void *w, const Q81 *xq, float *y, int K, int N, int device,

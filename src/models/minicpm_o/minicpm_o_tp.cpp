@@ -4,11 +4,6 @@
 #include "minicpm_o_tp.hpp"
 
 #include "lajilao/kernels/minicpm_o/minicpm_o_kernels.hpp"
-#include "lajilao/kernels/qwen4/qwen4_gdn.hpp"
-#include "lajilao/kernels/qwen4/qwen4_linear.hpp"
-#include "lajilao/kernels/qwen4/qwen4_misc.hpp"
-#include "lajilao/kernels/qwen4/qwen4_moe.hpp"
-#include "lajilao/kernels/qwen4/qwen4_quant.hpp"
 #include "minicpm_o_host_dequant.hpp"
 
 #include "lajilao/core/device.hpp"
@@ -29,8 +24,8 @@ namespace lajilao::models::minicpm_o
 {
     namespace
     {
-        namespace qk = ::lajilao::models::qwen4::kernels;
-        using Q81 = ::lajilao::models::qwen4::Q81Block;
+        namespace qk = ::lajilao::models::minicpm_o::kernels;
+        using Q81 = ::lajilao::models::minicpm_o::Q81Block;
 
         constexpr int kHalfVocab = kVocab / 2; // 124084
         constexpr int kFlags = 2 * kLayers;    // one flag per half-layer allreduce

@@ -10,13 +10,9 @@
 #include "lajilao/models/cascade3/cascade3.hpp"
 
 #include "lajilao/kernels/cascade3/cascade3_kernels.hpp"
-#include "lajilao/kernels/qwen4/qwen4_linear.hpp"
-#include "lajilao/kernels/qwen4/qwen4_misc.hpp"
-#include "lajilao/kernels/qwen4/qwen4_quant.hpp"
 
 #include "lajilao/core/device.hpp"
 #include "lajilao/core/gguf.hpp"
-#include "lajilao/models/glimmer_1_5/glimmer_internal.hpp"
 #include "lajilao/core/mmap_file.hpp"
 #include "cascade3_host_dequant.hpp"
 
@@ -44,7 +40,7 @@ namespace lajilao::models::cascade3
 {
     namespace
     {
-        namespace qk = ::lajilao::models::qwen4::kernels;
+        namespace qk = ::lajilao::models::cascade3::kernels;
         using Q81 = ::lajilao::models::cascade3::Q81;
 
         [[noreturn]] void fail(const std::string &msg)
@@ -635,7 +631,7 @@ namespace lajilao::models::cascade3
                 kernels::attn_write_kv_batch_half(pw.kraw.as<float>(),
                                                   pw.vraw.as<float>(), st.k_cache.data(),
                                                   st.v_cache.data(), pos0, T, dev, s);
-                batch_ops::gqa_attention_batch_on_device(
+                qk::gqa_attention_batch_on_device(
                     pw.q.as<float>(), st.k_cache.data(), st.v_cache.data(),
                     pw.yraw.as<float>(), pos0, T, kAttnHeads, kAttnKvHeads, kAttnHeadDim, 0,
                     0.08838834764831845f, dev, s, nullptr, 0);
@@ -776,7 +772,7 @@ namespace lajilao::models::cascade3
                 kernels::attn_write_kv_half_tp(
                     w.kraw.as<float>(), w.vraw.as<float>(), st.k_cache.data(),
                     st.v_cache.data(), pdev, 0, kv_dim, dev, s);
-                batch_ops::gqa_attention_decode_mma_tp_q8(
+                qk::gqa_attention_decode_mma_tp_q8(
                     w.qbuf.as<float>(), st.k_cache.data(), st.v_cache.data(), pdev, 0,
                     w.q8_4096.data(), 64, 0.08838834764831845f,
                     w.attn_partial.as<float>(), dev, s);
@@ -972,7 +968,7 @@ namespace lajilao::models::cascade3
                         sts[r]->k_cache.data(), sts[r]->v_cache.data(), pos0, T, kv_dim,
                         devs[r], ss[r]);
                 for (int r = 0; r < 2; ++r)
-                    batch_ops::gqa_attention_batch_on_device(
+                    qk::gqa_attention_batch_on_device(
                         pws[r]->q.as<float>(), sts[r]->k_cache.data(),
                         sts[r]->v_cache.data(), pws[r]->yraw.as<float>(), pos0, T,
                         kAttnHeads / 2, 1, kAttnHeadDim, 0, 0.08838834764831845f, devs[r],

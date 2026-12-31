@@ -22,7 +22,6 @@
 #include <string>
 #include <vector>
 
-#include "lajilao/models/glimmer_1_5/glimmer_internal.hpp"
 
 namespace lajilao::models::qwen4
 {

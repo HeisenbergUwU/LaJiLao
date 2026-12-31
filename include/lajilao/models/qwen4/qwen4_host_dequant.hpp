@@ -7,6 +7,7 @@
 #include <cstring>
 
 namespace lajilao::models::qwen4::host_dequant
+
 {
     inline float half_to_float(uint16_t h)
     {

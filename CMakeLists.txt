@@ -96,6 +96,7 @@ lajilao_add_library(lajilao_glimmer
   src/kernels/glimmer_1_5/glimmer_gemm.cu
   src/kernels/glimmer_1_5/glimmer_attention.cu
   src/kernels/glimmer_1_5/glimmer_dflash.cu
+  src/kernels/glimmer_1_5/glimmer_kquant.cu
 )
 target_include_directories(lajilao_glimmer PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(lajilao_glimmer PUBLIC
@@ -124,12 +125,12 @@ lajilao_add_library(lajilao_qwen4
   src/kernels/qwen4/qwen4_qsa_indexer.cu
   src/kernels/qwen4/qwen4_misc.cu
   src/kernels/qwen4/qwen4_mtp.cu
+  src/kernels/qwen4/qwen4_kquant.cu
 )
 target_include_directories(lajilao_qwen4 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(lajilao_qwen4 PUBLIC
   lajilao_core
   lajilao_model
-  lajilao_glimmer
   CUDA::cudart
   Threads::Threads
 )
@@ -150,12 +151,17 @@ lajilao_add_library(lajilao_minicpm_o
   src/kernels/minicpm_o/minicpm_o_talker.cu
   src/kernels/minicpm_o/minicpm_o_audio.cu
   src/kernels/minicpm_o/minicpm_o_t2w.cu
+  src/kernels/minicpm_o/minicpm_o_kquant.cu
+  src/kernels/minicpm_o/minicpm_o_quant.cu
+  src/kernels/minicpm_o/minicpm_o_argmax.cu
+  src/kernels/minicpm_o/minicpm_o_gdn_ops.cu
+  src/kernels/minicpm_o/minicpm_o_moe_ops.cu
+  src/kernels/minicpm_o/minicpm_o_router.cu
 )
 target_include_directories(lajilao_minicpm_o PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(lajilao_minicpm_o PUBLIC
   lajilao_core
   lajilao_model
-  lajilao_qwen4
   CUDA::cudart
   CUDA::cublas
   Threads::Threads
@@ -172,12 +178,14 @@ lajilao_add_library(lajilao_cascade3
   src/kernels/cascade3/cascade3_prefill.cu
   src/kernels/cascade3/cascade3_packed.cu
   src/kernels/cascade3/cascade3_tp.cu
+  src/kernels/cascade3/cascade3_kquant.cu
+  src/kernels/cascade3/cascade3_ops.cu
+  src/kernels/cascade3/cascade3_gqa_attention.cu
 )
 target_include_directories(lajilao_cascade3 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(lajilao_cascade3 PUBLIC
   lajilao_core
   lajilao_model
-  lajilao_qwen4
   CUDA::cudart
   CUDA::cublas
 )
@@ -224,7 +232,7 @@ lajilao_add_program(lajilao
   src/app/minicpm_o_cli.cpp
   src/app/cascade3_cli.cpp
 )
-target_link_libraries(lajilao PRIVATE lajilao_qwen4 lajilao_minicpm_o lajilao_cascade3)
+target_link_libraries(lajilao PRIVATE lajilao_qwen4 lajilao_glimmer lajilao_minicpm_o lajilao_cascade3)
 
 lajilao_add_program(lajilao-cascade3
   src/app/cascade3_main.cpp

@@ -2,7 +2,6 @@
 // GEMV, expert MoE GEMV, and FP16 dequant for batched prefill.
 #include "cascade3_common.cuh"
 #include "lajilao/kernels/cascade3/cascade3_kernels.hpp"
-#include "lajilao/kernels/qwen4/qwen4_linear.hpp"
 
 namespace lajilao::models::cascade3::kernels
 {
@@ -695,11 +694,11 @@ namespace lajilao::models::cascade3::kernels
         else if (m.quant == 12 || m.quant == 13 || m.quant == 14)
         {
             if (signal_flag)
-                ::lajilao::models::qwen4::kernels::gemv_kquant_signal(
+                gemv_kquant_signal(
                     m.quant, m.raw, xq, y, m.K, m.N, device, stream, signal_flag,
                     epoch_dev, epoch_scalar, signal_counter);
             else
-                ::lajilao::models::qwen4::kernels::gemv_kquant(m.quant, m.raw, xq, y, m.K,
+                gemv_kquant(m.quant, m.raw, xq, y, m.K,
                                                                 m.N, device, stream);
         }
         else
