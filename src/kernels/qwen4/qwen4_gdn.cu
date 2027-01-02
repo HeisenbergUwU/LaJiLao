@@ -316,7 +316,8 @@ namespace lajilao::models::qwen4::kernels
 
         __global__ void gdn_conv_tp_batch_kernel(
             const float *__restrict__ qkvz, const float *__restrict__ conv_w,
-            float *__restrict__ hist, float *__restrict__ conv_out, int rank, int T)
+            float *__restrict__ hist, float *__restrict__ conv_out, float *__restrict__ qn,
+            float *__restrict__ kn, int rank, int T)
         {
             constexpr int kTile = 32;
             const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
@@ -356,14 +357,46 @@ namespace lajilao::models::qwen4::kernels
                               : qkvz[static_cast<size_t>(p2) * 6208 + c];
             }
             const int t1 = min(T, t0 + kTile);
-            for (int t = t0; t < t1; ++t)
+            const int tid = static_cast<int>(threadIdx.x);
+            const int lane = tid & 31;
+            const int warp = tid >> 5;
+            if (c < 2048)
             {
-                const float x = qkvz[static_cast<size_t>(t) * 6208 + c];
-                const float acc = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * x;
-                conv_out[static_cast<size_t>(t) * 4096 + c] = acc * sigmoidf_dev(acc);
-                h0 = h1;
-                h1 = h2;
-                h2 = x;
+                __shared__ float red[2][8];
+                const int rb = (warp >> 2) * 4;
+                for (int t = t0; t < t1; ++t)
+                {
+                    const float x = qkvz[static_cast<size_t>(t) * 6208 + c];
+                    const float acc = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * x;
+                    const float val = acc * sigmoidf_dev(acc);
+                    h0 = h1;
+                    h1 = h2;
+                    h2 = x;
+                    const float ss = warp_sum(val * val);
+                    if (lane == 0)
+                        red[t & 1][warp] = ss;
+                    __syncthreads();
+                    const float *r = &red[t & 1][0];
+                    const float sum = r[rb] + r[rb + 1] + r[rb + 2] + r[rb + 3];
+                    const float inv = rsqrtf(sum + 1e-6f);
+                    const float out = val * inv;
+                    if (c < 1024)
+                        qn[static_cast<size_t>(t) * 1024 + c] = out;
+                    else
+                        kn[static_cast<size_t>(t) * 1024 + (c - 1024)] = out;
+                }
+            }
+            else
+            {
+                for (int t = t0; t < t1; ++t)
+                {
+                    const float x = qkvz[static_cast<size_t>(t) * 6208 + c];
+                    const float acc = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * x;
+                    conv_out[static_cast<size_t>(t) * 4096 + c] = acc * sigmoidf_dev(acc);
+                    h0 = h1;
+                    h1 = h2;
+                    h2 = x;
+                }
             }
             if (t1 >= T)
             {
@@ -398,7 +431,7 @@ namespace lajilao::models::qwen4::kernels
             dst[tid] = v * inv;
         }
 
-        __global__ void __launch_bounds__(256) gdn_step_tp_batch_kernel(
+        __global__ void __launch_bounds__(256) gdn_step_tp_batchf2_kernel(
             const float *__restrict__ qn, const float *__restrict__ kn,
             const float *__restrict__ conv_out, const float *__restrict__ qkvz,
             const float *__restrict__ ssm_a, const float *__restrict__ dt_bias,
@@ -418,14 +451,16 @@ namespace lajilao::models::qwen4::kernels
             const int hg = h + rank * 8 + (h >= 8 ? 8 : 0);
             const int kh = h & 7;
             constexpr int kStepTile = 1024;
-            __shared__ float s_beta[kStepTile];
-            __shared__ float s_decay[kStepTile];
+            __shared__ __align__(8) float2 s_bd[kStepTile];
             float *st = state + static_cast<size_t>(h) * 128u * 128u +
                         static_cast<size_t>(col) * 128u;
             float s[8];
-#pragma unroll
-            for (int r = 0; r < 8; ++r)
-                s[r] = st[r * 16 + lane_in_col];
+            {
+                const float4 v0 = *reinterpret_cast<const float4 *>(st + lane_in_col * 4);
+                const float4 v1 = *reinterpret_cast<const float4 *>(st + 64 + lane_in_col * 4);
+                s[0] = v0.x; s[1] = v0.y; s[2] = v0.z; s[3] = v0.w;
+                s[4] = v1.x; s[5] = v1.y; s[6] = v1.z; s[7] = v1.w;
+            }
             for (int t0 = 0; t0 < T; t0 += kStepTile)
             {
                 const int tcnt = min(kStepTile, T - t0);
@@ -437,25 +472,34 @@ namespace lajilao::models::qwen4::kernels
                     const float alpha = qkvz[static_cast<size_t>(gt) * 6208 + 6176 + hg];
                     const float av = alpha + dt_bias[hg];
                     const float sp = (av > 20.0f) ? av : log1pf(expf(av));
-                    s_beta[t] = beta;
-                    s_decay[t] = expf(ssm_a[hg] * sp);
+                    s_bd[t] = make_float2(beta, expf(ssm_a[hg] * sp));
                 }
                 __syncthreads();
-#pragma unroll 2
+#pragma unroll 4
                 for (int t = 0; t < tcnt; ++t)
                 {
                     const int gt = t0 + t;
-                    const float beta = s_beta[t];
-                    const float decay = s_decay[t];
+                    const float2 bd = s_bd[t];
+                    const float beta = bd.x;
+                    const float decay = bd.y;
                     const float *qrow = qn + static_cast<size_t>(gt) * 1024 + kh * 128;
                     const float *krow = kn + static_cast<size_t>(gt) * 1024 + kh * 128;
+                    float kk[8], qq[8];
+                    {
+                        const int i0 = lane_in_col * 4;
+                        const float4 k0 = *reinterpret_cast<const float4 *>(krow + i0);
+                        const float4 k1 = *reinterpret_cast<const float4 *>(krow + 64 + i0);
+                        const float4 q0 = *reinterpret_cast<const float4 *>(qrow + i0);
+                        const float4 q1 = *reinterpret_cast<const float4 *>(qrow + 64 + i0);
+                        kk[0] = k0.x; kk[1] = k0.y; kk[2] = k0.z; kk[3] = k0.w;
+                        kk[4] = k1.x; kk[5] = k1.y; kk[6] = k1.z; kk[7] = k1.w;
+                        qq[0] = q0.x; qq[1] = q0.y; qq[2] = q0.z; qq[3] = q0.w;
+                        qq[4] = q1.x; qq[5] = q1.y; qq[6] = q1.z; qq[7] = q1.w;
+                    }
                     float kv = 0.0f;
 #pragma unroll
                     for (int r = 0; r < 8; ++r)
-                    {
-                        const int i = r * 16 + lane_in_col;
-                        kv = fmaf(s[r], krow[i], kv);
-                    }
+                        kv = fmaf(s[r], kk[r], kv);
 #pragma unroll
                     for (int off = 8; off > 0; off >>= 1)
                         kv += __shfl_xor_sync(0xffffffffu, kv, off, 16);
@@ -466,9 +510,8 @@ namespace lajilao::models::qwen4::kernels
 #pragma unroll
                     for (int r = 0; r < 8; ++r)
                     {
-                        const int i = r * 16 + lane_in_col;
-                        s[r] = decay * s[r] + krow[i] * delta;
-                        attn = fmaf(s[r], qrow[i], attn);
+                        s[r] = decay * s[r] + kk[r] * delta;
+                        attn = fmaf(s[r], qq[r], attn);
                     }
 #pragma unroll
                     for (int off = 8; off > 0; off >>= 1)
@@ -479,9 +522,10 @@ namespace lajilao::models::qwen4::kernels
                 }
                 __syncthreads();
             }
-#pragma unroll
-            for (int r = 0; r < 8; ++r)
-                st[r * 16 + lane_in_col] = s[r];
+            *reinterpret_cast<float4 *>(st + lane_in_col * 4) =
+                make_float4(s[0], s[1], s[2], s[3]);
+            *reinterpret_cast<float4 *>(st + 64 + lane_in_col * 4) =
+                make_float4(s[4], s[5], s[6], s[7]);
 #else
             (void)qn; (void)kn; (void)conv_out; (void)qkvz; (void)ssm_a; (void)dt_bias;
             (void)state; (void)out_o; (void)rank; (void)T;
@@ -500,28 +544,18 @@ namespace lajilao::models::qwen4::kernels
             const int tid = static_cast<int>(threadIdx.x);
             const int lane = tid & 31;
             const int warp = tid >> 5;
-            __shared__ float buf[128];
             __shared__ float red[4];
             float v = o[static_cast<size_t>(t) * 2048 + h * 128 + tid];
             float ss = warp_sum(v * v);
             if (lane == 0)
                 red[warp] = ss;
             __syncthreads();
-            __shared__ float inv;
-            if (tid == 0)
-            {
-                float sum = 0.0f;
-                for (int i = 0; i < 4; ++i)
-                    sum += red[i];
-                inv = rsqrtf(sum / 128.0f + 1e-6f);
-            }
-            __syncthreads();
+            const float sum = red[0] + red[1] + red[2] + red[3];
+            const float inv = rsqrtf(sum / 128.0f + 1e-6f);
             const float z = qkvz[static_cast<size_t>(t) * 6208 + 4096 + h * 128 + tid];
             v = v * inv * ssm_norm[tid] * sigmoidf_dev(z);
-            buf[tid] = v;
-            __syncthreads();
             write_split_block_from_warp(
-                buf[warp * 32 + lane], lane,
+                v, lane,
                 out_q + static_cast<size_t>(t) * 2048 + h * 128 + warp * 32,
                 out_d + static_cast<size_t>(t) * 64 + h * 4 + warp);
         }
@@ -596,10 +630,8 @@ namespace lajilao::models::qwen4::kernels
         DeviceGuard guard(device, "gdn_conv_tp_batch");
         const dim3 gconv_grid(16, static_cast<unsigned>((T + 31) / 32));
         gdn_conv_tp_batch_kernel<<<gconv_grid, 256, 0, stream>>>(qkvz, conv_w, hist, conv_out,
-                                                                  rank, T);
+                                                                  qn, kn, rank, T);
         QWEN4_CHECK(cudaGetLastError(), "gdn_conv_tp_batch launch", device);
-        gdn_prepare_tp_batch_kernel<<<dim3(8, T, 2), 128, 0, stream>>>(conv_out, qn, kn, T);
-        QWEN4_CHECK(cudaGetLastError(), "gdn_prepare_tp_batch launch", device);
     }
 
     void gdn_step_tp_batch(const float *qn, const float *kn, const float *conv_out,
@@ -608,7 +640,7 @@ namespace lajilao::models::qwen4::kernels
                            cudaStream_t stream)
     {
         DeviceGuard guard(device, "gdn_step_tp_batch");
-        gdn_step_tp_batch_kernel<<<dim3(16, 8), 256, 0, stream>>>(
+        gdn_step_tp_batchf2_kernel<<<dim3(16, 8), 256, 0, stream>>>(
             qn, kn, conv_out, qkvz, ssm_a, dt_bias, state, out_o, rank, T);
         QWEN4_CHECK(cudaGetLastError(), "gdn_step_tp_batch launch", device);
     }

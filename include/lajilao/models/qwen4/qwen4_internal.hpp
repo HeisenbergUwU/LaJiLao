@@ -132,6 +132,8 @@ namespace lajilao::models::qwen4
         const float *attn_k_norm = nullptr; // F32 [256]
         const uint16_t *indexer_q_proj = nullptr; // BF16 [2048,512]
         const uint16_t *indexer_k_proj = nullptr; // BF16 [2048,128]
+        Q8Packed indexer_q_p; // prefill Q8_0 + TC copy of indexer_q_proj
+        Q8Packed indexer_k_p; // prefill Q8_0 + TC copy of indexer_k_proj
         const float *indexer_q_norm = nullptr;    // F32 [128]
         const float *indexer_k_norm = nullptr;    // F32 [128]
 

@@ -74,6 +74,21 @@ ctest --test-dir build --output-on-failure
 
 </details>
 
+## 性能（实测）
+
+2 × RTX 2080 Ti 22G（`sm_75`，280W），Qwen4-35B-A3B `UD-Q4_K_XL`，默认 2 卡 TP：
+
+| 指标 | 实测 |
+|---|---:|
+| `llama-benchy --pp 10000` e2e TTFT | **1451.73 ± 2.83 ms** |
+| `llama-benchy --tg 1000` decode | **208.02 ± 0.25 tok/s** |
+| 固定 10k prompt prefill | **1.491–1.492 s（约 6702–6708 tok/s）** |
+| 3000-token prompt prefill | **0.447 s（约 6710 tok/s）** |
+| 3000 prompt + 64 greedy decode | **0.301 s（约 209 tok/s）** |
+| 常驻服务显存 | **≤ 21062 MiB/卡** |
+
+> 数值为当前构建的同机实测；GPU 温度、随机 prompt slice 与采样配置会造成波动。
+
 ## 演示
 
 ![Lajilao Qwen4 本地对话演示](docs/demo.gif)

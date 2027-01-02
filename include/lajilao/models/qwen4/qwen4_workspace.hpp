@@ -204,10 +204,9 @@ namespace lajilao::models::qwen4
                 alloc(static_cast<size_t>(PB) * kTopK * (kExpertFfn / 2 / 32) *
                       sizeof(Q81Block)));
             expert_offsets = static_cast<int32_t *>(alloc(257 * sizeof(int32_t)));
+            tile_offsets = static_cast<int32_t *>(alloc(257 * sizeof(int32_t)));
             expert_src = static_cast<int32_t *>(alloc(static_cast<size_t>(PB) * kTopK *
                                                       sizeof(int32_t)));
-            slot_dest = static_cast<int32_t *>(alloc(static_cast<size_t>(PB) * kTopK *
-                                                     sizeof(int32_t)));
             pair_out = static_cast<float *>(alloc(static_cast<size_t>(PB) * kTopK * kHidden *
                                                   sizeof(float)));
             conv_out = static_cast<float *>(alloc(static_cast<size_t>(PB) * 4096 *
@@ -233,11 +232,6 @@ namespace lajilao::models::qwen4
             hc_act_q = static_cast<int8_t *>(alloc(static_cast<size_t>(PB) * kHcRank));
             hc_act_d = static_cast<uint16_t *>(alloc(static_cast<size_t>(PB) * (kHcRank / 32) *
                                                      sizeof(uint16_t)));
-            act_stats = static_cast<int32_t *>(
-                alloc(static_cast<size_t>(PB) * kTopK * (kExpertFfn / 2 / 32) * 3 *
-                      sizeof(int32_t)));
-            gate_tmp = static_cast<float *>(
-                alloc(static_cast<size_t>(PB) * kTopK * (kExpertFfn / 2) * sizeof(float)));
             hc_inv = static_cast<float *>(alloc(static_cast<size_t>(PB) * kHc * sizeof(float)));
             verify_attn_part = static_cast<float *>(alloc(
                 static_cast<size_t>(16) * 64u * 8u * 258u * sizeof(float)));
@@ -275,7 +269,8 @@ namespace lajilao::models::qwen4
         int8_t *norm_q = nullptr;
         uint16_t *norm_d = nullptr;
         Q81Block *moe_act_q8 = nullptr;
-        int32_t *expert_offsets = nullptr, *expert_src = nullptr, *slot_dest = nullptr;
+        int32_t *expert_offsets = nullptr, *expert_src = nullptr;
+        int32_t *tile_offsets = nullptr;
         float *pair_out = nullptr;
         float *conv_out = nullptr, *qn = nullptr, *kn = nullptr, *tmp_o = nullptr;
         float *idx_k_raw = nullptr, *idx_q_raw = nullptr, *idx_q = nullptr, *idx_scores = nullptr;
@@ -284,8 +279,6 @@ namespace lajilao::models::qwen4
               *ple_buf = nullptr;
         int8_t *hc_act_q = nullptr;
         uint16_t *hc_act_d = nullptr;
-        int32_t *act_stats = nullptr;
-        float *gate_tmp = nullptr;
         float *hc_inv = nullptr;
         float *verify_attn_part = nullptr;
         float *input_h[2] = {nullptr, nullptr};

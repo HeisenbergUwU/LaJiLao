@@ -343,6 +343,8 @@ namespace lajilao::models::qwen4
         std::vector<std::unique_ptr<DeviceBuffer>> tp_q4_slabs;
         std::vector<std::unique_ptr<DeviceBuffer>> ple_q4_slabs;
         std::vector<std::unique_ptr<DeviceBuffer>> ple_q8_slabs;
+        std::vector<std::unique_ptr<DeviceBuffer>> ple_tc_slabs;
+        std::vector<std::unique_ptr<DeviceBuffer>> tp_aux_slabs;
         std::vector<std::unique_ptr<LayerState>> tp_states;
         std::array<std::unique_ptr<DeviceBuffer>, 2> tp_head_raw_slabs;
         std::array<std::unique_ptr<DeviceBuffer>, 2> tp_head_pack_slabs;
@@ -1068,13 +1070,88 @@ namespace lajilao::models::qwen4
                 {lw.ple_key, kPleDim, kHcDim, &lw.ple_key_q},
                 {lw.ple_value, kPleDim, kHidden, &lw.ple_value_q},
             };
-            size_t total = 0;
-            size_t off[2] = {0, 0};
+            size_t q8_total = 0, tc_total = 0, q4_total = 0;
+            size_t q_off[2]{}, d_off[2]{}, tc_off[2]{}, q4_off[2]{};
             for (int i = 0; i < 2; ++i)
             {
+                const int K = mats[i].K;
+                const int N = mats[i].N;
+                q8_total = (q8_total + 255u) & ~static_cast<size_t>(255u);
+                q_off[i] = q8_total;
+                q8_total += static_cast<size_t>(N) * K;
+                q8_total = (q8_total + 255u) & ~static_cast<size_t>(255u);
+                d_off[i] = q8_total;
+                q8_total += static_cast<size_t>(N) * (K / 32) * 2u;
+                const int rt_count = (N + 15) / 16;
+                tc_total = (tc_total + 255u) & ~static_cast<size_t>(255u);
+                tc_off[i] = tc_total;
+                tc_total += static_cast<size_t>(rt_count) * (K / 32) * 544u;
+                q4_total = (q4_total + 255u) & ~static_cast<size_t>(255u);
+                q4_off[i] = q4_total;
+                q4_total += static_cast<size_t>(N) * (K / 256) * 144u;
+            }
+            auto q8slab = std::make_unique<DeviceBuffer>(dev, q8_total + 256u);
+            auto tcslab = std::make_unique<DeviceBuffer>(dev, tc_total + 256u);
+            auto q4slab = std::make_unique<DeviceBuffer>(dev, q4_total + 256u);
+            uint8_t *q8base = static_cast<uint8_t *>(q8slab->data());
+            uint8_t *tcbase = static_cast<uint8_t *>(tcslab->data());
+            uint8_t *q4base = static_cast<uint8_t *>(q4slab->data());
+            Device(dev).set_current();
+            for (int i = 0; i < 2; ++i)
+            {
+                const int K = mats[i].K;
+                const int N = mats[i].N;
+                int8_t *q8 = reinterpret_cast<int8_t *>(q8base + q_off[i]);
+                uint16_t *d8 = reinterpret_cast<uint16_t *>(q8base + d_off[i]);
+                uint8_t *tc = tcbase + tc_off[i];
+                uint8_t *q4 = q4base + q4_off[i];
+                kernels::quantize_bf16_q8_0_packed(mats[i].src, q8, d8, K, N, dev, nullptr);
+                kernels::repack_q8_0_tc_layout(q8, d8, tc, K, N, dev, nullptr);
+                kernels::quantize_q8_to_q4k(q8, d8, q4, K, N, dev, nullptr);
+                mats[i].dst->q = q8;
+                mats[i].dst->d = d8;
+                mats[i].dst->tc = tc;
+                mats[i].dst->q4 = q4;
+                mats[i].dst->K = K;
+                mats[i].dst->N = N;
+            }
+            QWEN4_MODEL_CHECK(cudaDeviceSynchronize(), "PLE quant sync", dev);
+            ple_q8_slabs.push_back(std::move(q8slab));
+            ple_tc_slabs.push_back(std::move(tcslab));
+            ple_q4_slabs.push_back(std::move(q4slab));
+        }
+
+        void build_indexer_q8(LayerWeights &lw, int dev)
+        {
+            if (lw.indexer_q_proj == nullptr || lw.indexer_k_proj == nullptr)
+                return;
+            struct Mat
+            {
+                const uint16_t *src;
+                int K;
+                int N;
+                Q8Packed *dst;
+            };
+            Mat mats[2] = {
+                {lw.indexer_q_proj, kHidden, kIndexerHeads * kIndexerDim, &lw.indexer_q_p},
+                {lw.indexer_k_proj, kHidden, kIndexerDim, &lw.indexer_k_p},
+            };
+            size_t total = 0;
+            size_t q_off[2]{}, d_off[2]{}, tc_off[2]{};
+            for (int i = 0; i < 2; ++i)
+            {
+                const int K = mats[i].K;
+                const int N = mats[i].N;
                 total = (total + 255u) & ~static_cast<size_t>(255u);
-                off[i] = total;
-                total += static_cast<size_t>(mats[i].N) * (mats[i].K / 256) * 144u;
+                q_off[i] = total;
+                total += static_cast<size_t>(N) * K;
+                total = (total + 255u) & ~static_cast<size_t>(255u);
+                d_off[i] = total;
+                total += static_cast<size_t>(N) * (K / 32) * 2u;
+                const int rt_count = (N + 15) / 16;
+                total = (total + 255u) & ~static_cast<size_t>(255u);
+                tc_off[i] = total;
+                total += static_cast<size_t>(rt_count) * (K / 32) * 544u;
             }
             auto slab = std::make_unique<DeviceBuffer>(dev, total + 256u);
             uint8_t *base = static_cast<uint8_t *>(slab->data());
@@ -1083,22 +1160,20 @@ namespace lajilao::models::qwen4
             {
                 const int K = mats[i].K;
                 const int N = mats[i].N;
-                const size_t q8bytes = static_cast<size_t>(N) * K +
-                                       static_cast<size_t>(N) * (K / 32) * 2u;
-                auto tmp = std::make_unique<DeviceBuffer>(dev, q8bytes + 256u);
-                int8_t *q8 = static_cast<int8_t *>(tmp->data());
-                uint16_t *d8 = reinterpret_cast<uint16_t *>(q8 + static_cast<size_t>(N) * K);
+                int8_t *q8 = reinterpret_cast<int8_t *>(base + q_off[i]);
+                uint16_t *d8 = reinterpret_cast<uint16_t *>(base + d_off[i]);
+                uint8_t *tc = base + tc_off[i];
                 kernels::quantize_bf16_q8_0_packed(mats[i].src, q8, d8, K, N, dev, nullptr);
-                uint8_t *q4 = base + off[i];
-                kernels::quantize_q8_to_q4k(q8, d8, q4, K, N, dev, nullptr);
-                QWEN4_MODEL_CHECK(cudaDeviceSynchronize(), "PLE quant sync", dev);
-                mats[i].dst->q = nullptr;
-                mats[i].dst->d = nullptr;
-                mats[i].dst->q4 = q4;
+                kernels::repack_q8_0_tc_layout(q8, d8, tc, K, N, dev, nullptr);
+                mats[i].dst->q = q8;
+                mats[i].dst->d = d8;
+                mats[i].dst->tc = tc;
+                mats[i].dst->q4 = nullptr;
                 mats[i].dst->K = K;
                 mats[i].dst->N = N;
             }
-            ple_q4_slabs.push_back(std::move(slab));
+            QWEN4_MODEL_CHECK(cudaDeviceSynchronize(), "indexer Q8 sync", dev);
+            tp_aux_slabs.push_back(std::move(slab));
         }
 
         void load_tp()
@@ -1335,6 +1410,7 @@ namespace lajilao::models::qwen4
                             reinterpret_cast<const float *>(rget(p + "indexer.q_norm.weight"));
                         lw.indexer_k_norm =
                             reinterpret_cast<const float *>(rget(p + "indexer.k_norm.weight"));
+                        build_indexer_q8(lw, dev);
                     }
                     lw.ffn_gate_inp =
                         reinterpret_cast<const float *>(rget(p + "ffn_gate_inp.weight"));
@@ -1741,6 +1817,19 @@ namespace lajilao::models::qwen4
                         hp.K = kHidden;
                         hp.N = head_rows;
                         tp_head_q8_slabs[rank] = std::move(packslab);
+                        {
+                            const size_t q4bytes = static_cast<size_t>(head_rows) *
+                                                   static_cast<size_t>(kHidden / 256) * 144u;
+                            auto q4slab = std::make_unique<DeviceBuffer>(dev, q4bytes + 256u);
+                            Device(dev).set_current();
+                            kernels::quantize_q8_to_q4k(
+                                q, d, static_cast<uint8_t *>(q4slab->data()), kHidden,
+                                head_rows, dev, nullptr);
+                            QWEN4_MODEL_CHECK(cudaDeviceSynchronize(),
+                                              "head q8->q4 convert sync", dev);
+                            tp_out_weight_q4[rank] = q4slab->data();
+                            tp_head_q4_slabs[rank] = std::move(q4slab);
+                        }
                     }
                     tp_head_logits[rank] = std::make_unique<DeviceBuffer>(
                         dev, static_cast<size_t>(kVocab / 2) * sizeof(float));
@@ -2373,7 +2462,7 @@ namespace lajilao::models::qwen4
                                         w.xq_xn_d, kHc, kHidden, eps, kInvHc, dev, s);
         }
 
-        void enqueue_head_rank(int rank)
+        void enqueue_head_rank(int rank, bool with_argmax = true)
         {
             const int dev = rank == 0 ? opt.device0 : opt.device1;
             Workspace &w = ws(dev);
@@ -2382,11 +2471,7 @@ namespace lajilao::models::qwen4
             kernels::hc_up_finalize(tp_out_hc_up_p[rank], w.lo_raw, w.xn, w.x, w.xq_x_q,
                                     w.xq_x_d, w.xq_x, kHidden, dev, s);
             float *dst = tp_head_logits[rank]->as<float>();
-            if (tp_out_weight_q8[rank].q != nullptr)
-            {
-                kernels::gemv_q8_0(tp_out_weight_q8[rank], w.xq_x_q, w.xq_x_d, dst, dev, s);
-            }
-            else if (tp_out_weight_q4[rank] != nullptr)
+            if (tp_out_weight_q4[rank] != nullptr)
             {
                 Q8Packed hp;
                 hp.q4 = const_cast<uint8_t *>(static_cast<const uint8_t *>(tp_out_weight_q4[rank]));
@@ -2394,10 +2479,15 @@ namespace lajilao::models::qwen4
                 hp.N = kVocab / 2;
                 kernels::gemv_q8_0(hp, w.xq_x_q, w.xq_x_d, dst, dev, s);
             }
+            else if (tp_out_weight_q8[rank].q != nullptr)
+            {
+                kernels::gemv_q8_0(tp_out_weight_q8[rank], w.xq_x_q, w.xq_x_d, dst, dev, s);
+            }
             else
                 kernels::gemv_q6_k_padded(tp_out_weight[rank], w.xq_x, dst, kHidden, kVocab / 2,
                                           dev, s);
-            kernels::argmax_f32_val(dst, kVocab / 2, w.head_idx, w.head_val, dev, s);
+            if (with_argmax)
+                kernels::argmax_f32_val(dst, kVocab / 2, w.head_idx, w.head_val, dev, s);
         }
 
         void capture_tp_graphs()
@@ -3101,7 +3191,7 @@ namespace lajilao::models::qwen4
             }
         }
 
-        int32_t forward_step_tp(int32_t token, bool compute_head)
+        int32_t forward_step_tp(int32_t token, bool compute_head, bool wait_head = true)
         {
             restored_head = false;
             restored_logits.clear();
@@ -3238,32 +3328,35 @@ namespace lajilao::models::qwen4
                 }
                 if (compute_head)
                 {
-                    enqueue_head_rank(0);
-                    enqueue_head_rank(1);
+                    enqueue_head_rank(0, wait_head);
+                    enqueue_head_rank(1, wait_head);
                 }
             }
-            stream(dev0).synchronize();
-            stream(dev1).synchronize();
             int32_t result = -1;
-            if (compute_head)
+            if (wait_head)
             {
-                int32_t i0 = 0, i1 = 0;
-                float v0 = 0.0f, v1 = 0.0f;
-                Device(dev0).set_current();
-                QWEN4_MODEL_CHECK(cudaMemcpy(&i0, w0.head_idx, sizeof(int32_t),
-                                             cudaMemcpyDeviceToHost),
-                                  "head idx0", dev0);
-                QWEN4_MODEL_CHECK(cudaMemcpy(&v0, w0.head_val, sizeof(float),
-                                             cudaMemcpyDeviceToHost),
-                                  "head val0", dev0);
-                Device(dev1).set_current();
-                QWEN4_MODEL_CHECK(cudaMemcpy(&i1, w1.head_idx, sizeof(int32_t),
-                                             cudaMemcpyDeviceToHost),
-                                  "head idx1", dev1);
-                QWEN4_MODEL_CHECK(cudaMemcpy(&v1, w1.head_val, sizeof(float),
-                                             cudaMemcpyDeviceToHost),
-                                  "head val1", dev1);
-                result = (v1 > v0) ? (i1 + kVocab / 2) : i0;
+                stream(dev0).synchronize();
+                stream(dev1).synchronize();
+                if (compute_head)
+                {
+                    int32_t i0 = 0, i1 = 0;
+                    float v0 = 0.0f, v1 = 0.0f;
+                    Device(dev0).set_current();
+                    QWEN4_MODEL_CHECK(cudaMemcpy(&i0, w0.head_idx, sizeof(int32_t),
+                                                 cudaMemcpyDeviceToHost),
+                                      "head idx0", dev0);
+                    QWEN4_MODEL_CHECK(cudaMemcpy(&v0, w0.head_val, sizeof(float),
+                                                 cudaMemcpyDeviceToHost),
+                                      "head val0", dev0);
+                    Device(dev1).set_current();
+                    QWEN4_MODEL_CHECK(cudaMemcpy(&i1, w1.head_idx, sizeof(int32_t),
+                                                 cudaMemcpyDeviceToHost),
+                                      "head idx1", dev1);
+                    QWEN4_MODEL_CHECK(cudaMemcpy(&v1, w1.head_val, sizeof(float),
+                                                 cudaMemcpyDeviceToHost),
+                                      "head val1", dev1);
+                    result = (v1 > v0) ? (i1 + kVocab / 2) : i0;
+                }
             }
             token_hist.push_back(token);
             if (token_hist.size() > 2)
@@ -3274,12 +3367,12 @@ namespace lajilao::models::qwen4
             return result;
         }
 
-        int32_t forward_step(int32_t token, bool compute_head)
+        int32_t forward_step(int32_t token, bool compute_head, bool wait_head = true)
         {
             restored_head = false;
             restored_logits.clear();
             if (tp_mode)
-                return forward_step_tp(token, compute_head);
+                return forward_step_tp(token, compute_head, wait_head);
             if (pos >= opt.context)
                 fail("context exhausted");
             if (token < 0 || token >= kVocab)
@@ -3783,49 +3876,61 @@ namespace lajilao::models::qwen4
                 };
                 std::vector<TopCand> cands;
                 cands.reserve(static_cast<size_t>(max_out) * 2);
-                auto collect = [&](int base, int dev, const float *logits, int n)
+                struct TopkSrc
                 {
-                    Device(dev).set_current();
-                    uint8_t *basep = scratch_base(dev);
-                    float *d_vals = reinterpret_cast<float *>(basep);
-                    int32_t *d_idx = reinterpret_cast<int32_t *>(basep + max_out * 4);
-                    int32_t *d_cnt = reinterpret_cast<int32_t *>(basep + max_out * 8);
-                    cudaStream_t s = stream(dev).get();
-                    kernels::topk_logits_select(logits, n, kk, d_vals, d_idx, d_cnt, max_out,
-                                                dev, s);
-                    stream(dev).synchronize();
-                    int32_t cnt = 0;
-                    QWEN4_MODEL_CHECK(cudaMemcpy(&cnt, d_cnt, sizeof(cnt),
-                                                 cudaMemcpyDeviceToHost),
-                                      "topk count D2H", dev);
-                    if (cnt > max_out)
-                        cnt = max_out;
-                    if (cnt <= 0)
-                        return;
-                    std::vector<float> vals(static_cast<size_t>(cnt));
-                    std::vector<int32_t> idx(static_cast<size_t>(cnt));
-                    QWEN4_MODEL_CHECK(cudaMemcpy(vals.data(), d_vals,
-                                                 static_cast<size_t>(cnt) * sizeof(float),
-                                                 cudaMemcpyDeviceToHost),
-                                      "topk vals D2H", dev);
-                    QWEN4_MODEL_CHECK(cudaMemcpy(idx.data(), d_idx,
-                                                 static_cast<size_t>(cnt) * sizeof(int32_t),
-                                                 cudaMemcpyDeviceToHost),
-                                      "topk idx D2H", dev);
-                    for (int i = 0; i < cnt; ++i)
-                        cands.push_back(TopCand{vals[static_cast<size_t>(i)],
-                                                base + idx[static_cast<size_t>(i)]});
+                    int base = 0;
+                    int dev = 0;
+                    const float *logits = nullptr;
+                    int n = 0;
                 };
+                TopkSrc srcs[2];
+                int nsrc = 0;
                 if (tp_mode)
                 {
                     const int half = kVocab / 2;
-                    collect(0, opt.device0, tp_head_logits[0]->as<float>(), half);
-                    collect(half, opt.device1, tp_head_logits[1]->as<float>(), half);
+                    srcs[nsrc++] = TopkSrc{0, opt.device0, tp_head_logits[0]->as<float>(),
+                                           half};
+                    srcs[nsrc++] = TopkSrc{half, opt.device1, tp_head_logits[1]->as<float>(),
+                                           half};
                 }
                 else
                 {
                     const int dev = head_device;
-                    collect(0, dev, ws(dev).head_logits, kVocab);
+                    srcs[nsrc++] = TopkSrc{0, dev, ws(dev).head_logits, kVocab};
+                }
+                // Launch on both devices first so the two select passes overlap.
+                for (int si = 0; si < nsrc; ++si)
+                {
+                    const TopkSrc &src = srcs[si];
+                    Device(src.dev).set_current();
+                    uint8_t *basep = scratch_base(src.dev);
+                    float *d_vals = reinterpret_cast<float *>(basep);
+                    int32_t *d_idx = reinterpret_cast<int32_t *>(basep + max_out * 4);
+                    int32_t *d_cnt = reinterpret_cast<int32_t *>(basep + max_out * 8);
+                    cudaStream_t s = stream(src.dev).get();
+                    kernels::topk_logits_select(src.logits, src.n, kk, d_vals, d_idx, d_cnt,
+                                                max_out, src.dev, s);
+                }
+                for (int si = 0; si < nsrc; ++si)
+                    stream(srcs[si].dev).synchronize();
+                for (int si = 0; si < nsrc; ++si)
+                {
+                    const TopkSrc &src = srcs[si];
+                    Device(src.dev).set_current();
+                    uint8_t *basep = scratch_base(src.dev);
+                    alignas(8) uint8_t hbuf[kMaxGather * 8 + 4];
+                    const size_t copy_bytes = static_cast<size_t>(max_out) * 8u + 4u;
+                    QWEN4_MODEL_CHECK(cudaMemcpy(hbuf, basep, copy_bytes,
+                                                 cudaMemcpyDeviceToHost),
+                                      "topk result D2H", src.dev);
+                    const int32_t cnt = *reinterpret_cast<const int32_t *>(
+                        hbuf + static_cast<size_t>(max_out) * 8u);
+                    const int ncopy = (cnt > max_out) ? max_out : cnt;
+                    const float *vals = reinterpret_cast<const float *>(hbuf);
+                    const int32_t *idx = reinterpret_cast<const int32_t *>(
+                        hbuf + static_cast<size_t>(max_out) * 4u);
+                    for (int i = 0; i < ncopy; ++i)
+                        cands.push_back(TopCand{vals[i], src.base + idx[i]});
                 }
                 if (cands.empty())
                     return last_argmax;
@@ -4373,9 +4478,9 @@ namespace lajilao::models::qwen4
         }
     }
 
-    int32_t Model::forward_token(int32_t token_id, bool compute_head)
+    int32_t Model::forward_token(int32_t token_id, bool compute_head, bool wait_head)
     {
-        return impl_->forward_step(token_id, compute_head);
+        return impl_->forward_step(token_id, compute_head, wait_head);
     }
 
     std::vector<int32_t> Model::generate(const std::vector<int32_t> &prompt, int max_new)

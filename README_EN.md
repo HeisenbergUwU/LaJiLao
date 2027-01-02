@@ -74,6 +74,21 @@ ctest --test-dir build --output-on-failure
 
 </details>
 
+## Performance (measured)
+
+2 × RTX 2080 Ti 22G (`sm_75`, 280 W), Qwen4-35B-A3B `UD-Q4_K_XL`, default dual-GPU TP:
+
+| Metric | Measured |
+|---|---:|
+| `llama-benchy --pp 10000` e2e TTFT | **1451.73 ± 2.83 ms** |
+| `llama-benchy --tg 1000` decode | **208.02 ± 0.25 tok/s** |
+| Fixed 10k prompt prefill | **1.491–1.492 s (~6702–6708 tok/s)** |
+| 3000-token prompt prefill | **0.447 s (~6710 tok/s)** |
+| 3000 prompt + 64 greedy decode | **0.301 s (~209 tok/s)** |
+| Resident server VRAM | **≤ 21062 MiB/card** |
+
+> Values are measured on this host; GPU temperature, random prompt slice and sampling settings can cause variation.
+
 ## Demo
 
 ![Lajilao Qwen4 local chat demo](docs/demo.gif)

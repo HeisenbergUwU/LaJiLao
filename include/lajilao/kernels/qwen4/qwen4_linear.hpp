@@ -49,5 +49,10 @@ namespace lajilao::models::qwen4::kernels
     void gemv_q8_0_batch_splitk(const Q8Packed &w, const int8_t *xq, const uint16_t *xd,
                                     float *y, float *scratch, int split_k, int T, int device,
                                     cudaStream_t stream);
+    void gemv_q8_0_batch_splitk_act_quant(const Q8Packed &w, const int8_t *xq,
+                                              const uint16_t *xd, float *raw_out,
+                                              float *scratch, int8_t *act_q, uint16_t *act_d,
+                                              int raw_stride, int raw_off, int split_k, int T,
+                                              int device, cudaStream_t stream);
 
 } // namespace lajilao::models::qwen4::kernels

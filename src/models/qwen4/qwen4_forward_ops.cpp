@@ -9,7 +9,9 @@ namespace lajilao::models::qwen4::forward_ops
     void launch_ple_decode(const LayerWeights &lw, Workspace &w, int pos, bool dyn_pos, int dev,
                            cudaStream_t s)
     {
-        if (lw.ple_key_q.q != nullptr && lw.ple_value_q.q != nullptr)
+        const bool ple_q8 = (lw.ple_key_q.q != nullptr || lw.ple_key_q.q4 != nullptr) &&
+                            (lw.ple_value_q.q != nullptr || lw.ple_value_q.q4 != nullptr);
+        if (ple_q8)
         {
             quantize_split_from_f32(w.ple_emb, w.ple_emb_q, w.ple_emb_d, kPleDim, dev, s);
             gemv_q8_0(lw.ple_key_q, w.ple_emb_q, w.ple_emb_d, w.ple_key, dev, s);
@@ -149,7 +151,10 @@ namespace lajilao::models::qwen4::forward_ops
                           int base_pos, int T, int dev, cudaStream_t s)
     {
         const float *ple_in = b.ple_emb_cur != nullptr ? b.ple_emb_cur : b.ple_emb;
-        if (lw.ple_key_q.q != nullptr && lw.ple_value_q.q != nullptr)
+        const bool ple_has_bf16 = lw.ple_key != nullptr && lw.ple_value != nullptr;
+        const bool ple_q8_ready = lw.ple_key_q.q != nullptr && lw.ple_value_q.q != nullptr;
+        const bool ple_q8_tc = lw.ple_key_q.tc != nullptr && lw.ple_value_q.tc != nullptr;
+        if (ple_q8_ready && (!ple_has_bf16 || (ple_q8_tc && T >= 64)))
         {
             quantize_f32_q8_0_packed(ple_in, b.xq_x_q, b.xq_x_d, kPleDim, T, dev, s);
             gemv_q8_0_batch(lw.ple_key_q, b.xq_x_q, b.xq_x_d, b.ple_key_buf, T, dev, s);
@@ -169,15 +174,32 @@ namespace lajilao::models::qwen4::forward_ops
     void launch_hc_read_attn_batch(const LayerWeights &lw, BatchWorkspace &b, bool after_ple,
                                    int T, int dev, cudaStream_t s)
     {
-        gemv_q8_0_batch_splitk(lw.hc_attn_down_ni, b.xq_xn_q, b.xq_xn_d, b.lo_raw, b.ple_buf, 4,
-                               T, dev, s);
-        hc_up_act_quant_batch(b.lo_raw, 260, b.hc_act_q, b.hc_act_d, T, dev, s);
+        const int hc_split = (T >= 1600) ? 2 : 4;
+        if (T >= 64 && lw.hc_attn_down_ni.tc != nullptr &&
+            (lw.hc_attn_down_ni.K % 256) == 0 && lw.hc_attn_down_ni.N == 260 &&
+            ((lw.hc_attn_down_ni.K / 256) % hc_split) == 0)
+        {
+            gemv_q8_0_batch_splitk_act_quant(
+                lw.hc_attn_down_ni, b.xq_xn_q, b.xq_xn_d, b.lo_raw, b.ple_buf, b.hc_act_q,
+                b.hc_act_d, 260, kHcRank, hc_split, T, dev, s);
+        }
+        else
+        {
+            gemv_q8_0_batch_splitk(lw.hc_attn_down_ni, b.xq_xn_q, b.xq_xn_d, b.lo_raw,
+                                   b.ple_buf, hc_split, T, dev, s);
+            hc_up_act_quant_batch(b.lo_raw, 260, b.hc_act_q, b.hc_act_d, T, dev, s);
+        }
         if (lw.hc_attn_up_p.tc != nullptr && lw.hc_attn_up_p.K == kHcRank &&
             lw.hc_attn_up_p.N == kHcDim)
         {
+            const int8_t *qxn = (T >= 64) ? b.xq_xn_q : nullptr;
+            const uint16_t *dxn = (T >= 64) ? b.xq_xn_d : nullptr;
+            const bool need_x =
+                lw.is_full_attention &&
+                !(lw.indexer_q_p.tc != nullptr && lw.indexer_k_p.tc != nullptr && T >= 64);
             hc_up_finalize_tc_batch(lw.hc_attn_up_p, b.hc_act_q, b.hc_act_d, b.h, b.hc_inv,
                                     lw.hc_attn_norm, b.xn, after_ple, b.x, b.xq_x_q, b.xq_x_d,
-                                    b.xq_x, kHidden, T, dev, s);
+                                    b.xq_x, kHidden, T, dev, s, qxn, dxn, need_x);
         }
         else
         {
@@ -194,15 +216,29 @@ namespace lajilao::models::qwen4::forward_ops
     void launch_hc_read_ffn_batch(const LayerWeights &lw, BatchWorkspace &b, int T, int dev,
                                   cudaStream_t s)
     {
-        gemv_q8_0_batch_splitk(lw.hc_ffn_down_ni, b.xq_xn_q, b.xq_xn_d, b.lo_raw, b.ple_buf, 4,
-                               T, dev, s);
-        hc_up_act_quant_batch(b.lo_raw, 260, b.hc_act_q, b.hc_act_d, T, dev, s);
+        const int hc_split = (T >= 1600) ? 2 : 4;
+        if (T >= 64 && lw.hc_ffn_down_ni.tc != nullptr &&
+            (lw.hc_ffn_down_ni.K % 256) == 0 && lw.hc_ffn_down_ni.N == 260 &&
+            ((lw.hc_ffn_down_ni.K / 256) % hc_split) == 0)
+        {
+            gemv_q8_0_batch_splitk_act_quant(
+                lw.hc_ffn_down_ni, b.xq_xn_q, b.xq_xn_d, b.lo_raw, b.ple_buf, b.hc_act_q,
+                b.hc_act_d, 260, kHcRank, hc_split, T, dev, s);
+        }
+        else
+        {
+            gemv_q8_0_batch_splitk(lw.hc_ffn_down_ni, b.xq_xn_q, b.xq_xn_d, b.lo_raw,
+                                   b.ple_buf, hc_split, T, dev, s);
+            hc_up_act_quant_batch(b.lo_raw, 260, b.hc_act_q, b.hc_act_d, T, dev, s);
+        }
         if (lw.hc_ffn_up_p.tc != nullptr && lw.hc_ffn_up_p.K == kHcRank &&
             lw.hc_ffn_up_p.N == kHcDim)
         {
+            const int8_t *qxn = (T >= 64) ? b.xq_xn_q : nullptr;
+            const uint16_t *dxn = (T >= 64) ? b.xq_xn_d : nullptr;
             hc_up_finalize_tc_batch(lw.hc_ffn_up_p, b.hc_act_q, b.hc_act_d, b.h, b.hc_inv,
                                     lw.hc_ffn_norm, b.xn, true, b.x, b.xq_x_q, b.xq_x_d,
-                                    b.xq_x, kHidden, T, dev, s);
+                                    b.xq_x, kHidden, T, dev, s, qxn, dxn, false);
         }
         else
         {
@@ -228,9 +264,18 @@ namespace lajilao::models::qwen4::forward_ops
                                    int base_pos, int context, int T, int dev, cudaStream_t s)
     {
         gemv_q8_0_batch(lw.qsa_qkv, b.xq_x_q, b.xq_x_d, b.qfullkv, T, dev, s);
-        gemm_bf16_batch(lw.indexer_q_proj, b.x, b.idx_q_raw, kHidden,
-                        kIndexerHeads * kIndexerDim, T, dev, s);
-        gemm_bf16_batch(lw.indexer_k_proj, b.x, b.idx_k_raw, kHidden, kIndexerDim, T, dev, s);
+        if (lw.indexer_q_p.tc != nullptr && lw.indexer_k_p.tc != nullptr && T >= 64)
+        {
+            gemv_q8_0_batch(lw.indexer_q_p, b.xq_x_q, b.xq_x_d, b.idx_q_raw, T, dev, s);
+            gemv_q8_0_batch(lw.indexer_k_p, b.xq_x_q, b.xq_x_d, b.idx_k_raw, T, dev, s);
+        }
+        else
+        {
+            gemm_bf16_batch(lw.indexer_q_proj, b.x, b.idx_q_raw, kHidden,
+                            kIndexerHeads * kIndexerDim, T, dev, s);
+            gemm_bf16_batch(lw.indexer_k_proj, b.x, b.idx_k_raw, kHidden, kIndexerDim, T, dev,
+                            s);
+        }
         qsa_indexer_q_prep_batch(b.idx_q_raw, lw.indexer_q_norm, base_pos, b.idx_q, T, dev, s);
         qsa_indexer_append_batch(b.idx_k_raw, st.idx_tail->as<float>(),
                                  st.idx_dead->as<float>(), st.idx_pooled->as<float>(),
@@ -265,13 +310,12 @@ namespace lajilao::models::qwen4::forward_ops
         gemv_q8_0_batch(lw.shared_gu, b.xq_x_q, b.xq_x_d, b.shared_gu, T, dev, s);
         swiglu_quantize_split_batch(b.shared_gu, b.shared_act_q, b.shared_act_d, T, dev, s);
         gemv_q8_0_batch(lw.shared_down, b.shared_act_q, b.shared_act_d, b.shared_out, T, dev, s);
-        moe_csr(b.ids, b.expert_offsets, b.expert_src, b.slot_dest, T, dev, s);
+        moe_csr(b.ids, b.expert_offsets, b.expert_src, T, dev, s, b.tile_offsets);
         moe_expert_gate_up_grouped(lw.gate_up_quant, lw.ffn_gate_exps, lw.ffn_up_exps, b.xq_x,
-                                   b.expert_offsets, b.expert_src, b.moe_act_q8, b.gate_tmp, dev,
-                                   s, rank);
-        moe_act_stats(b.moe_act_q8, T * kTopK, kExpertFfn / 2 / 32, b.act_stats, dev, s);
+                                   b.expert_offsets, b.expert_src, b.moe_act_q8, dev, s, rank,
+                                   b.tile_offsets);
         moe_expert_down_grouped(lw.down_quant, lw.ffn_down_exps, b.moe_act_q8, b.expert_offsets,
-                                b.expert_src, b.act_stats, b.pair_out, dev, s, rank);
+                                b.expert_src, b.pair_out, dev, s, rank);
         moe_slot_reduce(b.pair_out, b.wts, b.shared_out, b.sg, b.red_b, kHidden, T,
                         rank == 0 ? 1 : 0, dev, s);
     }

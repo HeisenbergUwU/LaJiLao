@@ -6,9 +6,9 @@ Recommended downloads: base [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwe
 
 | Metric | lajilao Qwen4 TP | vs. Strata |
 |---|---:|---:|
-| Decode | ~200 tok/s | **~2.1×** (no draft) / **~1.5×** (MTP) |
-| End-to-end TTFT (pp10000) | ~2.5s | **~2.0×** (no draft) / **~2.2×** (MTP) |
-| Real prefill | ~3.5k tok/s | — |
+| Decode | **~208 tok/s** | **~2.2×** (no draft) / **~1.5×** (MTP) |
+| End-to-end TTFT (pp10000) | **~1.45 s** | **~3.5×** (no draft) / **~3.7×** (MTP) |
+| Real prefill | **~6.7k tok/s** | — |
 | Context | 1M | — |
 
 ### Intelligence (official model card)

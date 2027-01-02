@@ -1,6 +1,8 @@
 // Qwen4-35B-A3B operator kernels for Turing sm_75.
 #include "qwen4_misc_device.cuh"
 
+#include <cooperative_groups.h>
+
 namespace lajilao::models::qwen4::kernels
 {
     namespace
@@ -96,34 +98,58 @@ namespace lajilao::models::qwen4::kernels
             }
         }
 
-        __global__ void topk_logits_select_kernel(const float *__restrict__ x, int n, int k,
-                                                  float *__restrict__ out_vals,
-                                                  int32_t *__restrict__ out_idx,
-                                                  int32_t *__restrict__ out_count,
-                                                  int max_out)
+        // Device-wide radix select for top-k logits candidates. Per-pass
+        // histograms live in separate device buffers zeroed before pass 0 so
+        // only one grid sync is needed per radix pass.
+        __device__ int g_topk_hist[4][256];
+
+        __global__ void __launch_bounds__(256) topk_logits_select_kernel(
+            const float *__restrict__ x, int n, int k, float *__restrict__ out_vals,
+            int32_t *__restrict__ out_idx, int32_t *__restrict__ out_count, int max_out)
         {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+            namespace cg = cooperative_groups;
+            cg::grid_group grid = cg::this_grid();
             const int tid = static_cast<int>(threadIdx.x);
             const int lane = tid & 31;
             const int warp = tid >> 5;
+            const int bid = static_cast<int>(blockIdx.x);
+            const int nblocks = static_cast<int>(gridDim.x);
+            if (bid == 0)
+            {
+                if (tid == 0)
+                    *out_count = 0;
+                for (int i = tid; i < 4 * 256; i += 256)
+                    g_topk_hist[i >> 8][i & 255] = 0;
+            }
+            grid.sync();
             __shared__ int hist[256];
             __shared__ int s_warp[8];
             __shared__ int s_digit, s_above;
             uint32_t prefix = 0;
             int above = 0;
-            for (int shift = 24; shift >= 0; shift -= 8)
+            const int stride = nblocks * 256;
+            for (int pass = 0; pass < 4; ++pass)
             {
+                const int shift = 24 - 8 * pass;
+                const uint32_t hi_mask =
+                    (shift == 24) ? 0u : (0xffffffffu << (shift + 8));
                 hist[tid] = 0;
                 __syncthreads();
-                const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-                for (int i = tid; i < n; i += 256)
+                for (int i = bid * 256 + tid; i < n; i += stride)
                 {
                     const uint32_t key = sample_float_order_key(x[i]);
                     if ((key & hi_mask) == (prefix & hi_mask))
                         atomicAdd(&hist[(key >> shift) & 255u], 1);
                 }
                 __syncthreads();
+                if (hist[tid] != 0)
+                    atomicAdd(&g_topk_hist[pass][tid], hist[tid]);
+                grid.sync();
                 const int bin = 255 - tid;
-                int hv = hist[bin];
+                const int hist_bin = g_topk_hist[pass][bin];
+                int hv = hist_bin;
+#pragma unroll
                 for (int off = 1; off < 32; off <<= 1)
                 {
                     const int w = __shfl_up_sync(0xffffffffu, hv, off);
@@ -136,6 +162,7 @@ namespace lajilao::models::qwen4::kernels
                 if (warp == 0)
                 {
                     int wv = (lane < 8) ? s_warp[lane] : 0;
+#pragma unroll
                     for (int off = 1; off < 8; off <<= 1)
                     {
                         const int w = __shfl_up_sync(0xffffffffu, wv, off);
@@ -147,7 +174,7 @@ namespace lajilao::models::qwen4::kernels
                 }
                 __syncthreads();
                 const int suffix_incl = hv + ((warp == 0) ? 0 : s_warp[warp - 1]);
-                const int suffix_greater = suffix_incl - hist[bin];
+                const int suffix_greater = suffix_incl - hist_bin;
                 if (above + suffix_incl >= k && above + suffix_greater < k)
                 {
                     s_digit = bin;
@@ -158,10 +185,7 @@ namespace lajilao::models::qwen4::kernels
                 above = s_above;
                 __syncthreads();
             }
-            if (tid == 0)
-                *out_count = 0;
-            __syncthreads();
-            for (int i = tid; i < n; i += 256)
+            for (int i = bid * 256 + tid; i < n; i += stride)
             {
                 const uint32_t key = sample_float_order_key(x[i]);
                 if (key >= prefix)
@@ -174,6 +198,10 @@ namespace lajilao::models::qwen4::kernels
                     }
                 }
             }
+#else
+            (void)x; (void)n; (void)k; (void)out_vals; (void)out_idx; (void)out_count;
+            (void)max_out;
+#endif
         }
 
         __global__ void sample_gumbel_partial_kernel(
@@ -356,9 +384,22 @@ namespace lajilao::models::qwen4::kernels
         if (k <= 0 || n <= 0 || max_out < k)
             throw std::invalid_argument("topk_logits_select: invalid shape");
         DeviceGuard guard(device, "topk_logits_select");
-        topk_logits_select_kernel<<<1, 256, 0, stream>>>(logits, n, k, out_vals, out_idx,
-                                                           out_count, max_out);
-        QWEN4_CHECK(cudaGetLastError(), "topk_logits_select launch", device);
+        int maxb = 1, nsm = 1;
+        QWEN4_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                        &maxb, topk_logits_select_kernel, 256, 0),
+                    "topk_logits_select occupancy", device);
+        QWEN4_CHECK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, device),
+                    "topk_logits_select sm count", device);
+        int nblocks = maxb * nsm;
+        if (nblocks > 64)
+            nblocks = 64;
+        if (nblocks < 1)
+            nblocks = 1;
+        void *args[] = {&logits, &n, &k, &out_vals, &out_idx, &out_count, &max_out};
+        QWEN4_CHECK(cudaLaunchCooperativeKernel(
+                        reinterpret_cast<void *>(topk_logits_select_kernel),
+                        dim3(static_cast<unsigned>(nblocks)), dim3(256), args, 0, stream),
+                    "topk_logits_select launch", device);
     }
 
     void sample_gumbel_partial(const float *logits, int n, int base_idx, float inv_temp,

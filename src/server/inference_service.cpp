@@ -913,7 +913,10 @@ namespace lajilao::server
                                     break;
                                 if (generated + 1 >= params.max_tokens)
                                     break;
-                                qwen4.forward_token(token, true);
+                                if (greedy)
+                                    qwen4.forward_token(token, true);
+                                else
+                                    qwen4.forward_token(token, true, false);
                                 token = next_token();
                             }
                         }

@@ -233,6 +233,158 @@ namespace lajilao::models::qwen4::kernels
             }
         }
 
+        template <int KT>
+        __global__ void qsa_indexer_scores_l16_kernel(
+            const float *__restrict__ pooled, const float *__restrict__ dead,
+            const float *__restrict__ q_idx, int base_pos, int max_blocks,
+            float *__restrict__ scores, int T)
+        {
+            const int t0 = static_cast<int>(blockIdx.x) * KT;
+            if (t0 >= T)
+                return;
+            const int tid = static_cast<int>(threadIdx.x);
+            const int warp = tid >> 5;
+            const int lane = tid & 31;
+            const int half = lane >> 4;
+            const int l16 = lane & 15;
+            __shared__ float qs[KT][512];
+            for (int i = tid; i < KT * 128; i += 256)
+            {
+                const int tk = i >> 7;
+                const int c = i & 127;
+                const int tt = t0 + tk;
+                const int swc = c ^ ((c >> 3) & 7);
+                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (tt < T)
+                    v = *reinterpret_cast<const float4 *>(
+                        q_idx + static_cast<size_t>(tt) * 512 + c * 4);
+                *reinterpret_cast<float4 *>(qs[tk] + swc * 4) = v;
+            }
+            __syncthreads();
+            float4 qa[KT][2][2];
+#pragma unroll
+            for (int p = 0; p < 2; ++p)
+            {
+                const int h = half + 2 * p;
+                const int ca = h * 32 + l16;
+                const int cb = ca + 16;
+                const int swa = ca ^ ((ca >> 3) & 7);
+                const int swb = cb ^ ((cb >> 3) & 7);
+#pragma unroll
+                for (int tk = 0; tk < KT; ++tk)
+                {
+                    qa[tk][p][0] = *reinterpret_cast<const float4 *>(qs[tk] + swa * 4);
+                    qa[tk][p][1] = *reinterpret_cast<const float4 *>(qs[tk] + swb * 4);
+                }
+            }
+            int n_kv[KT], n_bid[KT], nb[KT];
+            int pool_end = 0x7fffffff;
+            int nb_max = 0;
+#pragma unroll
+            for (int tk = 0; tk < KT; ++tk)
+            {
+                const int tt = t0 + tk;
+                if (tt < T)
+                {
+                    n_kv[tk] = base_pos + tt + 1;
+                    n_bid[tk] = n_kv[tk] / 4;
+                    nb[tk] = n_bid[tk] + 1;
+                    if (n_bid[tk] < pool_end)
+                        pool_end = n_bid[tk];
+                    if (nb[tk] > nb_max)
+                        nb_max = nb[tk];
+                }
+                else
+                {
+                    n_kv[tk] = 0;
+                    n_bid[tk] = 0;
+                    nb[tk] = 0;
+                }
+            }
+            if (pool_end == 0x7fffffff)
+                pool_end = 0;
+#pragma unroll 8
+            for (int b = warp; b < pool_end; b += 8)
+            {
+                const float *kp = pooled + static_cast<size_t>(b) * 128 + l16 * 4;
+                const float4 k0 = *reinterpret_cast<const float4 *>(kp);
+                const float4 k1 = *reinterpret_cast<const float4 *>(kp + 64);
+#pragma unroll
+                for (int tk = 0; tk < KT; ++tk)
+                {
+                    float d0 = k0.x * qa[tk][0][0].x + k0.y * qa[tk][0][0].y +
+                               k0.z * qa[tk][0][0].z + k0.w * qa[tk][0][0].w;
+                    d0 = fmaf(k1.x, qa[tk][0][1].x, d0);
+                    d0 = fmaf(k1.y, qa[tk][0][1].y, d0);
+                    d0 = fmaf(k1.z, qa[tk][0][1].z, d0);
+                    d0 = fmaf(k1.w, qa[tk][0][1].w, d0);
+                    float d1 = k0.x * qa[tk][1][0].x + k0.y * qa[tk][1][0].y +
+                               k0.z * qa[tk][1][0].z + k0.w * qa[tk][1][0].w;
+                    d1 = fmaf(k1.x, qa[tk][1][1].x, d1);
+                    d1 = fmaf(k1.y, qa[tk][1][1].y, d1);
+                    d1 = fmaf(k1.z, qa[tk][1][1].z, d1);
+                    d1 = fmaf(k1.w, qa[tk][1][1].w, d1);
+#pragma unroll
+                    for (int off = 8; off > 0; off >>= 1)
+                    {
+                        d0 += __shfl_xor_sync(0xffffffffu, d0, off, 16);
+                        d1 += __shfl_xor_sync(0xffffffffu, d1, off, 16);
+                    }
+                    float r0 = d0 > 0.0f ? d0 : 0.0f;
+                    float r1 = d1 > 0.0f ? d1 : 0.0f;
+                    r0 += __shfl_xor_sync(0xffffffffu, r0, 16);
+                    r1 += __shfl_xor_sync(0xffffffffu, r1, 16);
+                    const float score = r0 + r1;
+                    if (lane == 0 && t0 + tk < T)
+                        scores[static_cast<size_t>(t0 + tk) * max_blocks + b] = score;
+                }
+            }
+            if (warp == 0)
+            {
+#pragma unroll
+                for (int tk = 0; tk < KT; ++tk)
+                {
+                    const int tt = t0 + tk;
+                    if (tt >= T)
+                        continue;
+                    float *out = scores + static_cast<size_t>(tt) * max_blocks;
+                    for (int b = pool_end; b < nb[tk]; ++b)
+                    {
+                        const float *key = (b == n_bid[tk])
+                                               ? dead
+                                               : pooled + static_cast<size_t>(b) * 128;
+                        const float *kp = key + l16 * 4;
+                        const float4 k0 = *reinterpret_cast<const float4 *>(kp);
+                        const float4 k1 = *reinterpret_cast<const float4 *>(kp + 64);
+                        float score = 0.0f;
+#pragma unroll
+                        for (int p = 0; p < 2; ++p)
+                        {
+                            float d = k0.x * qa[tk][p][0].x + k0.y * qa[tk][p][0].y +
+                                      k0.z * qa[tk][p][0].z + k0.w * qa[tk][p][0].w;
+                            d = fmaf(k1.x, qa[tk][p][1].x, d);
+                            d = fmaf(k1.y, qa[tk][p][1].y, d);
+                            d = fmaf(k1.z, qa[tk][p][1].z, d);
+                            d = fmaf(k1.w, qa[tk][p][1].w, d);
+#pragma unroll
+                            for (int off = 8; off > 0; off >>= 1)
+                                d += __shfl_xor_sync(0xffffffffu, d, off, 16);
+                            float r = d > 0.0f ? d : 0.0f;
+                            r += __shfl_xor_sync(0xffffffffu, r, 16);
+                            score += r;
+                        }
+                        if (lane == 0)
+                        {
+                            if (b == n_bid[tk] && (n_kv[tk] & 3) != 0)
+                                score += 1e9f;
+                            out[b] = score;
+                        }
+                    }
+                }
+            }
+            (void)nb_max;
+        }
+
         template <bool Cache>
         __global__ void qsa_indexer_topk_batch_kernel(
             const float *__restrict__ scores, int base_pos, int max_blocks, int cap,
@@ -255,12 +407,15 @@ namespace lajilao::models::qwen4::kernels
             const int64_t n_bid = n_kv / 4;
             const int nb = static_cast<int>(n_bid + 1);
             __shared__ uint32_t s_keys[4096];
+            __shared__ int hist[256];
             if constexpr (Cache)
             {
                 for (int b = tid; b < nb; b += static_cast<int>(blockDim.x))
                     s_keys[b] = float_order_key(sc[b]);
-                __syncthreads();
             }
+            if (tid < 256)
+                hist[tid] = 0;
+            __syncthreads();
             auto key_at = [&](int b) -> uint32_t
             {
                 if constexpr (Cache)
@@ -270,7 +425,6 @@ namespace lajilao::models::qwen4::kernels
             };
             auto weight = [&](int b) -> int
             { return b < n_bid ? 4 : static_cast<int>(n_kv - n_bid * 4); };
-            __shared__ int hist[256];
             __shared__ int s_digit, s_above;
             __shared__ int s_a[512], s_b[512];
             __shared__ int s_warp[16], s_warp2[16];
@@ -278,9 +432,6 @@ namespace lajilao::models::qwen4::kernels
             int above = 0;
             for (int shift = 24; shift >= 0; shift -= 8)
             {
-                if (tid < 256)
-                    hist[tid] = 0;
-                __syncthreads();
                 const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
                 if (n_bid > 0)
                 {
@@ -344,6 +495,8 @@ namespace lajilao::models::qwen4::kernels
                         if (lane < 16)
                             s_warp[lane] = wv;
                     }
+                    if (tid >= 256)
+                        hist[tid - 256] = 0;
                     __syncthreads();
                     const int suffix_incl = hv + ((warp == 0) ? 0 : s_warp[warp - 1]);
                     const int suffix_greater = suffix_incl - hist_bin;
@@ -357,7 +510,6 @@ namespace lajilao::models::qwen4::kernels
                 __syncthreads();
                 prefix |= static_cast<uint32_t>(s_digit) << shift;
                 above = s_above;
-                __syncthreads();
             }
             const uint32_t thr = prefix;
             const int eq_budget = static_cast<int>(width) - above;
@@ -541,7 +693,7 @@ namespace lajilao::models::qwen4::kernels
                                   cudaStream_t stream)
     {
         DeviceGuard guard(device, "qsa_indexer_scores_batch");
-        qsa_indexer_scores_batch_kernel<<<T, 256, 0, stream>>>(
+        qsa_indexer_scores_l16_kernel<4><<<(T + 3) / 4, 256, 0, stream>>>(
             pooled, dead, q_idx, base_pos, max_blocks, scores, T);
         QWEN4_CHECK(cudaGetLastError(), "qsa_indexer_scores_batch launch", device);
     }

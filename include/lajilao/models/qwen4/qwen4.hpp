@@ -73,7 +73,8 @@ namespace lajilao::models::qwen4
 
         // Forward one token at the current position. Returns the greedy argmax
         // when compute_head is true, otherwise -1. Advances the position.
-        int32_t forward_token(int32_t token_id, bool compute_head = true);
+        int32_t forward_token(int32_t token_id, bool compute_head = true,
+                              bool wait_head = true);
 
         // Greedy generation: resets, prefills prompt, returns generated ids.
         std::vector<int32_t> generate(const std::vector<int32_t> &prompt, int max_new);

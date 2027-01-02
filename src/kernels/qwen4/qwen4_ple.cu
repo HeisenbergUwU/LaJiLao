@@ -270,7 +270,8 @@ namespace lajilao::models::qwen4::kernels
                                                      float *__restrict__ hist_ring,
                                                      float *__restrict__ h, int base_pos, int T)
         {
-            const int ch = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+            const int ch = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                            static_cast<int>(threadIdx.x);
             if (ch >= 8192)
                 return;
             const int c = ch / 2048;
@@ -355,7 +356,7 @@ namespace lajilao::models::qwen4::kernels
         ple_apply_norm_batch_kernel<<<dim3(T, 4), 256, 0, stream>>>(value, s, norm_conv, buf,
                                                                     base_pos, T);
         QWEN4_CHECK(cudaGetLastError(), "ple_apply_norm_batch launch", device);
-        ple_conv_update_batch_kernel<<<32, 256, 0, stream>>>(value, s, conv_w_f16, buf, hist_ring,
+        ple_conv_update_batch_kernel<<<64, 128, 0, stream>>>(value, s, conv_w_f16, buf, hist_ring,
                                                              h, base_pos, T);
         QWEN4_CHECK(cudaGetLastError(), "ple_conv_update_batch launch", device);
     }

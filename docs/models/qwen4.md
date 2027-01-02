@@ -6,9 +6,9 @@
 
 | 指标 | lajilao Qwen4 TP | 对比主流引擎（Strata） |
 |---|---:|---:|
-| Decode | ~200 tok/s | 无 draft **~2.1×** / MTP **~1.5×** |
-| 端到端 TTFT（pp10000） | ~2.5s | 无 draft **~2.0×** / MTP **~2.2×** |
-| 真实 prefill | ~3.5k tok/s | — |
+| Decode | **~208 tok/s** | 无 draft **~2.2×** / MTP **~1.5×** |
+| 端到端 TTFT（pp10000） | **~1.45 s** | 无 draft **~3.5×** / MTP **~3.7×** |
+| 真实 prefill | **~6.7k tok/s** | — |
 | 上下文 | 1M | — |
 
 ### 智能能力（官方模型卡）

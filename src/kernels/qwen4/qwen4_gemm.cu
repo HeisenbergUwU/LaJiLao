@@ -166,8 +166,8 @@ namespace lajilao::models::qwen4::kernels
 
         // Q8_0 x split-Q8 prefill GEMM on Turing INT8 Tensor Cores (packed TC weight layout).
         // 128 output rows x 64 tokens per CTA; each of 8 warps handles 16 rows x 64 tokens.
-        template <bool SPLIT>
-        __global__ void __launch_bounds__(256) gemm_q8_0_tc_kernel(
+        template <bool SPLIT, int WARPS = 8>
+        __global__ void __launch_bounds__(WARPS * 32) gemm_q8_0_tc_kernel(
             const uint8_t *__restrict__ wtc, const int8_t *__restrict__ xq,
             const uint16_t *__restrict__ xd, float *__restrict__ y, int K, int N, int T,
             int split_k, float *__restrict__ scratch)
@@ -178,10 +178,10 @@ namespace lajilao::models::qwen4::kernels
             const int lane = tid & 31;
             const int g = lane >> 2;
             const int tig = lane & 3;
-            const int rt = static_cast<int>(blockIdx.y) * 8 + warp;
+            const int rt = static_cast<int>(blockIdx.y) * WARPS + warp;
             const int rt_count = (N + 15) >> 4;
             const int n0 = static_cast<int>(blockIdx.x) * 64;
-            if (n0 >= T || static_cast<int>(blockIdx.y) * 8 >= rt_count)
+            if (n0 >= T || static_cast<int>(blockIdx.y) * WARPS >= rt_count)
                 return;
             const bool active_row = rt < rt_count;
             const int r0 = rt * 16 + g;
@@ -201,7 +201,7 @@ namespace lajilao::models::qwen4::kernels
                 k_end = (split_id + 1) * per * 8;
             }
             __shared__ __align__(16) int8_t s_xq[64 * 256];
-            __shared__ __align__(16) float s_dx[8 * 64];
+            __shared__ __align__(16) uint16_t s_dx[8 * 64];
             float acc[8][4];
 #pragma unroll
             for (int nt = 0; nt < 8; ++nt)
@@ -211,7 +211,7 @@ namespace lajilao::models::qwen4::kernels
             for (int k0 = k_begin; k0 < k_end; k0 += 8)
             {
                 const int nb_here = min(8, nb32 - k0);
-                for (int idx = tid; idx < 64 * 8; idx += 256)
+                for (int idx = tid; idx < 64 * 8; idx += WARPS * 32)
                 {
                     const int t_loc = idx >> 3;
                     const int b = idx & 7;
@@ -225,22 +225,36 @@ namespace lajilao::models::qwen4::kernels
                             static_cast<size_t>(k0 + b) * 32u;
                         const uint4 a = *reinterpret_cast<const uint4 *>(src);
                         const uint4 c = *reinterpret_cast<const uint4 *>(src + 16);
-                        dst[0] = make_uint4(a.x, c.x, a.y, c.y);
-                        dst[1] = make_uint4(a.z, c.z, a.w, c.w);
-                        s_dx[b * 64 + t_loc] = half_bits_to_float(
-                            xd[static_cast<size_t>(t_glob) * nb32 + k0 + b]);
+                        const int sw = ((b >> 2) & 1) << 4;
+                        uint8_t *cb = reinterpret_cast<uint8_t *>(dst);
+                        *reinterpret_cast<uint4 *>(cb + sw) =
+                            make_uint4(a.x, c.x, a.y, c.y);
+                        *reinterpret_cast<uint4 *>(cb + (sw ^ 16)) =
+                            make_uint4(a.z, c.z, a.w, c.w);
+                        const int nt_loc = t_loc >> 3;
+                        const int rem = t_loc & 7;
+                        const int dsws = ((rem >> 1) * 8 + nt_loc) ^ ((b & 7) << 1);
+                        s_dx[b * 64 + dsws * 2 + (rem & 1)] =
+                            xd[static_cast<size_t>(t_glob) * nb32 + k0 + b];
                     }
                     else
                     {
-                        dst[0] = make_uint4(0, 0, 0, 0);
-                        dst[1] = make_uint4(0, 0, 0, 0);
-                        s_dx[b * 64 + t_loc] = 0.0f;
+                        const int sw = ((b >> 2) & 1) << 4;
+                        uint8_t *cb = reinterpret_cast<uint8_t *>(dst);
+                        *reinterpret_cast<uint4 *>(cb + sw) = make_uint4(0, 0, 0, 0);
+                        *reinterpret_cast<uint4 *>(cb + (sw ^ 16)) =
+                            make_uint4(0, 0, 0, 0);
+                        const int nt_loc = t_loc >> 3;
+                        const int rem = t_loc & 7;
+                        const int dsws = ((rem >> 1) * 8 + nt_loc) ^ ((b & 7) << 1);
+                        s_dx[b * 64 + dsws * 2 + (rem & 1)] = 0;
                     }
                 }
                 __syncthreads();
                 if (active_row)
                 {
                     const int8_t *my_xq = s_xq;
+#pragma unroll 2
                     for (int b = 0; b < nb_here; ++b)
                     {
                         const uint8_t *wblk =
@@ -254,25 +268,46 @@ namespace lajilao::models::qwen4::kernels
                         const float dw0 = v0 ? half_bits_to_float(static_cast<uint16_t>(ds_pair & 0xffffu)) : 0.0f;
                         const float dw1 = v1 ? half_bits_to_float(static_cast<uint16_t>(ds_pair >> 16)) : 0.0f;
                         const int bsw = (b + g) & 7;
-                        const int8_t *xbase = my_xq + g * 256 + bsw * 32 + tig * 8;
+                        const int xoff = (tig * 8) ^ (((b >> 2) & 1) << 4);
+                        const int8_t *xbase = my_xq + g * 256 + bsw * 32 + xoff;
 #pragma unroll
-                        for (int nt = 0; nt < 8; ++nt)
+                        for (int nt = 0; nt < 8; nt += 2)
                         {
-                            const uint2 xv =
-                                *reinterpret_cast<const uint2 *>(xbase + nt * 8 * 256);
-                            int32_t d[4] = {0, 0, 0, 0};
-                            mma_s8_m16n8k32(d, a0, a1, a2, a3, xv.x, xv.y);
-                            const int t0 = nt * 8 + 2 * tig;
-                            const float2 dx =
-                                *reinterpret_cast<const float2 *>(&s_dx[b * 64 + t0]);
-                            acc[nt][0] =
-                                fmaf(dw0 * dx.x, static_cast<float>(d[0]), acc[nt][0]);
-                            acc[nt][1] =
-                                fmaf(dw0 * dx.y, static_cast<float>(d[1]), acc[nt][1]);
-                            acc[nt][2] =
-                                fmaf(dw1 * dx.x, static_cast<float>(d[2]), acc[nt][2]);
-                            acc[nt][3] =
-                                fmaf(dw1 * dx.y, static_cast<float>(d[3]), acc[nt][3]);
+                            const int dsw = (tig * 8 + nt) ^ ((b & 7) << 1);
+                            const uint2 dh = *reinterpret_cast<const uint2 *>(
+                                &s_dx[b * 64 + dsw * 2]);
+                            {
+                                const uint2 xv =
+                                    *reinterpret_cast<const uint2 *>(xbase + nt * 8 * 256);
+                                int32_t d[4] = {0, 0, 0, 0};
+                                mma_s8_m16n8k32(d, a0, a1, a2, a3, xv.x, xv.y);
+                                const float2 dx =
+                                    __half22float2(*reinterpret_cast<const __half2 *>(&dh.x));
+                                acc[nt][0] =
+                                    fmaf(dw0 * dx.x, static_cast<float>(d[0]), acc[nt][0]);
+                                acc[nt][1] =
+                                    fmaf(dw0 * dx.y, static_cast<float>(d[1]), acc[nt][1]);
+                                acc[nt][2] =
+                                    fmaf(dw1 * dx.x, static_cast<float>(d[2]), acc[nt][2]);
+                                acc[nt][3] =
+                                    fmaf(dw1 * dx.y, static_cast<float>(d[3]), acc[nt][3]);
+                            }
+                            {
+                                const uint2 xv = *reinterpret_cast<const uint2 *>(
+                                    xbase + (nt + 1) * 8 * 256);
+                                int32_t d[4] = {0, 0, 0, 0};
+                                mma_s8_m16n8k32(d, a0, a1, a2, a3, xv.x, xv.y);
+                                const float2 dx =
+                                    __half22float2(*reinterpret_cast<const __half2 *>(&dh.y));
+                                acc[nt + 1][0] =
+                                    fmaf(dw0 * dx.x, static_cast<float>(d[0]), acc[nt + 1][0]);
+                                acc[nt + 1][1] =
+                                    fmaf(dw0 * dx.y, static_cast<float>(d[1]), acc[nt + 1][1]);
+                                acc[nt + 1][2] =
+                                    fmaf(dw1 * dx.x, static_cast<float>(d[2]), acc[nt + 1][2]);
+                                acc[nt + 1][3] =
+                                    fmaf(dw1 * dx.y, static_cast<float>(d[3]), acc[nt + 1][3]);
+                            }
                         }
                     }
                 }
@@ -310,6 +345,193 @@ namespace lajilao::models::qwen4::kernels
             (void)split_k; (void)scratch;
 #endif
         }
+
+        template <bool SPLIT, int WARPS = 8>
+        __global__ void __launch_bounds__(WARPS * 32, 2) gemm_q8_0_tc_dbl_kernel(
+            const uint8_t *__restrict__ wtc, const int8_t *__restrict__ xq,
+            const uint16_t *__restrict__ xd, float *__restrict__ y, int K, int N, int T,
+            int split_k, float *__restrict__ scratch)
+        {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+            const int tid = static_cast<int>(threadIdx.x);
+            const int warp = tid >> 5;
+            const int lane = tid & 31;
+            const int g = lane >> 2;
+            const int tig = lane & 3;
+            const int rt_count = (N + 15) >> 4;
+            const int rt0 = (static_cast<int>(blockIdx.y) * WARPS + warp) * 2;
+            const int rt1 = rt0 + 1;
+            const int n0 = static_cast<int>(blockIdx.x) * 64;
+            if (n0 >= T || static_cast<int>(blockIdx.y) * WARPS * 2 >= rt_count)
+                return;
+            const bool active0 = rt0 < rt_count;
+            const bool active1 = rt1 < rt_count;
+            const int r00 = rt0 * 16 + g;
+            const int r01 = r00 + 8;
+            const int r10 = rt1 * 16 + g;
+            const int r11 = r10 + 8;
+            const bool v00 = active0 && r00 < N;
+            const bool v01 = active0 && r01 < N;
+            const bool v10 = active1 && r10 < N;
+            const bool v11 = active1 && r11 < N;
+            const int nb32 = K >> 5;
+            int k_begin = 0, k_end = nb32, split_id = 0;
+            if constexpr (SPLIT)
+            {
+                split_id = static_cast<int>(blockIdx.z);
+                const int nb256 = nb32 >> 3;
+                const int per = nb256 / split_k;
+                k_begin = split_id * per * 8;
+                k_end = (split_id + 1) * per * 8;
+            }
+            __shared__ __align__(16) int8_t s_xq[64 * 256];
+            __shared__ __align__(16) uint16_t s_dx[8 * 64];
+            float acc0[8][4], acc1[8][4];
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                {
+                    acc0[nt][j] = 0.0f;
+                    acc1[nt][j] = 0.0f;
+                }
+            for (int k0 = k_begin; k0 < k_end; k0 += 8)
+            {
+                const int nb_here = min(8, nb32 - k0);
+                for (int idx = tid; idx < 64 * 8; idx += WARPS * 32)
+                {
+                    const int t_loc = idx >> 3;
+                    const int b = idx & 7;
+                    const int t_glob = n0 + t_loc;
+                    const int bs = (b + t_loc) & 7;
+                    uint4 *dst = reinterpret_cast<uint4 *>(s_xq + (t_loc * 8 + bs) * 32);
+                    if (t_glob < T && b < nb_here)
+                    {
+                        const int8_t *src =
+                            xq + static_cast<size_t>(t_glob) * K +
+                            static_cast<size_t>(k0 + b) * 32u;
+                        const uint4 a = *reinterpret_cast<const uint4 *>(src);
+                        const uint4 c = *reinterpret_cast<const uint4 *>(src + 16);
+                        const int sw = ((b >> 2) & 1) << 4;
+                        uint8_t *cb = reinterpret_cast<uint8_t *>(dst);
+                        *reinterpret_cast<uint4 *>(cb + sw) = make_uint4(a.x, c.x, a.y, c.y);
+                        *reinterpret_cast<uint4 *>(cb + (sw ^ 16)) =
+                            make_uint4(a.z, c.z, a.w, c.w);
+                        const int nt_loc = t_loc >> 3;
+                        const int rem = t_loc & 7;
+                        const int dsws = ((rem >> 1) * 8 + nt_loc) ^ ((b & 7) << 1);
+                        s_dx[b * 64 + dsws * 2 + (rem & 1)] =
+                            xd[static_cast<size_t>(t_glob) * nb32 + k0 + b];
+                    }
+                    else
+                    {
+                        const int sw = ((b >> 2) & 1) << 4;
+                        uint8_t *cb = reinterpret_cast<uint8_t *>(dst);
+                        *reinterpret_cast<uint4 *>(cb + sw) = make_uint4(0, 0, 0, 0);
+                        *reinterpret_cast<uint4 *>(cb + (sw ^ 16)) =
+                            make_uint4(0, 0, 0, 0);
+                        const int nt_loc = t_loc >> 3;
+                        const int rem = t_loc & 7;
+                        const int dsws = ((rem >> 1) * 8 + nt_loc) ^ ((b & 7) << 1);
+                        s_dx[b * 64 + dsws * 2 + (rem & 1)] = 0;
+                    }
+                }
+                __syncthreads();
+                {
+                    const int8_t *my_xq = s_xq;
+#pragma unroll 2
+                    for (int b = 0; b < nb_here; ++b)
+                    {
+                        const uint8_t *wblk0 =
+                            wtc + (static_cast<size_t>(rt0) * nb32 + (k0 + b)) * 544u;
+                        const uint8_t *wblk1 =
+                            wtc + (static_cast<size_t>(rt1) * nb32 + (k0 + b)) * 544u;
+                        uint32_t a00=0,a01=0,a02=0,a03=0,ds0=0;
+                        uint32_t a10=0,a11=0,a12=0,a13=0,ds1=0;
+                        if (active0)
+                        {
+                            a00 = *reinterpret_cast<const uint32_t *>(wblk0 + lane * 4);
+                            a01 = *reinterpret_cast<const uint32_t *>(wblk0 + 128 + lane * 4);
+                            a02 = *reinterpret_cast<const uint32_t *>(wblk0 + 256 + lane * 4);
+                            a03 = *reinterpret_cast<const uint32_t *>(wblk0 + 384 + lane * 4);
+                            ds0 = *reinterpret_cast<const uint32_t *>(wblk0 + 512 + g * 4);
+                        }
+                        if (active1)
+                        {
+                            a10 = *reinterpret_cast<const uint32_t *>(wblk1 + lane * 4);
+                            a11 = *reinterpret_cast<const uint32_t *>(wblk1 + 128 + lane * 4);
+                            a12 = *reinterpret_cast<const uint32_t *>(wblk1 + 256 + lane * 4);
+                            a13 = *reinterpret_cast<const uint32_t *>(wblk1 + 384 + lane * 4);
+                            ds1 = *reinterpret_cast<const uint32_t *>(wblk1 + 512 + g * 4);
+                        }
+                        const float dw00 = v00 ? half_bits_to_float(static_cast<uint16_t>(ds0 & 0xffffu)) : 0.0f;
+                        const float dw01 = v01 ? half_bits_to_float(static_cast<uint16_t>(ds0 >> 16)) : 0.0f;
+                        const float dw10 = v10 ? half_bits_to_float(static_cast<uint16_t>(ds1 & 0xffffu)) : 0.0f;
+                        const float dw11 = v11 ? half_bits_to_float(static_cast<uint16_t>(ds1 >> 16)) : 0.0f;
+                        const int bsw = (b + g) & 7;
+                        const int xoff = (tig * 8) ^ (((b >> 2) & 1) << 4);
+                        const int8_t *xbase = my_xq + g * 256 + bsw * 32 + xoff;
+#pragma unroll
+                        for (int nt = 0; nt < 8; nt += 2)
+                        {
+                            const int dsw = (tig * 8 + nt) ^ ((b & 7) << 1);
+                            const uint2 dh = *reinterpret_cast<const uint2 *>(&s_dx[b * 64 + dsw * 2]);
+                            {
+                                const uint2 xv = *reinterpret_cast<const uint2 *>(xbase + nt * 8 * 256);
+                                int32_t d0[4]={0,0,0,0}, d1[4]={0,0,0,0};
+                                mma_s8_m16n8k32(d0,a00,a01,a02,a03,xv.x,xv.y);
+                                mma_s8_m16n8k32(d1,a10,a11,a12,a13,xv.x,xv.y);
+                                const float2 dx = __half22float2(*reinterpret_cast<const __half2 *>(&dh.x));
+                                acc0[nt][0]=fmaf(dw00*dx.x,static_cast<float>(d0[0]),acc0[nt][0]);
+                                acc0[nt][1]=fmaf(dw00*dx.y,static_cast<float>(d0[1]),acc0[nt][1]);
+                                acc0[nt][2]=fmaf(dw01*dx.x,static_cast<float>(d0[2]),acc0[nt][2]);
+                                acc0[nt][3]=fmaf(dw01*dx.y,static_cast<float>(d0[3]),acc0[nt][3]);
+                                acc1[nt][0]=fmaf(dw10*dx.x,static_cast<float>(d1[0]),acc1[nt][0]);
+                                acc1[nt][1]=fmaf(dw10*dx.y,static_cast<float>(d1[1]),acc1[nt][1]);
+                                acc1[nt][2]=fmaf(dw11*dx.x,static_cast<float>(d1[2]),acc1[nt][2]);
+                                acc1[nt][3]=fmaf(dw11*dx.y,static_cast<float>(d1[3]),acc1[nt][3]);
+                            }
+                            {
+                                const uint2 xv = *reinterpret_cast<const uint2 *>(xbase + (nt+1) * 8 * 256);
+                                int32_t d0[4]={0,0,0,0}, d1[4]={0,0,0,0};
+                                mma_s8_m16n8k32(d0,a00,a01,a02,a03,xv.x,xv.y);
+                                mma_s8_m16n8k32(d1,a10,a11,a12,a13,xv.x,xv.y);
+                                const float2 dx = __half22float2(*reinterpret_cast<const __half2 *>(&dh.y));
+                                acc0[nt+1][0]=fmaf(dw00*dx.x,static_cast<float>(d0[0]),acc0[nt+1][0]);
+                                acc0[nt+1][1]=fmaf(dw00*dx.y,static_cast<float>(d0[1]),acc0[nt+1][1]);
+                                acc0[nt+1][2]=fmaf(dw01*dx.x,static_cast<float>(d0[2]),acc0[nt+1][2]);
+                                acc0[nt+1][3]=fmaf(dw01*dx.y,static_cast<float>(d0[3]),acc0[nt+1][3]);
+                                acc1[nt+1][0]=fmaf(dw10*dx.x,static_cast<float>(d1[0]),acc1[nt+1][0]);
+                                acc1[nt+1][1]=fmaf(dw10*dx.y,static_cast<float>(d1[1]),acc1[nt+1][1]);
+                                acc1[nt+1][2]=fmaf(dw11*dx.x,static_cast<float>(d1[2]),acc1[nt+1][2]);
+                                acc1[nt+1][3]=fmaf(dw11*dx.y,static_cast<float>(d1[3]),acc1[nt+1][3]);
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+            {
+                float *out = y;
+                if constexpr (SPLIT)
+                    out = scratch + static_cast<size_t>(split_id) * static_cast<size_t>(T) * static_cast<size_t>(N);
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt)
+                {
+                    const int t0 = n0 + nt * 8 + 2 * tig;
+                    const int t1 = t0 + 1;
+                    if (v00) { if(t0<T) out[static_cast<size_t>(t0)*N+r00]=acc0[nt][0]; if(t1<T) out[static_cast<size_t>(t1)*N+r00]=acc0[nt][1]; }
+                    if (v01) { if(t0<T) out[static_cast<size_t>(t0)*N+r01]=acc0[nt][2]; if(t1<T) out[static_cast<size_t>(t1)*N+r01]=acc0[nt][3]; }
+                    if (v10) { if(t0<T) out[static_cast<size_t>(t0)*N+r10]=acc1[nt][0]; if(t1<T) out[static_cast<size_t>(t1)*N+r10]=acc1[nt][1]; }
+                    if (v11) { if(t0<T) out[static_cast<size_t>(t0)*N+r11]=acc1[nt][2]; if(t1<T) out[static_cast<size_t>(t1)*N+r11]=acc1[nt][3]; }
+                }
+            }
+#else
+            (void)wtc; (void)xq; (void)xd; (void)y; (void)K; (void)N; (void)T;
+            (void)split_k; (void)scratch;
+#endif
+        }
+
 
         // ---------------- Batched BF16 GEMM (FP16 Tensor Core) ----------------
         __global__ void __launch_bounds__(128) gemm_bf16_tiled_kernel(
@@ -618,6 +840,38 @@ namespace lajilao::models::qwen4::kernels
         y[idx] = sum;
     }
 
+    __global__ void gemv_q8_0_splitk_reduce_act_quant_kernel(
+        const float *__restrict__ parts, int8_t *__restrict__ act_q,
+        uint16_t *__restrict__ act_d, float *__restrict__ raw_out, int T, int N, int split_k,
+        int raw_off)
+    {
+        const int t = static_cast<int>(blockIdx.x);
+        if (t >= T)
+            return;
+        const int tid = static_cast<int>(threadIdx.x);
+        const int b = tid >> 5;
+        const int lane = tid & 31;
+        const size_t total = static_cast<size_t>(T) * static_cast<size_t>(N);
+        const int col = b * 32 + lane;
+        const size_t idx = static_cast<size_t>(t) * static_cast<size_t>(N) + col;
+        float p = 0.0f;
+        for (int z = 0; z < split_k; ++z)
+            p += parts[static_cast<size_t>(z) * total + idx];
+        const float zz = p * 0.25f;
+        const float v = zz * sigmoidf_dev(zz);
+        write_split_block_from_warp(v, lane, act_q + static_cast<size_t>(t) * 256u + b * 32,
+                                    act_d + static_cast<size_t>(t) * 8u + b);
+        if (b == 0 && lane < N - raw_off)
+        {
+            const size_t ridx =
+                static_cast<size_t>(t) * static_cast<size_t>(N) + raw_off + lane;
+            float r = 0.0f;
+            for (int z = 0; z < split_k; ++z)
+                r += parts[static_cast<size_t>(z) * total + ridx];
+            raw_out[ridx] = r;
+        }
+    }
+
     } // namespace
 
     void gemv_q8_0_batch(const Q8Packed &w, const int8_t *xq, const uint16_t *xd, float *y,
@@ -628,10 +882,21 @@ namespace lajilao::models::qwen4::kernels
         DeviceGuard guard(device, "gemv_q8_0_batch");
         if (T >= 64 && (w.K % 256) == 0 && w.tc != nullptr)
         {
-            const dim3 grid(static_cast<unsigned>((T + 63) / 64),
-                            static_cast<unsigned>((w.N + 127) / 128));
-            gemm_q8_0_tc_kernel<false><<<grid, 256, 0, stream>>>(w.tc, xq, xd, y, w.K, w.N, T,
-                                                                 1, nullptr);
+            if (w.N == 1024 && T > 1600)
+            {
+                const int rt_count = (w.N + 15) >> 4;
+                const dim3 grid(static_cast<unsigned>((T + 63) / 64),
+                                static_cast<unsigned>((rt_count + 15) / 16));
+                gemm_q8_0_tc_dbl_kernel<false><<<grid, 256, 0, stream>>>(
+                    w.tc, xq, xd, y, w.K, w.N, T, 1, nullptr);
+            }
+            else
+            {
+                const dim3 grid(static_cast<unsigned>((T + 63) / 64),
+                                static_cast<unsigned>((w.N + 127) / 128));
+                gemm_q8_0_tc_kernel<false><<<grid, 256, 0, stream>>>(w.tc, xq, xd, y, w.K, w.N,
+                                                                     T, 1, nullptr);
+            }
         }
         else if (T >= 32 && (w.K % 64) == 0)
         {
@@ -679,11 +944,18 @@ namespace lajilao::models::qwen4::kernels
             ((w.K / 256) % split_k) == 0)
         {
             DeviceGuard guard(device, "gemv_q8_0_batch_splitk_tc");
+            const int split_rt = (w.N + 15) >> 4;
+            const int y8 = (split_rt + 7) / 8;
+            const int y10 = (split_rt + 9) / 10;
             const dim3 grid(static_cast<unsigned>((T + 63) / 64),
-                            static_cast<unsigned>((w.N + 127) / 128),
+                            static_cast<unsigned>(y10 < y8 ? y10 : y8),
                             static_cast<unsigned>(split_k));
-            gemm_q8_0_tc_kernel<true><<<grid, 256, 0, stream>>>(w.tc, xq, xd, y, w.K, w.N, T,
-                                                                split_k, scratch);
+            if (y10 < y8)
+                gemm_q8_0_tc_kernel<true, 10><<<grid, 320, 0, stream>>>(
+                    w.tc, xq, xd, y, w.K, w.N, T, split_k, scratch);
+            else
+                gemm_q8_0_tc_kernel<true, 8><<<grid, 256, 0, stream>>>(
+                    w.tc, xq, xd, y, w.K, w.N, T, split_k, scratch);
             const size_t total = static_cast<size_t>(T) * static_cast<size_t>(w.N);
             const unsigned rgrid = static_cast<unsigned>((total + 255u) / 256u);
             gemm_splitk_reduce_kernel<<<rgrid, 256, 0, stream>>>(scratch, y, total, split_k);
@@ -705,6 +977,35 @@ namespace lajilao::models::qwen4::kernels
         const unsigned rgrid = static_cast<unsigned>((total + 255u) / 256u);
         gemm_splitk_reduce_kernel<<<rgrid, 256, 0, stream>>>(scratch, y, total, split_k);
         QWEN4_CHECK(cudaGetLastError(), "gemv_q8_0_batch_splitk launch", device);
+    }
+
+    void gemv_q8_0_batch_splitk_act_quant(const Q8Packed &w, const int8_t *xq,
+                                              const uint16_t *xd, float *raw_out, float *scratch,
+                                              int8_t *act_q, uint16_t *act_d, int raw_stride,
+                                              int raw_off, int split_k, int T, int device,
+                                              cudaStream_t stream)
+    {
+        if (w.K <= 0 || w.N <= 0 || (w.K % 256) != 0 || T < 64 || split_k < 2 ||
+            w.tc == nullptr || w.N != raw_stride || raw_off != 256 ||
+            raw_off + 4 > w.N || ((w.K / 256) % split_k) != 0)
+            throw std::invalid_argument("gemv_q8_0_batch_splitk_act_quant: invalid shape");
+        DeviceGuard guard(device, "gemv_q8_0_batch_splitk_act_quant");
+        const int split_rt = (w.N + 15) >> 4;
+        const int y8 = (split_rt + 7) / 8;
+        const int y10 = (split_rt + 9) / 10;
+        const dim3 grid(static_cast<unsigned>((T + 63) / 64),
+                        static_cast<unsigned>(y10 < y8 ? y10 : y8),
+                        static_cast<unsigned>(split_k));
+        if (y10 < y8)
+            gemm_q8_0_tc_kernel<true, 10><<<grid, 320, 0, stream>>>(
+                w.tc, xq, xd, raw_out, w.K, w.N, T, split_k, scratch);
+        else
+            gemm_q8_0_tc_kernel<true, 8><<<grid, 256, 0, stream>>>(
+                w.tc, xq, xd, raw_out, w.K, w.N, T, split_k, scratch);
+        const dim3 rgrid(static_cast<unsigned>(T));
+        gemv_q8_0_splitk_reduce_act_quant_kernel<<<rgrid, 256, 0, stream>>>(
+            scratch, act_q, act_d, raw_out, T, w.N, split_k, raw_off);
+        QWEN4_CHECK(cudaGetLastError(), "gemv_q8_0_batch_splitk_act_quant launch", device);
     }
 
     void gemm_bf16_batch(const uint16_t *w, const float *x, float *y, int K, int N, int T,

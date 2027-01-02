@@ -40,21 +40,16 @@ namespace lajilao::models::qwen4::kernels
                                    const int32_t *ids, const float *weights, const float *shared_out,
                                    const float *sg_out, float *y, int device, cudaStream_t stream,
                                    int T, int split_rank, int include_shared);
-    void moe_csr(const int32_t *ids, int32_t *offsets, int32_t *expert_src, int32_t *slot_dest,
-                     int T, int device, cudaStream_t stream);
+    void moe_csr(const int32_t *ids, int32_t *offsets, int32_t *expert_src, int T, int device,
+                 cudaStream_t stream, int32_t *tile_offsets = nullptr);
     void moe_expert_gate_up_grouped(int quant, const void *gate_exps, const void *up_exps,
-                                        const Q81 *xq, const int32_t *offsets,
-                                        const int32_t *expert_src, Q81 *acts_q8, float *gate_tmp,
-                                        int device, cudaStream_t stream, int split_rank);
-    void moe_act_stats(const Q81 *acts_q8, int slots, int blocks, int32_t *stats, int device,
-                           cudaStream_t stream);
+                                    const Q81 *xq, const int32_t *offsets,
+                                    const int32_t *expert_src, Q81 *acts_q8, int device,
+                                    cudaStream_t stream, int split_rank,
+                                    const int32_t *tile_offsets = nullptr);
     void moe_expert_down_grouped(int quant, const void *down_exps, const Q81 *acts_q8,
-                                     const int32_t *offsets, const int32_t *expert_src,
-                                     const int32_t *act_stats, float *pair_out, int device,
-                                     cudaStream_t stream, int split_rank);
-    void moe_pair_reduce(const float *pair_out, const int32_t *slot_dest, const float *weights,
-                             const float *shared_out, const float *sg_out, float *y, int N, int T,
-                             int include_shared, int device, cudaStream_t stream);
+                                 const int32_t *offsets, const int32_t *expert_src, float *pair_out,
+                                 int device, cudaStream_t stream, int split_rank);
     void moe_slot_reduce(const float *pair_out, const float *weights, const float *shared_out,
                              const float *sg_out, float *y, int N, int T, int include_shared,
                              int device, cudaStream_t stream);

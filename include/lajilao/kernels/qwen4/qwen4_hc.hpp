@@ -43,7 +43,9 @@ namespace lajilao::models::qwen4::kernels
                                  const uint16_t *act_d, const float *h, const float *inv_t,
                                  const float *norm, const float *xn, bool norm_mode,
                                  float *x_out, int8_t *xq, uint16_t *xd_out, Q81 *xq81,
-                                 int dim, int T, int device, cudaStream_t stream);
+                                 int dim, int T, int device, cudaStream_t stream,
+                                 const int8_t *qxn = nullptr, const uint16_t *dxn = nullptr,
+                                 bool write_x = true);
     void hc_update_norm_batch(float *h, const float *local_y, const float *peer_y,
                                   const float *raw, const float *next_norm, float *xn_out,
                                   int8_t *out_q, uint16_t *out_d, float *inv_out, int write_xn,
